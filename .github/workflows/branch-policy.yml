@@ -1,0 +1,40 @@
+name: branch-policy
+
+on:
+  pull_request:
+    branches: [main, develob]
+
+permissions:
+  contents: read
+
+jobs:
+  validate-flow:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate source and destination branches
+        shell: python
+        env:
+          BASE_BRANCH: ${{ github.base_ref }}
+          HEAD_BRANCH: ${{ github.head_ref }}
+        run: |
+          import os
+          import re
+          import sys
+
+          base = os.environ["BASE_BRANCH"]
+          head = os.environ["HEAD_BRANCH"]
+          work = re.compile(
+              r"^(feature|fix|chore|docs|test|refactor|release)/"
+              r"[a-z0-9][a-z0-9._-]*$"
+          )
+          hotfix = re.compile(r"^hotfix/[a-z0-9][a-z0-9._-]*$")
+
+          allowed = (
+              base == "develob" and bool(work.fullmatch(head))
+          ) or (
+              base == "main" and (head == "develob" or bool(hotfix.fullmatch(head)))
+          )
+          if not allowed:
+              print(f"Branch flow not allowed: {head} -> {base}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Branch flow accepted: {head} -> {base}")

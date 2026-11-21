@@ -40,9 +40,26 @@ duro de seguridad o presupuesto.
 Consulta [la política completa](docs/automatic-mode.md) y
 [la decisión de arquitectura](docs/adr/0001-automatic-mode.md).
 
+## Flujo de colaboración
+
+El trabajo normal parte de `develob`, usa una rama con propósito y regresa por
+pull request:
+
+```bash
+git switch develob
+git pull --ff-only
+git switch -c feature/nombre-corto
+```
+
+Los prefijos admitidos son `feature/`, `fix/`, `chore/`, `docs/`, `test/`,
+`refactor/`, `release/` y `hotfix/`. Consulta [CONTRIBUTING.md](CONTRIBUTING.md)
+para el proceso completo y [el gobierno del repositorio](docs/repository-governance.md)
+para las protecciones recomendadas en GitHub.
+
 ## Desarrollo seguro
 
 - La rama de integración es `develob`; `main` no recibe cambios directos.
 - CI se ejecuta en pushes a `develob` y en PR cuyo destino sea `develob`.
 - No se guardan secretos, prompts completos ni contenido externo sin filtrar.
 - Los cambios de política requieren pruebas de regresión y revisión humana.
+- `python scripts/check_repository.py` valida gobierno, formato y secretos comunes.

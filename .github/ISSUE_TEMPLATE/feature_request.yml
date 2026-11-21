@@ -1,0 +1,37 @@
+name: Solicitud de mejora
+description: Propón una capacidad o cambio de comportamiento.
+title: "[Feature]: "
+labels: [enhancement, triage]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problema que resolvería
+      description: Describe la necesidad, no sólo una implementación.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Propuesta
+    validations:
+      required: true
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Alcance estimado
+      options: [small, medium, large]
+    validations:
+      required: true
+  - type: dropdown
+    id: depth
+    attributes:
+      label: Profundidad estimada
+      options: [basic, standard, advanced]
+    validations:
+      required: true
+  - type: textarea
+    id: safety
+    attributes:
+      label: Costos, seguridad y alternativas
+      description: Explica efectos externos, permisos o consumo esperado.

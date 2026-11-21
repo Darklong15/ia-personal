@@ -1,0 +1,33 @@
+# Política de seguridad
+
+## Reportar una vulnerabilidad
+
+No publiques secretos ni detalles explotables en un issue. Usa **Security >
+Advisories > Report a vulnerability** en GitHub o contacta privadamente al
+propietario del repositorio.
+
+Incluye, cuando sea posible:
+
+- componente y versión o commit afectado;
+- impacto y condiciones necesarias;
+- pasos mínimos para reproducirlo;
+- mitigación conocida;
+- evidencia sanitizada, sin credenciales reales.
+
+## Respuesta
+
+El propietario confirmará la recepción, clasificará severidad y alcance, y
+preparará la corrección en una rama privada o `hotfix/*`. Una vulnerabilidad
+crítica exige aprobación humana y no se considera resuelta hasta que existan una
+prueba de regresión y una estrategia de rotación para cualquier secreto expuesto.
+
+## Alcance de seguridad
+
+- motor de clasificación y autorización;
+- configuración de tokens y costos;
+- integración con ChatGPT, Gemini CLI y agentes locales;
+- manejo de credenciales, caché, registros y contenido externo;
+- automatizaciones y flujos de GitHub.
+
+No se aceptan credenciales reales en pruebas. Usa valores claramente ficticios y
+revoca de inmediato cualquier secreto enviado por error.

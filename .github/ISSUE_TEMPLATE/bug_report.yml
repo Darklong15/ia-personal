@@ -1,0 +1,44 @@
+name: Reporte de error
+description: Informa un comportamiento incorrecto y reproducible.
+title: "[Bug]: "
+labels: [bug, triage]
+body:
+  - type: markdown
+    attributes:
+      value: Gracias por ayudar a mejorar IA Personal. No incluyas secretos.
+  - type: textarea
+    id: description
+    attributes:
+      label: Descripción
+      description: Explica qué ocurrió y qué esperabas.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Pasos para reproducir
+      placeholder: |
+        1. Ejecutar...
+        2. Configurar...
+        3. Observar...
+    validations:
+      required: true
+  - type: input
+    id: revision
+    attributes:
+      label: Rama y commit
+      placeholder: develob / abc1234
+    validations:
+      required: true
+  - type: dropdown
+    id: risk
+    attributes:
+      label: Riesgo estimado
+      options: [low, medium, high, critical]
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Evidencia sanitizada
+      description: Registros o capturas sin tokens, credenciales ni datos personales.

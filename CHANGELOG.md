@@ -1,0 +1,14 @@
+# Registro de cambios
+
+Este proyecto sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/)
+y usará [Versionado Semántico](https://semver.org/lang/es/) cuando publique su
+primera versión.
+
+## [Sin publicar]
+
+### Añadido
+
+- Política automática con modos `fast`, `balanced` y `quality`.
+- Clasificación por riesgo, alcance, profundidad y criticidad.
+- Límites de tokens, costos, caché y escalamiento con aprobación humana.
+- Flujo de ramas, plantillas de colaboración y controles del repositorio.
