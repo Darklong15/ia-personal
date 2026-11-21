@@ -1,0 +1,31 @@
+name: policy-ci
+
+on:
+  push:
+    branches: [develob]
+  pull_request:
+    branches: [develob]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install workspace package
+        run: python -m pip install --no-deps -e .
+      - name: Run policy tests
+        run: python -m unittest discover -s tests -v
+      - name: Verify integration branch policy
+        shell: python
+        run: |
+          import tomllib
+          from pathlib import Path
+          config = tomllib.loads(Path("config/automatic.toml").read_text())
+          assert config["workspace"]["allowed_branches"] == ["develob"]
+          assert "main" in config["workspace"]["protected_branches"]
