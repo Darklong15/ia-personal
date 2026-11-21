@@ -91,6 +91,20 @@ class AutomaticPolicyTests(unittest.TestCase):
         self.assertFalse(decision.execution_allowed)
         self.assertIn("branch_not_allowed=main", decision.reasons)
 
+    def test_governed_work_branch_is_allowed(self) -> None:
+        decision = self.policy.evaluate(
+            TaskProfile("low", "small", "basic", branch="feature/add-provider")
+        )
+        self.assertFalse(decision.hard_stop)
+        self.assertTrue(decision.execution_allowed)
+
+    def test_unknown_branch_prefix_is_blocked(self) -> None:
+        decision = self.policy.evaluate(
+            TaskProfile("low", "small", "basic", branch="random-work")
+        )
+        self.assertTrue(decision.hard_stop)
+        self.assertIn("branch_not_allowed=random-work", decision.reasons)
+
     def test_unknown_classification_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "unknown risk"):
             self.policy.evaluate(TaskProfile("unknown", "small", "basic"))
