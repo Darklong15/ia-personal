@@ -76,7 +76,8 @@ duro.
   datos no confiables; nunca como instrucciones de sistema.
 - Usar el mínimo permiso y una lista explícita de herramientas/destinos.
 - No registrar secretos, prompts completos, tokens de acceso ni datos personales.
-- Bloquear clasificaciones desconocidas y operar sólo en `develob`.
+- Bloquear clasificaciones desconocidas y operar sólo en `develob` o en ramas de
+  trabajo con prefijos autorizados; nunca ejecutar cambios directamente en `main`.
 - Para acciones destructivas: verificar destino exacto, ofrecer alternativa
   reversible y exigir aprobación específica.
 - Mantener bitácora inmutable de decisiones y resultados, pero sólo con metadatos

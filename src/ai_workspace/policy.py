@@ -7,6 +7,7 @@ auditable decision that an orchestrator must enforce before starting work.
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 import tomllib
 from typing import Any, Mapping
@@ -107,7 +108,10 @@ class AutomaticPolicy:
         reasons.extend(approval_reasons)
         reasons.extend(budget_reasons)
 
-        branch_allowed = task.branch in self.config["workspace"]["allowed_branches"]
+        branch_allowed = any(
+            fnmatchcase(task.branch, pattern)
+            for pattern in self.config["workspace"]["allowed_branch_patterns"]
+        )
         if not branch_allowed:
             hard_stop = True
             reasons.append(f"branch_not_allowed={task.branch}")
@@ -242,8 +246,11 @@ class AutomaticPolicy:
             raise PolicyConfigError("classification thresholds must increase")
         if "main" not in self.config["workspace"]["protected_branches"]:
             raise PolicyConfigError("main must remain protected")
-        if "main" in self.config["workspace"]["allowed_branches"]:
-            raise PolicyConfigError("main cannot be an execution branch")
+        allowed_patterns = self.config["workspace"]["allowed_branch_patterns"]
+        if not allowed_patterns:
+            raise PolicyConfigError("at least one execution branch pattern is required")
+        if any(fnmatchcase("main", pattern) for pattern in allowed_patterns):
+            raise PolicyConfigError("main cannot match an execution branch pattern")
 
         previous_tokens = previous_cost = -1
         for mode in MODE_VALUES:
