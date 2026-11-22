@@ -1,5 +1,15 @@
 """AI Workspace automatic execution policy."""
 
+from .approval_records import (
+    ApprovalAuthority,
+    ApprovalRecord,
+    ApprovalRecordError,
+    ApprovalScope,
+    ApprovalVerification,
+    create_approval_key,
+    read_approval_record,
+    write_approval_record,
+)
 from .execution_audit import (
     APPROVAL_VALUES,
     STATUS_VALUES,
@@ -44,6 +54,14 @@ from .skill_registry import (
 )
 
 __all__ = [
+    "ApprovalAuthority",
+    "ApprovalRecord",
+    "ApprovalRecordError",
+    "ApprovalScope",
+    "ApprovalVerification",
+    "create_approval_key",
+    "read_approval_record",
+    "write_approval_record",
     "APPROVAL_VALUES",
     "STATUS_VALUES",
     "AuditEvent",

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import contextlib
 from datetime import datetime, timezone
+from decimal import Decimal
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
@@ -9,6 +11,11 @@ import tempfile
 import unittest
 
 from ai_workspace.cli import main
+from ai_workspace.approval_records import (
+    ApprovalAuthority,
+    ApprovalScope,
+    write_approval_record,
+)
 
 
 class CliTests(unittest.TestCase):
@@ -147,7 +154,7 @@ class CliTests(unittest.TestCase):
                 )
         result = json.loads(output.getvalue())
         self.assertEqual(2, exit_code)
-        self.assertIn("not authorized", result["error"])
+        self.assertIn("signed approval record", result["error"])
 
     def test_audit_commands_record_verify_and_summarize_usage(self) -> None:
         month = datetime.now(timezone.utc).strftime("%Y-%m")
@@ -246,6 +253,220 @@ class CliTests(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(2, exit_code)
         self.assertIn("unapproved", result["error"])
+
+    def test_signed_approval_unlocks_matching_quality_dry_run(self) -> None:
+        prompt = "tarea sensible aprobada"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key_path = root / "approval.key"
+            key_path.write_bytes(b"k" * 32)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            approval_path = root / "approval.json"
+            scope = ApprovalScope(
+                task_id="approved-cli-001",
+                task_sha256=sha256(prompt.encode("utf-8")).hexdigest(),
+                branch="feature/approval-records",
+                provider="chatgpt",
+                mode="quality",
+                policy_version="1.0",
+                registry_version="1.0",
+                capabilities=(),
+                allow_remote=True,
+                risk="high",
+                scope="large",
+                depth="advanced",
+                critical=False,
+                external_write=False,
+                destructive_action=False,
+                secret_access=False,
+                estimated_input_tokens=1000,
+                estimated_output_tokens=250,
+                estimated_cost_usd=Decimal("1.25"),
+            )
+            record = ApprovalAuthority(key_path.read_bytes()).issue(
+                scope, "owner-001"
+            )
+            write_approval_record(approval_path, record)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "dry-run",
+                        "--risk",
+                        "high",
+                        "--scope",
+                        "large",
+                        "--depth",
+                        "advanced",
+                        "--branch",
+                        "feature/approval-records",
+                        "--estimated-input-tokens",
+                        "1000",
+                        "--estimated-output-tokens",
+                        "250",
+                        "--estimated-cost-usd",
+                        "1.25",
+                        "--task-id",
+                        "approved-cli-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--approval-file",
+                        str(approval_path),
+                        "--approval-key-file",
+                        str(key_path),
+                    ]
+                )
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(0, exit_code)
+        self.assertEqual("prepared", result["status"])
+        self.assertTrue(result["plan"]["execution_allowed"])
+        self.assertNotIn(prompt, output.getvalue())
+
+    def test_signed_approval_rejects_changed_budget(self) -> None:
+        prompt = "tarea aprobada con presupuesto exacto"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key_path = root / "approval.key"
+            key_path.write_bytes(b"k" * 32)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            approval_path = root / "approval.json"
+            approved_scope = ApprovalScope(
+                task_id="changed-budget-001",
+                task_sha256=sha256(prompt.encode("utf-8")).hexdigest(),
+                branch="feature/approval-records",
+                provider="chatgpt",
+                mode="quality",
+                policy_version="1.0",
+                registry_version="1.0",
+                capabilities=(),
+                allow_remote=True,
+                risk="high",
+                scope="large",
+                depth="advanced",
+                critical=False,
+                external_write=False,
+                destructive_action=False,
+                secret_access=False,
+                estimated_input_tokens=1000,
+                estimated_output_tokens=250,
+                estimated_cost_usd=Decimal("1.25"),
+            )
+            write_approval_record(
+                approval_path,
+                ApprovalAuthority(key_path.read_bytes()).issue(
+                    approved_scope, "owner-001"
+                ),
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "dry-run",
+                        "--risk",
+                        "high",
+                        "--scope",
+                        "large",
+                        "--depth",
+                        "advanced",
+                        "--branch",
+                        "feature/approval-records",
+                        "--estimated-input-tokens",
+                        "1000",
+                        "--estimated-output-tokens",
+                        "250",
+                        "--estimated-cost-usd",
+                        "1.26",
+                        "--task-id",
+                        "changed-budget-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--approval-file",
+                        str(approval_path),
+                        "--approval-key-file",
+                        str(key_path),
+                    ]
+                )
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(2, exit_code)
+        self.assertIn("scope_mismatch", result["error"])
+
+    def test_approval_commands_generate_issue_and_verify_record(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key_path = root / "approval.key"
+            record_path = root / "approval.json"
+            key_output = io.StringIO()
+            with contextlib.redirect_stdout(key_output):
+                key_exit = main(
+                    ["approvals", "keygen", "--key-file", str(key_path)]
+                )
+            scope_arguments = [
+                "--task-id",
+                "cli-approval-001",
+                "--task-sha256",
+                "a" * 64,
+                "--branch",
+                "feature/approval-records",
+                "--provider",
+                "chatgpt",
+                "--mode",
+                "quality",
+                "--risk",
+                "high",
+                "--scope",
+                "large",
+                "--depth",
+                "advanced",
+                "--estimated-input-tokens",
+                "1000",
+                "--estimated-output-tokens",
+                "250",
+                "--estimated-cost-usd",
+                "1.25",
+            ]
+            issue_output = io.StringIO()
+            with contextlib.redirect_stdout(issue_output):
+                issue_exit = main(
+                    [
+                        "approvals",
+                        "issue",
+                        "--key-file",
+                        str(key_path),
+                        "--output",
+                        str(record_path),
+                        "--approver-reference",
+                        "owner-001",
+                        *scope_arguments,
+                    ]
+                )
+            verify_output = io.StringIO()
+            with contextlib.redirect_stdout(verify_output):
+                verify_exit = main(
+                    [
+                        "approvals",
+                        "verify",
+                        "--key-file",
+                        str(key_path),
+                        "--record",
+                        str(record_path),
+                        *scope_arguments,
+                    ]
+                )
+
+        key_result = json.loads(key_output.getvalue())
+        issue_result = json.loads(issue_output.getvalue())
+        verify_result = json.loads(verify_output.getvalue())
+        self.assertEqual(0, key_exit)
+        self.assertTrue(key_result["created"])
+        self.assertNotIn("key", key_result)
+        self.assertEqual(0, issue_exit)
+        self.assertTrue(issue_result["issued"])
+        self.assertEqual(0, verify_exit)
+        self.assertTrue(verify_result["valid"])
 
 
 if __name__ == "__main__":
