@@ -7,6 +7,11 @@ from .policy import (
     PolicyConfigError,
     TaskProfile,
 )
+from .provider_registry import (
+    ProviderConfigError,
+    ProviderDescriptor,
+    ProviderRegistry,
+)
 from .skill_registry import (
     SkillDocument,
     SkillMetadata,
@@ -21,6 +26,9 @@ __all__ = [
     "Decision",
     "PolicyConfigError",
     "TaskProfile",
+    "ProviderConfigError",
+    "ProviderDescriptor",
+    "ProviderRegistry",
     "SkillDocument",
     "SkillMetadata",
     "SkillRegistry",
