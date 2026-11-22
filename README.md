@@ -98,6 +98,19 @@ Cada evento se enlaza con el anterior mediante SHA-256. Si el archivo cambia, la
 verificación falla y se bloquean nuevas incorporaciones. Consulta
 [la guía de auditoría](docs/execution-audit.md).
 
+## Aprobaciones verificables
+
+Las simulaciones sensibles exigen un registro firmado que vincula la aprobación
+con la tarea, la rama, el proveedor, los permisos y el presupuesto exactos:
+
+```bash
+python -m ai_workspace.cli approvals keygen
+python -m ai_workspace.cli approvals verify --help
+```
+
+La clave y los registros viven localmente en `.ai-workspace/`. Consulta
+[la guía de aprobaciones](docs/approval-records.md).
+
 ## Flujo de colaboración
 
 El trabajo normal parte de `develob`, usa una rama con propósito y regresa por

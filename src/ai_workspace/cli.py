@@ -9,6 +9,14 @@ from pathlib import Path
 import tomllib
 from typing import Sequence
 
+from .approval_records import (
+    ApprovalAuthority,
+    ApprovalRecordError,
+    ApprovalScope,
+    create_approval_key,
+    read_approval_record,
+    write_approval_record,
+)
 from .execution_audit import (
     APPROVAL_VALUES,
     STATUS_VALUES,
@@ -17,7 +25,7 @@ from .execution_audit import (
     AuditUsage,
     ExecutionAuditLedger,
 )
-from .execution_plan import ExecutionPlanner, ExecutionRequirements
+from .execution_plan import ExecutionPlan, ExecutionPlanner, ExecutionRequirements
 from .policy import AutomaticPolicy, BudgetUsage, MODE_VALUES, TaskProfile
 from .provider_adapters import (
     AdapterBoundaryError,
@@ -32,6 +40,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = ROOT / "config" / "automatic.toml"
 DEFAULT_PROVIDERS_CONFIG = ROOT / "config" / "providers.toml"
 DEFAULT_AUDIT_LEDGER = ROOT / ".ai-workspace" / "audit.jsonl"
+DEFAULT_APPROVAL_KEY = ROOT / ".ai-workspace" / "approval.key"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -56,6 +65,10 @@ def build_parser() -> argparse.ArgumentParser:
     _add_routing_arguments(dry_run)
     dry_run.add_argument("--task-id", required=True)
     dry_run.add_argument("--prompt-file", type=Path, required=True)
+    dry_run.add_argument("--approval-file", type=Path)
+    dry_run.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
 
     audit = subparsers.add_parser(
         "audit", help="registra y verifica metadatos sanitizados de ejecución"
@@ -90,6 +103,31 @@ def build_parser() -> argparse.ArgumentParser:
         )
         if command == "summary":
             audit_command.add_argument("--month", required=True)
+
+    approvals = subparsers.add_parser(
+        "approvals", help="crea y verifica aprobaciones humanas firmadas"
+    )
+    approval_commands = approvals.add_subparsers(
+        dest="approval_command", required=True
+    )
+    keygen = approval_commands.add_parser(
+        "keygen", help="crea una clave local sin mostrarla"
+    )
+    keygen.add_argument("--key-file", type=Path, default=DEFAULT_APPROVAL_KEY)
+    issue = approval_commands.add_parser(
+        "issue", help="emite una aprobación para un contrato exacto"
+    )
+    issue.add_argument("--key-file", type=Path, default=DEFAULT_APPROVAL_KEY)
+    issue.add_argument("--output", type=Path, required=True)
+    issue.add_argument("--approver-reference", required=True)
+    issue.add_argument("--expires-in-minutes", type=int, default=60)
+    _add_approval_scope_arguments(issue)
+    verify = approval_commands.add_parser(
+        "verify", help="verifica firma, vigencia y alcance"
+    )
+    verify.add_argument("--key-file", type=Path, default=DEFAULT_APPROVAL_KEY)
+    verify.add_argument("--record", type=Path, required=True)
+    _add_approval_scope_arguments(verify)
 
     providers = subparsers.add_parser(
         "providers", help="lista y valida proveedores de ejecución"
@@ -150,8 +188,38 @@ def _add_routing_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
+def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--task-id", required=True)
+    parser.add_argument("--task-sha256", required=True)
+    parser.add_argument("--branch", required=True)
+    parser.add_argument("--provider", required=True)
+    parser.add_argument("--mode", choices=MODE_VALUES, required=True)
+    parser.add_argument("--policy-version", default="1.0")
+    parser.add_argument("--registry-version", default="1.0")
+    parser.add_argument("--capability", action="append", default=[])
+    parser.add_argument("--local-only", action="store_true")
+    parser.add_argument(
+        "--risk", choices=("low", "medium", "high", "critical"), required=True
+    )
+    parser.add_argument(
+        "--scope", choices=("small", "medium", "large"), required=True
+    )
+    parser.add_argument(
+        "--depth", choices=("basic", "standard", "advanced"), required=True
+    )
+    parser.add_argument("--critical", action="store_true")
+    parser.add_argument("--external-write", action="store_true")
+    parser.add_argument("--destructive-action", action="store_true")
+    parser.add_argument("--secret-access", action="store_true")
+    parser.add_argument("--estimated-input-tokens", type=int, default=0)
+    parser.add_argument("--estimated-output-tokens", type=int, default=0)
+    parser.add_argument("--estimated-cost-usd", default="0")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "approvals":
+        return _run_approvals(args)
     if args.command == "audit":
         return _run_audit(args)
     if args.command == "skills":
@@ -167,25 +235,60 @@ def main(argv: Sequence[str] | None = None) -> int:
         except (OSError, ProviderConfigError, tomllib.TOMLDecodeError) as error:
             print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
             return 2
-        execution_plan = ExecutionPlanner(policy, registry).plan(
+        planner = ExecutionPlanner(policy, registry)
+        execution_plan = planner.plan(
             task,
             usage,
             requirements=ExecutionRequirements(
                 capabilities=tuple(args.capability),
                 allow_remote=not args.local_only,
             ),
-            human_approved=args.human_approved,
+            human_approved=args.human_approved if args.command == "plan" else False,
         )
         if args.command == "plan":
             print(json.dumps(execution_plan.to_dict(), indent=2, sort_keys=True))
             return 0 if execution_plan.execution_allowed else 2
         try:
             prompt = _read_prompt(args.prompt_file)
-            invocation = DryRunExecutionBoundary().prepare(
-                execution_plan,
-                ExecutionRequest(task_id=args.task_id, prompt=prompt),
-            )
-        except (OSError, UnicodeDecodeError, AdapterBoundaryError) as error:
+            request = ExecutionRequest(task_id=args.task_id, prompt=prompt)
+            if execution_plan.decision.approval_required:
+                if args.approval_file is None:
+                    raise ApprovalRecordError(
+                        "a signed approval record is required for this dry run"
+                    )
+                _verify_execution_approval(
+                    args,
+                    execution_plan,
+                    request,
+                    task,
+                    usage,
+                    policy_version=str(policy.config["workspace"]["policy_version"]),
+                )
+                execution_plan = planner.plan(
+                    task,
+                    usage,
+                    requirements=ExecutionRequirements(
+                        capabilities=tuple(args.capability),
+                        allow_remote=not args.local_only,
+                    ),
+                    human_approved=True,
+                )
+            elif args.approval_file is not None:
+                _verify_execution_approval(
+                    args,
+                    execution_plan,
+                    request,
+                    task,
+                    usage,
+                    policy_version=str(policy.config["workspace"]["policy_version"]),
+                )
+            invocation = DryRunExecutionBoundary().prepare(execution_plan, request)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            AdapterBoundaryError,
+            ApprovalRecordError,
+        ) as error:
             print(
                 json.dumps(
                     {"error": str(error), "plan": execution_plan.to_dict()},
@@ -342,6 +445,106 @@ def _run_audit(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _run_approvals(args: argparse.Namespace) -> int:
+    try:
+        if args.approval_command == "keygen":
+            path = create_approval_key(args.key_file)
+            payload: object = {"created": True, "key_file": str(path)}
+        else:
+            authority = ApprovalAuthority.from_key_file(args.key_file)
+            scope = _approval_scope_from_args(args)
+            if args.approval_command == "issue":
+                record = authority.issue(
+                    scope,
+                    args.approver_reference,
+                    expires_in_minutes=args.expires_in_minutes,
+                )
+                path = write_approval_record(args.output, record)
+                payload = {
+                    "issued": True,
+                    "approval_id": record.approval_id,
+                    "expires_at": record.expires_at,
+                    "record": str(path),
+                }
+            else:
+                record = read_approval_record(args.record)
+                verification = authority.verify(record, scope)
+                payload = verification.to_dict()
+                print(json.dumps(payload, indent=2, sort_keys=True))
+                return 0 if verification.valid else 2
+    except (ApprovalRecordError, InvalidOperation, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _approval_scope_from_args(args: argparse.Namespace) -> ApprovalScope:
+    return ApprovalScope(
+        task_id=args.task_id,
+        task_sha256=args.task_sha256,
+        branch=args.branch,
+        provider=args.provider,
+        mode=args.mode,
+        policy_version=args.policy_version,
+        registry_version=args.registry_version,
+        capabilities=tuple(sorted(set(args.capability))),
+        allow_remote=not args.local_only,
+        risk=args.risk,
+        scope=args.scope,
+        depth=args.depth,
+        critical=args.critical,
+        external_write=args.external_write,
+        destructive_action=args.destructive_action,
+        secret_access=args.secret_access,
+        estimated_input_tokens=args.estimated_input_tokens,
+        estimated_output_tokens=args.estimated_output_tokens,
+        estimated_cost_usd=Decimal(args.estimated_cost_usd),
+    )
+
+
+def _verify_execution_approval(
+    args: argparse.Namespace,
+    execution_plan: ExecutionPlan,
+    request: ExecutionRequest,
+    task: TaskProfile,
+    usage: BudgetUsage,
+    *,
+    policy_version: str,
+) -> None:
+    provider = execution_plan.primary_provider
+    if provider is None:
+        raise ApprovalRecordError("cannot approve a plan without a provider")
+    authority = ApprovalAuthority.from_key_file(args.approval_key_file)
+    record = read_approval_record(args.approval_file)
+    expected = ApprovalScope(
+        task_id=request.task_id,
+        task_sha256=request.prompt_sha256,
+        branch=task.branch,
+        provider=provider.name,
+        mode=execution_plan.decision.mode,
+        policy_version=policy_version,
+        registry_version=execution_plan.registry_version,
+        capabilities=tuple(sorted(execution_plan.required_capabilities)),
+        allow_remote=execution_plan.allow_remote,
+        risk=task.risk,
+        scope=task.scope,
+        depth=task.depth,
+        critical=task.critical,
+        external_write=task.external_write,
+        destructive_action=task.destructive_action,
+        secret_access=task.secret_access,
+        estimated_input_tokens=usage.estimated_input_tokens,
+        estimated_output_tokens=usage.estimated_output_tokens,
+        estimated_cost_usd=Decimal(str(usage.estimated_cost_usd)),
+    )
+    verification = authority.verify(record, expected)
+    if not verification.valid:
+        raise ApprovalRecordError(
+            "approval record is invalid: " + ", ".join(verification.reasons)
+        )
 
 
 if __name__ == "__main__":
