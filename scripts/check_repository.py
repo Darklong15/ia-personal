@@ -22,6 +22,8 @@ REQUIRED_PATHS = (
     "CONTRIBUTING.md",
     "SECURITY.md",
     "config/automatic.toml",
+    "config/providers.toml",
+    "docs/provider-adapters.md",
 )
 TEXT_SUFFIXES = {
     ".md",

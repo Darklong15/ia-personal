@@ -17,6 +17,15 @@ from .provider_registry import (
     ProviderDescriptor,
     ProviderRegistry,
 )
+from .provider_adapters import (
+    AdapterBoundaryError,
+    AdapterInvocation,
+    AdapterRegistry,
+    DryRunExecutionBoundary,
+    ExecutionRequest,
+    MetadataOnlyAdapter,
+    ProviderAdapter,
+)
 from .skill_registry import (
     SkillDocument,
     SkillMetadata,
@@ -37,6 +46,13 @@ __all__ = [
     "ProviderConfigError",
     "ProviderDescriptor",
     "ProviderRegistry",
+    "AdapterBoundaryError",
+    "AdapterInvocation",
+    "AdapterRegistry",
+    "DryRunExecutionBoundary",
+    "ExecutionRequest",
+    "MetadataOnlyAdapter",
+    "ProviderAdapter",
     "SkillDocument",
     "SkillMetadata",
     "SkillRegistry",

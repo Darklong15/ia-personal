@@ -10,6 +10,11 @@ from typing import Sequence
 
 from .execution_plan import ExecutionPlanner, ExecutionRequirements
 from .policy import AutomaticPolicy, BudgetUsage, TaskProfile
+from .provider_adapters import (
+    AdapterBoundaryError,
+    DryRunExecutionBoundary,
+    ExecutionRequest,
+)
 from .provider_registry import ProviderConfigError, ProviderRegistry
 from .skill_registry import SkillRegistry, SkillRegistryError
 
@@ -32,15 +37,15 @@ def build_parser() -> argparse.ArgumentParser:
         "plan", help="clasifica una tarea y selecciona proveedores compatibles"
     )
     _add_policy_arguments(plan)
-    plan.add_argument(
-        "--providers-config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+    _add_routing_arguments(plan)
+
+    dry_run = subparsers.add_parser(
+        "dry-run", help="prepara una invocación sanitizada sin ejecutarla"
     )
-    plan.add_argument("--capability", action="append", default=[])
-    plan.add_argument(
-        "--local-only",
-        action="store_true",
-        help="prohíbe proveedores remotos para esta planificación",
-    )
+    _add_policy_arguments(dry_run)
+    _add_routing_arguments(dry_run)
+    dry_run.add_argument("--task-id", required=True)
+    dry_run.add_argument("--prompt-file", type=Path, required=True)
 
     providers = subparsers.add_parser(
         "providers", help="lista y valida proveedores de ejecución"
@@ -89,6 +94,18 @@ def _add_policy_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--human-approved", action="store_true")
 
 
+def _add_routing_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--providers-config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+    )
+    parser.add_argument("--capability", action="append", default=[])
+    parser.add_argument(
+        "--local-only",
+        action="store_true",
+        help="prohíbe proveedores remotos para esta planificación",
+    )
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "skills":
@@ -98,13 +115,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     policy = AutomaticPolicy.from_file(args.config)
     task, usage = _policy_inputs(args)
-    if args.command == "plan":
+    if args.command in {"plan", "dry-run"}:
         try:
             registry = ProviderRegistry.from_file(args.providers_config)
         except (OSError, ProviderConfigError, tomllib.TOMLDecodeError) as error:
             print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
             return 2
-        plan = ExecutionPlanner(policy, registry).plan(
+        execution_plan = ExecutionPlanner(policy, registry).plan(
             task,
             usage,
             requirements=ExecutionRequirements(
@@ -113,8 +130,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             ),
             human_approved=args.human_approved,
         )
-        print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
-        return 0 if plan.execution_allowed else 2
+        if args.command == "plan":
+            print(json.dumps(execution_plan.to_dict(), indent=2, sort_keys=True))
+            return 0 if execution_plan.execution_allowed else 2
+        try:
+            prompt = _read_prompt(args.prompt_file)
+            invocation = DryRunExecutionBoundary().prepare(
+                execution_plan,
+                ExecutionRequest(task_id=args.task_id, prompt=prompt),
+            )
+        except (OSError, UnicodeDecodeError, AdapterBoundaryError) as error:
+            print(
+                json.dumps(
+                    {"error": str(error), "plan": execution_plan.to_dict()},
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 2
+        print(
+            json.dumps(
+                {
+                    "status": "prepared",
+                    "executed": False,
+                    "plan": execution_plan.to_dict(),
+                    "invocation": invocation.to_dict(),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
 
     decision = policy.evaluate(task, usage, human_approved=args.human_approved)
     print(json.dumps(decision.to_dict(), indent=2, sort_keys=True))
@@ -139,6 +185,16 @@ def _policy_inputs(args: argparse.Namespace) -> tuple[TaskProfile, BudgetUsage]:
         monthly_cost_to_date_usd=args.monthly_cost_to_date_usd,
     )
     return task, usage
+
+
+def _read_prompt(path: Path, *, max_bytes: int = 1_000_000) -> str:
+    if not path.is_file():
+        raise OSError(f"prompt file does not exist: {path}")
+    if path.stat().st_size > max_bytes:
+        raise AdapterBoundaryError(
+            f"prompt file exceeds the {max_bytes}-byte dry-run limit"
+        )
+    return path.read_text(encoding="utf-8")
 
 
 def _run_providers(args: argparse.Namespace) -> int:
