@@ -12,6 +12,11 @@ actual sólo prepara una invocación sanitizada; nunca la ejecuta.
 - Valida el adaptador y el modo declarado por el proveedor.
 - Sustituye el prompt por longitud y SHA-256 en la salida auditable.
 - No inicia procesos, abre conexiones, usa credenciales ni transmite contenido.
+- Exige una aprobación firmada y vigente cuando la política marca la tarea como
+  sensible.
+
+Consulta [aprobaciones humanas verificables](approval-records.md) para crear el
+registro limitado a la tarea, ruta, permisos y presupuesto exactos.
 
 ## Simulación desde la CLI
 

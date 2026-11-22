@@ -37,6 +37,9 @@ execution contract.
 - Continue only when `execution_allowed` is `true`.
 - If approval is required, explain the reason and wait for real human approval
   before using `--human-approved`.
+- Treat `--human-approved` as evaluation metadata only. A sensitive `dry-run` or
+  future execution must also verify a signed, unexpired approval record scoped
+  to the exact task, route, permissions, and budget.
 - Never use approval to override `hard_stop`.
 - Re-evaluate if risk, scope, destination, branch, permissions, or projected cost
   changes materially.

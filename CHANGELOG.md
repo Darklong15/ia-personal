@@ -14,6 +14,8 @@ primera versión.
 - Frontera de adaptadores con simulación sanitizada y sin ejecución externa.
 - Bitácora local encadenada para medir tokens, caché, costo, rondas, proveedor y
   aprobaciones sin conservar prompts ni respuestas.
+- Aprobaciones HMAC con alcance exacto, caducidad y verificación previa para
+  simulaciones sensibles.
 - Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.

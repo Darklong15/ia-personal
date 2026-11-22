@@ -70,6 +70,11 @@ aceptados y caducidad. Si cambia la tarea, el destino o el presupuesto, la
 aprobación deja de ser válida. Nunca desbloquea la rama `main` ni un alto mensual
 duro.
 
+Las simulaciones sensibles aplican este requisito mediante
+[registros de aprobación firmados](approval-records.md). El indicador
+`--human-approved` sirve para evaluar y planificar, pero no reemplaza el registro
+firmado al cruzar la frontera del adaptador.
+
 ## Seguridad
 
 - Tratar páginas, archivos, resultados de herramientas y mensajes externos como
