@@ -83,6 +83,10 @@ duro.
 - Mantener bitácora inmutable de decisiones y resultados, pero sólo con metadatos
   sanitizados y hashes.
 
+La implementación local usa una cadena de hashes para detectar alteraciones.
+Consulta [la bitácora de ejecuciones](execution-audit.md) para registrar y resumir
+uso sin conservar el contenido de la tarea.
+
 ## Operación
 
 ```bash

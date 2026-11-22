@@ -1,5 +1,14 @@
 """AI Workspace automatic execution policy."""
 
+from .execution_audit import (
+    APPROVAL_VALUES,
+    STATUS_VALUES,
+    AuditEvent,
+    AuditLedgerError,
+    AuditUsage,
+    AuditVerification,
+    ExecutionAuditLedger,
+)
 from .execution_plan import (
     ExecutionPlan,
     ExecutionPlanner,
@@ -35,6 +44,13 @@ from .skill_registry import (
 )
 
 __all__ = [
+    "APPROVAL_VALUES",
+    "STATUS_VALUES",
+    "AuditEvent",
+    "AuditLedgerError",
+    "AuditUsage",
+    "AuditVerification",
+    "ExecutionAuditLedger",
     "ExecutionPlan",
     "ExecutionPlanner",
     "ExecutionRequirements",
