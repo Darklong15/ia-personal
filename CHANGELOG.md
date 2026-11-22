@@ -9,6 +9,8 @@ primera versión.
 ### Añadido
 
 - Registro portable de Agent Skills con descubrimiento progresivo y validación.
+- Registro de proveedores y planificación segura para ChatGPT, Gemini CLI y
+  agentes locales.
 - Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.
