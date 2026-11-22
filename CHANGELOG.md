@@ -8,6 +8,8 @@ primera versión.
 
 ### Añadido
 
+- Registro portable de Agent Skills con descubrimiento progresivo y validación.
+- Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.
 - Límites de tokens, costos, caché y escalamiento con aprobación humana.
