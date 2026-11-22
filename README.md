@@ -71,6 +71,19 @@ python -m ai_workspace.cli plan \
 Usa `--capability private-context --local-only` para impedir que una tarea salga
 del equipo. Consulta [el registro de proveedores](docs/provider-registry.md).
 
+La frontera de adaptadores también puede preparar una simulación sanitizada sin
+ejecutar servicios ni mostrar el prompt:
+
+```bash
+python -m ai_workspace.cli dry-run \
+  --risk low --scope small --depth basic \
+  --branch feature/mi-cambio \
+  --capability private-context --local-only \
+  --task-id ejemplo-001 --prompt-file .ai-workspace/prompt-local.txt
+```
+
+Consulta [la guía de adaptadores](docs/provider-adapters.md).
+
 ## Flujo de colaboración
 
 El trabajo normal parte de `develob`, usa una rama con propósito y regresa por

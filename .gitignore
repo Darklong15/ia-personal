@@ -153,6 +153,7 @@ activemq-data/
 .env
 .envrc
 .venv
+.ai-workspace/
 .uv-cache/
 env/
 venv/
