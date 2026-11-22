@@ -1,39 +1,59 @@
-"""Command-line interface for the automatic policy."""
+"""Command-line interface for policy, skills, and provider planning."""
 
 from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
+import tomllib
 from typing import Sequence
 
+from .execution_plan import ExecutionPlanner, ExecutionRequirements
 from .policy import AutomaticPolicy, BudgetUsage, TaskProfile
+from .provider_registry import ProviderConfigError, ProviderRegistry
 from .skill_registry import SkillRegistry, SkillRegistryError
 
 
-DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "automatic.toml"
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = ROOT / "config" / "automatic.toml"
+DEFAULT_PROVIDERS_CONFIG = ROOT / "config" / "providers.toml"
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ai-workspace")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
     classify = subparsers.add_parser(
         "classify", help="clasifica una tarea y evalúa sus límites"
     )
-    classify.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    classify.add_argument("--risk", choices=("low", "medium", "high", "critical"), required=True)
-    classify.add_argument("--scope", choices=("small", "medium", "large"), required=True)
-    classify.add_argument("--depth", choices=("basic", "standard", "advanced"), required=True)
-    classify.add_argument("--critical", action="store_true")
-    classify.add_argument("--branch", default="develob")
-    classify.add_argument("--external-write", action="store_true")
-    classify.add_argument("--destructive-action", action="store_true")
-    classify.add_argument("--secret-access", action="store_true")
-    classify.add_argument("--estimated-input-tokens", type=int, default=0)
-    classify.add_argument("--estimated-output-tokens", type=int, default=0)
-    classify.add_argument("--estimated-cost-usd", type=float, default=0.0)
-    classify.add_argument("--monthly-cost-to-date-usd", type=float, default=0.0)
-    classify.add_argument("--human-approved", action="store_true")
+    _add_policy_arguments(classify)
+
+    plan = subparsers.add_parser(
+        "plan", help="clasifica una tarea y selecciona proveedores compatibles"
+    )
+    _add_policy_arguments(plan)
+    plan.add_argument(
+        "--providers-config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+    )
+    plan.add_argument("--capability", action="append", default=[])
+    plan.add_argument(
+        "--local-only",
+        action="store_true",
+        help="prohíbe proveedores remotos para esta planificación",
+    )
+
+    providers = subparsers.add_parser(
+        "providers", help="lista y valida proveedores de ejecución"
+    )
+    provider_commands = providers.add_subparsers(
+        dest="providers_command", required=True
+    )
+    for command in ("list", "validate"):
+        provider_command = provider_commands.add_parser(command)
+        provider_command.add_argument(
+            "--config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+        )
+
     skills = subparsers.add_parser("skills", help="descubre y valida Agent Skills")
     skill_commands = skills.add_subparsers(dest="skills_command", required=True)
     for command in ("list", "validate", "show"):
@@ -46,11 +66,62 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _add_policy_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument(
+        "--risk", choices=("low", "medium", "high", "critical"), required=True
+    )
+    parser.add_argument(
+        "--scope", choices=("small", "medium", "large"), required=True
+    )
+    parser.add_argument(
+        "--depth", choices=("basic", "standard", "advanced"), required=True
+    )
+    parser.add_argument("--critical", action="store_true")
+    parser.add_argument("--branch", default="develob")
+    parser.add_argument("--external-write", action="store_true")
+    parser.add_argument("--destructive-action", action="store_true")
+    parser.add_argument("--secret-access", action="store_true")
+    parser.add_argument("--estimated-input-tokens", type=int, default=0)
+    parser.add_argument("--estimated-output-tokens", type=int, default=0)
+    parser.add_argument("--estimated-cost-usd", type=float, default=0.0)
+    parser.add_argument("--monthly-cost-to-date-usd", type=float, default=0.0)
+    parser.add_argument("--human-approved", action="store_true")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "skills":
         return _run_skills(args)
+    if args.command == "providers":
+        return _run_providers(args)
+
     policy = AutomaticPolicy.from_file(args.config)
+    task, usage = _policy_inputs(args)
+    if args.command == "plan":
+        try:
+            registry = ProviderRegistry.from_file(args.providers_config)
+        except (OSError, ProviderConfigError, tomllib.TOMLDecodeError) as error:
+            print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+            return 2
+        plan = ExecutionPlanner(policy, registry).plan(
+            task,
+            usage,
+            requirements=ExecutionRequirements(
+                capabilities=tuple(args.capability),
+                allow_remote=not args.local_only,
+            ),
+            human_approved=args.human_approved,
+        )
+        print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
+        return 0 if plan.execution_allowed else 2
+
+    decision = policy.evaluate(task, usage, human_approved=args.human_approved)
+    print(json.dumps(decision.to_dict(), indent=2, sort_keys=True))
+    return 0 if decision.execution_allowed else 2
+
+
+def _policy_inputs(args: argparse.Namespace) -> tuple[TaskProfile, BudgetUsage]:
     task = TaskProfile(
         risk=args.risk,
         scope=args.scope,
@@ -67,9 +138,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         estimated_cost_usd=args.estimated_cost_usd,
         monthly_cost_to_date_usd=args.monthly_cost_to_date_usd,
     )
-    decision = policy.evaluate(task, usage, human_approved=args.human_approved)
-    print(json.dumps(decision.to_dict(), indent=2, sort_keys=True))
-    return 0 if decision.execution_allowed else 2
+    return task, usage
+
+
+def _run_providers(args: argparse.Namespace) -> int:
+    try:
+        registry = ProviderRegistry.from_file(args.config)
+    except (OSError, ProviderConfigError, tomllib.TOMLDecodeError) as error:
+        print(
+            json.dumps(
+                {"valid": False, "error": str(error)}, indent=2, sort_keys=True
+            )
+        )
+        return 2
+    if args.providers_command == "validate":
+        payload: object = {
+            "valid": True,
+            "registry_version": registry.version,
+            "providers": len(registry.catalog(include_disabled=True)),
+        }
+    else:
+        payload = [provider.to_dict() for provider in registry.catalog()]
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
 
 
 def _run_skills(args: argparse.Namespace) -> int:
