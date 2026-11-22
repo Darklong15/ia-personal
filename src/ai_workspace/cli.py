@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
 import tomllib
 from typing import Sequence
 
+from .execution_audit import (
+    APPROVAL_VALUES,
+    STATUS_VALUES,
+    AuditEvent,
+    AuditLedgerError,
+    AuditUsage,
+    ExecutionAuditLedger,
+)
 from .execution_plan import ExecutionPlanner, ExecutionRequirements
-from .policy import AutomaticPolicy, BudgetUsage, TaskProfile
+from .policy import AutomaticPolicy, BudgetUsage, MODE_VALUES, TaskProfile
 from .provider_adapters import (
     AdapterBoundaryError,
     DryRunExecutionBoundary,
@@ -22,6 +31,7 @@ from .skill_registry import SkillRegistry, SkillRegistryError
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = ROOT / "config" / "automatic.toml"
 DEFAULT_PROVIDERS_CONFIG = ROOT / "config" / "providers.toml"
+DEFAULT_AUDIT_LEDGER = ROOT / ".ai-workspace" / "audit.jsonl"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -46,6 +56,40 @@ def build_parser() -> argparse.ArgumentParser:
     _add_routing_arguments(dry_run)
     dry_run.add_argument("--task-id", required=True)
     dry_run.add_argument("--prompt-file", type=Path, required=True)
+
+    audit = subparsers.add_parser(
+        "audit", help="registra y verifica metadatos sanitizados de ejecución"
+    )
+    audit_commands = audit.add_subparsers(dest="audit_command", required=True)
+    record = audit_commands.add_parser(
+        "record", help="añade un evento sanitizado a la bitácora"
+    )
+    record.add_argument("--ledger", type=Path, default=DEFAULT_AUDIT_LEDGER)
+    record.add_argument("--task-id", required=True)
+    record.add_argument("--task-sha256", required=True)
+    record.add_argument("--policy-version", default="1.0")
+    record.add_argument("--provider", required=True)
+    record.add_argument("--mode", choices=MODE_VALUES, required=True)
+    record.add_argument("--status", choices=STATUS_VALUES, required=True)
+    record.add_argument(
+        "--approval-status", choices=APPROVAL_VALUES, default="not-required"
+    )
+    record.add_argument("--approval-reference")
+    record.add_argument("--input-tokens", type=int, default=0)
+    record.add_argument("--output-tokens", type=int, default=0)
+    record.add_argument("--cache-read-tokens", type=int, default=0)
+    record.add_argument("--cost-usd", default="0")
+    record.add_argument("--rounds", type=int, default=0)
+    record.add_argument("--agents", type=int, default=1)
+    record.add_argument("--reason-code", action="append", default=[])
+    record.add_argument("--summary-sha256")
+    for command in ("verify", "summary"):
+        audit_command = audit_commands.add_parser(command)
+        audit_command.add_argument(
+            "--ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+        )
+        if command == "summary":
+            audit_command.add_argument("--month", required=True)
 
     providers = subparsers.add_parser(
         "providers", help="lista y valida proveedores de ejecución"
@@ -108,6 +152,8 @@ def _add_routing_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "audit":
+        return _run_audit(args)
     if args.command == "skills":
         return _run_skills(args)
     if args.command == "providers":
@@ -244,6 +290,57 @@ def _run_skills(args: argparse.Namespace) -> int:
         print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
         return 2
     print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_audit(args: argparse.Namespace) -> int:
+    ledger = ExecutionAuditLedger(args.ledger)
+    try:
+        if args.audit_command == "verify":
+            verification = ledger.verify()
+            print(json.dumps(verification.to_dict(), indent=2, sort_keys=True))
+            return 0 if verification.valid else 2
+        if args.audit_command == "summary":
+            payload = ledger.summary(args.month)
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+
+        event = AuditEvent(
+            task_id=args.task_id,
+            task_sha256=args.task_sha256,
+            policy_version=args.policy_version,
+            provider=args.provider,
+            mode=args.mode,
+            status=args.status,
+            approval_status=args.approval_status,
+            approval_reference=args.approval_reference,
+            usage=AuditUsage(
+                input_tokens=args.input_tokens,
+                output_tokens=args.output_tokens,
+                cache_read_tokens=args.cache_read_tokens,
+                cost_usd=Decimal(args.cost_usd),
+                rounds=args.rounds,
+                agents=args.agents,
+            ),
+            reason_codes=tuple(args.reason_code),
+            summary_sha256=args.summary_sha256,
+        )
+        record = ledger.append(event)
+    except (AuditLedgerError, InvalidOperation, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(
+        json.dumps(
+            {
+                "recorded": True,
+                "sequence": record["sequence"],
+                "record_hash": record["record_hash"],
+                "ledger": str(args.ledger),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
     return 0
 
 
