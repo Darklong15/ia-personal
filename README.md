@@ -40,6 +40,21 @@ duro de seguridad o presupuesto.
 Consulta [la política completa](docs/automatic-mode.md) y
 [la decisión de arquitectura](docs/adr/0001-automatic-mode.md).
 
+## Habilidades portables
+
+El catálogo de `.agents/skills/` permite que ChatGPT, Gemini CLI y agentes locales
+descubran capacidades con el mismo contrato y carguen instrucciones sólo cuando
+son relevantes:
+
+```bash
+python -m ai_workspace.cli skills validate
+python -m ai_workspace.cli skills list
+python -m ai_workspace.cli skills show automatic-mode
+```
+
+Consulta [el diseño del registro](docs/skill-registry.md) para crear, validar e
+incorporar habilidades de forma segura.
+
 ## Flujo de colaboración
 
 El trabajo normal parte de `develob`, usa una rama con propósito y regresa por
