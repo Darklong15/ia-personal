@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Sequence
 
 from .policy import AutomaticPolicy, BudgetUsage, TaskProfile
+from .skill_registry import SkillRegistry, SkillRegistryError
 
 
 DEFAULT_CONFIG = Path(__file__).resolve().parents[2] / "config" / "automatic.toml"
@@ -33,11 +34,22 @@ def build_parser() -> argparse.ArgumentParser:
     classify.add_argument("--estimated-cost-usd", type=float, default=0.0)
     classify.add_argument("--monthly-cost-to-date-usd", type=float, default=0.0)
     classify.add_argument("--human-approved", action="store_true")
+    skills = subparsers.add_parser("skills", help="descubre y valida Agent Skills")
+    skill_commands = skills.add_subparsers(dest="skills_command", required=True)
+    for command in ("list", "validate", "show"):
+        skill_command = skill_commands.add_parser(command)
+        skill_command.add_argument(
+            "--root", type=Path, default=Path(".agents") / "skills"
+        )
+        if command == "show":
+            skill_command.add_argument("name")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "skills":
+        return _run_skills(args)
     policy = AutomaticPolicy.from_file(args.config)
     task = TaskProfile(
         risk=args.risk,
@@ -58,6 +70,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     decision = policy.evaluate(task, usage, human_approved=args.human_approved)
     print(json.dumps(decision.to_dict(), indent=2, sort_keys=True))
     return 0 if decision.execution_allowed else 2
+
+
+def _run_skills(args: argparse.Namespace) -> int:
+    registry = SkillRegistry([args.root])
+    if args.skills_command == "validate":
+        issues = registry.validate()
+        errors = tuple(issue for issue in issues if issue.severity == "error")
+        print(
+            json.dumps(
+                {
+                    "valid": not errors,
+                    "issues": [issue.to_dict() for issue in issues],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0 if not errors else 2
+    try:
+        if args.skills_command == "list":
+            payload = [metadata.to_dict() for metadata in registry.catalog()]
+        else:
+            payload = registry.load(args.name).to_dict()
+    except (KeyError, SkillRegistryError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
 
 
 if __name__ == "__main__":
