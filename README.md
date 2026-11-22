@@ -84,6 +84,20 @@ python -m ai_workspace.cli dry-run \
 
 Consulta [la guía de adaptadores](docs/provider-adapters.md).
 
+## Medición y auditoría
+
+Las ejecuciones pueden registrar tokens, lecturas de caché, costo, rondas,
+proveedor y aprobación en una bitácora local que no admite prompts ni respuestas:
+
+```bash
+python -m ai_workspace.cli audit verify
+python -m ai_workspace.cli audit summary --month 2026-11
+```
+
+Cada evento se enlaza con el anterior mediante SHA-256. Si el archivo cambia, la
+verificación falla y se bloquean nuevas incorporaciones. Consulta
+[la guía de auditoría](docs/execution-audit.md).
+
 ## Flujo de colaboración
 
 El trabajo normal parte de `develob`, usa una rama con propósito y regresa por
