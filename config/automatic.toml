@@ -70,18 +70,6 @@ max_parallel_agents = 5
 summary_trigger_ratio = 0.80
 cache_ttl_seconds = 86400
 
-[providers.chatgpt]
-enabled = true
-cost_accounting = "provider-reported"
-
-[providers.gemini_cli]
-enabled = true
-cost_accounting = "provider-reported"
-
-[providers.local]
-enabled = true
-cost_accounting = "estimated-energy-and-runtime"
-
 [approval]
 risks = ["high", "critical"]
 critical_always = true

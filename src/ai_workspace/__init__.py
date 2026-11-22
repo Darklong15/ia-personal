@@ -1,5 +1,10 @@
 """AI Workspace automatic execution policy."""
 
+from .execution_plan import (
+    ExecutionPlan,
+    ExecutionPlanner,
+    ExecutionRequirements,
+)
 from .policy import (
     AutomaticPolicy,
     BudgetUsage,
@@ -21,6 +26,9 @@ from .skill_registry import (
 )
 
 __all__ = [
+    "ExecutionPlan",
+    "ExecutionPlanner",
+    "ExecutionRequirements",
     "AutomaticPolicy",
     "BudgetUsage",
     "Decision",
