@@ -7,6 +7,13 @@ from .policy import (
     PolicyConfigError,
     TaskProfile,
 )
+from .skill_registry import (
+    SkillDocument,
+    SkillMetadata,
+    SkillRegistry,
+    SkillRegistryError,
+    SkillValidationIssue,
+)
 
 __all__ = [
     "AutomaticPolicy",
@@ -14,4 +21,9 @@ __all__ = [
     "Decision",
     "PolicyConfigError",
     "TaskProfile",
+    "SkillDocument",
+    "SkillMetadata",
+    "SkillRegistry",
+    "SkillRegistryError",
+    "SkillValidationIssue",
 ]

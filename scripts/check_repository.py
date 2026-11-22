@@ -12,6 +12,8 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 REQUIRED_PATHS = (
+    ".agents/skills/automatic-mode/SKILL.md",
+    ".agents/skills/repository-development/SKILL.md",
     ".github/CODEOWNERS",
     ".github/PULL_REQUEST_TEMPLATE.md",
     ".github/workflows/branch-policy.yml",
