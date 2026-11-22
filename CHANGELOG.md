@@ -12,6 +12,8 @@ primera versión.
 - Registro de proveedores y planificación segura para ChatGPT, Gemini CLI y
   agentes locales.
 - Frontera de adaptadores con simulación sanitizada y sin ejecución externa.
+- Bitácora local encadenada para medir tokens, caché, costo, rondas, proveedor y
+  aprobaciones sin conservar prompts ni respuestas.
 - Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.

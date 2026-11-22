@@ -36,6 +36,7 @@ incorporen por accidente al repositorio.
 ## Próxima etapa
 
 Cada integración real deberá vivir detrás de su adaptador, volver a validar el
-plan inmediatamente antes del efecto externo y registrar uso y costo reportado.
+plan inmediatamente antes del efecto externo y registrar uso y costo reportado
+en la [bitácora de ejecuciones](execution-audit.md).
 Las conexiones remotas y los subprocesos requerirán autorización específica y
 pruebas de integración independientes.

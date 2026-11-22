@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from datetime import datetime, timezone
 import io
 import json
 from pathlib import Path
@@ -147,6 +148,104 @@ class CliTests(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(2, exit_code)
         self.assertIn("not authorized", result["error"])
+
+    def test_audit_commands_record_verify_and_summarize_usage(self) -> None:
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "audit.jsonl"
+            record_output = io.StringIO()
+            with contextlib.redirect_stdout(record_output):
+                record_exit = main(
+                    [
+                        "audit",
+                        "record",
+                        "--ledger",
+                        str(ledger),
+                        "--task-id",
+                        "cli-audit-001",
+                        "--task-sha256",
+                        "a" * 64,
+                        "--provider",
+                        "local",
+                        "--mode",
+                        "quality",
+                        "--status",
+                        "succeeded",
+                        "--approval-status",
+                        "approved",
+                        "--approval-reference",
+                        "approval-cli-001",
+                        "--input-tokens",
+                        "120",
+                        "--output-tokens",
+                        "30",
+                        "--cache-read-tokens",
+                        "20",
+                        "--cost-usd",
+                        "0.50",
+                        "--rounds",
+                        "2",
+                        "--reason-code",
+                        "human_approval_recorded",
+                    ]
+                )
+            verify_output = io.StringIO()
+            with contextlib.redirect_stdout(verify_output):
+                verify_exit = main(
+                    ["audit", "verify", "--ledger", str(ledger)]
+                )
+            summary_output = io.StringIO()
+            with contextlib.redirect_stdout(summary_output):
+                summary_exit = main(
+                    [
+                        "audit",
+                        "summary",
+                        "--ledger",
+                        str(ledger),
+                        "--month",
+                        month,
+                    ]
+                )
+
+        recorded = json.loads(record_output.getvalue())
+        verified = json.loads(verify_output.getvalue())
+        summary = json.loads(summary_output.getvalue())
+        self.assertEqual(0, record_exit)
+        self.assertTrue(recorded["recorded"])
+        self.assertEqual(0, verify_exit)
+        self.assertTrue(verified["valid"])
+        self.assertEqual(0, summary_exit)
+        self.assertEqual("0.5", summary["cost_usd"])
+        self.assertEqual(150, summary["total_tokens"])
+
+    def test_audit_command_rejects_unapproved_success(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "audit",
+                        "record",
+                        "--ledger",
+                        str(Path(directory) / "audit.jsonl"),
+                        "--task-id",
+                        "cli-audit-blocked",
+                        "--task-sha256",
+                        "a" * 64,
+                        "--provider",
+                        "local",
+                        "--mode",
+                        "quality",
+                        "--status",
+                        "succeeded",
+                        "--approval-status",
+                        "required",
+                    ]
+                )
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(2, exit_code)
+        self.assertIn("unapproved", result["error"])
 
 
 if __name__ == "__main__":
