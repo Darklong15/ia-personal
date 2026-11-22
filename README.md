@@ -55,6 +55,22 @@ python -m ai_workspace.cli skills show automatic-mode
 Consulta [el diseño del registro](docs/skill-registry.md) para crear, validar e
 incorporar habilidades de forma segura.
 
+## Proveedores y planificación
+
+El workspace registra ChatGPT, Gemini CLI y agentes locales sin conectarse a
+ellos durante la planificación:
+
+```bash
+python -m ai_workspace.cli providers validate
+python -m ai_workspace.cli providers list
+python -m ai_workspace.cli plan \
+  --risk medium --scope medium --depth standard \
+  --branch feature/mi-cambio
+```
+
+Usa `--capability private-context --local-only` para impedir que una tarea salga
+del equipo. Consulta [el registro de proveedores](docs/provider-registry.md).
+
 ## Flujo de colaboración
 
 El trabajo normal parte de `develob`, usa una rama con propósito y regresa por
