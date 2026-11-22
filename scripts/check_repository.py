@@ -23,6 +23,7 @@ REQUIRED_PATHS = (
     "SECURITY.md",
     "config/automatic.toml",
     "config/providers.toml",
+    "docs/approval-records.md",
     "docs/execution-audit.md",
     "docs/provider-adapters.md",
 )

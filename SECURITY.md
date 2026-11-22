@@ -27,7 +27,12 @@ prueba de regresión y una estrategia de rotación para cualquier secreto expues
 - configuración de tokens y costos;
 - integración con ChatGPT, Gemini CLI y agentes locales;
 - manejo de credenciales, caché, registros y contenido externo;
+- claves locales y registros de aprobación humana;
 - automatizaciones y flujos de GitHub.
 
 No se aceptan credenciales reales en pruebas. Usa valores claramente ficticios y
 revoca de inmediato cualquier secreto enviado por error.
+
+La clave HMAC de aprobaciones debe permanecer en `.ai-workspace/`, con acceso
+limitado mediante el sistema operativo. Si se copia o expone, deja de emitir
+aprobaciones, elimina la clave comprometida y genera una nueva.
