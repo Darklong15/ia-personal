@@ -22,10 +22,12 @@ REQUIRED_PATHS = (
     "CONTRIBUTING.md",
     "SECURITY.md",
     "config/automatic.toml",
+    "config/gemini_cli.toml",
     "config/local_execution.toml",
     "config/providers.toml",
     "docs/approval-records.md",
     "docs/execution-audit.md",
+    "docs/gemini-cli-execution.md",
     "docs/local-execution.md",
     "docs/provider-adapters.md",
 )

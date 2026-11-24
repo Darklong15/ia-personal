@@ -1,0 +1,10 @@
+[gemini_cli]
+version = "1.0"
+minimum_version = "0.68.0"
+workdir = ".ai-workspace/gemini-runtime"
+timeout_ms = 120000
+version_timeout_ms = 5000
+max_input_bytes = 1000000
+max_output_bytes = 2000000
+poll_interval_ms = 10
+executable_paths = []
