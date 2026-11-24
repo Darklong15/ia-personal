@@ -1,9 +1,9 @@
 # Adaptadores de proveedores
 
 Los adaptadores forman la frontera entre el planificador y las integraciones con
-ChatGPT, Gemini CLI y agentes locales. ChatGPT y Gemini sólo preparan invocaciones
-sanitizadas. El adaptador `local` también puede cruzar una frontera de proceso
-controlada y auditada.
+ChatGPT, Gemini CLI y agentes locales. ChatGPT sólo prepara invocaciones
+sanitizadas. Los adaptadores `local` y `gemini-cli` pueden cruzar fronteras de
+proceso controladas y auditadas.
 
 ## Garantías actuales
 
@@ -17,8 +17,10 @@ controlada y auditada.
   sensible.
 
 Las garantías anteriores corresponden a `dry-run`. `local-run` añade un proceso
-permitido con `shell=False`, entrada por `stdin`, entorno mínimo y límites. Consulta
-[la guía de ejecución local](local-execution.md).
+permitido sin red. `gemini-run` añade una llamada remota por una instalación de
+Gemini CLI validada, manteniendo `shell=False`, entrada por `stdin`, entorno
+permitido explícitamente y límites. Consulta [la guía de ejecución local](local-execution.md)
+y [la guía de Gemini CLI](gemini-cli-execution.md).
 
 Consulta [aprobaciones humanas verificables](approval-records.md) para crear el
 registro limitado a la tarea, ruta, permisos y presupuesto exactos.
@@ -43,10 +45,9 @@ invocación. El texto del prompt no aparece en JSON.
 `.ai-workspace/` está excluido de Git para evitar que prompts o estado local se
 incorporen por accidente al repositorio.
 
-## Próxima etapa
+## Estado de integraciones
 
-Las integraciones reales de ChatGPT y Gemini deberán vivir detrás de sus
-adaptadores, volver a validar el plan inmediatamente antes del efecto externo y
-registrar uso y costo reportado en la
-[bitácora de ejecuciones](execution-audit.md). Las conexiones remotas requerirán
-autorización específica y pruebas de integración independientes.
+Gemini CLI ya vuelve a validar el plan antes del efecto remoto y registra uso
+reportado o estimado en la [bitácora de ejecuciones](execution-audit.md). La
+integración real de ChatGPT permanece deshabilitada y deberá incorporarse en otro
+PR con autorización y pruebas independientes.

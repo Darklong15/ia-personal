@@ -19,6 +19,7 @@ class ExecutionRequirements:
 
     capabilities: tuple[str, ...] = ()
     allow_remote: bool = True
+    provider: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +90,12 @@ class ExecutionPlanner:
             for provider in candidates
             if usage.estimated_total_tokens <= provider.max_context_tokens
         )
+        if requirements.provider is not None:
+            candidates = tuple(
+                provider
+                for provider in candidates
+                if provider.name == requirements.provider
+            )
         reasons = list(decision.reasons)
         hard_stop = decision.hard_stop
         if not candidates:

@@ -29,6 +29,8 @@ prueba de regresión y una estrategia de rotación para cualquier secreto expues
 - manejo de credenciales, caché, registros y contenido externo;
 - claves locales y registros de aprobación humana;
 - procesos locales, listas de ejecutables, límites y entorno sanitizado;
+- Gemini CLI con ruta absoluta, versión mínima, `shell=False`, entrada por
+  `stdin`, credenciales del proveedor permitidas explícitamente y salida privada;
 - automatizaciones y flujos de GitHub.
 
 No se aceptan credenciales reales en pruebas. Usa valores claramente ficticios y
@@ -37,3 +39,8 @@ revoca de inmediato cualquier secreto enviado por error.
 La clave HMAC de aprobaciones debe permanecer en `.ai-workspace/`, con acceso
 limitado mediante el sistema operativo. Si se copia o expone, deja de emitir
 aprobaciones, elimina la clave comprometida y genera una nueva.
+
+El adaptador de Gemini sólo reenvía variables de autenticación específicas del
+proveedor. No hereda el entorno general y no admite `private-context` ni
+`--local-only`. La salida y los errores del proceso son transitorios; la CLI y la
+bitácora conservan únicamente códigos, tamaños, hashes y métricas sanitizadas.
