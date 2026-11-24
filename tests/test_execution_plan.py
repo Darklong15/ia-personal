@@ -90,6 +90,36 @@ class ExecutionPlannerTests(unittest.TestCase):
         self.assertTrue(plan.hard_stop)
         self.assertIsNone(plan.primary_provider)
 
+    def test_required_provider_selects_compatible_remote_adapter(self) -> None:
+        plan = self.planner.plan(
+            TaskProfile(
+                risk="medium",
+                scope="medium",
+                depth="standard",
+                branch="feature/gemini-cli-execution",
+            ),
+            requirements=ExecutionRequirements(provider="gemini_cli"),
+        )
+
+        self.assertEqual("gemini_cli", plan.primary_provider.name)
+        self.assertEqual((), plan.fallback_providers)
+
+    def test_required_remote_provider_respects_local_only(self) -> None:
+        plan = self.planner.plan(
+            TaskProfile(
+                risk="low",
+                scope="small",
+                depth="basic",
+                branch="feature/gemini-cli-execution",
+            ),
+            requirements=ExecutionRequirements(
+                provider="gemini_cli", allow_remote=False
+            ),
+        )
+
+        self.assertTrue(plan.hard_stop)
+        self.assertIsNone(plan.primary_provider)
+
     def test_blank_capability_is_rejected(self) -> None:
         with self.assertRaisesRegex(ValueError, "blank"):
             self.planner.plan(

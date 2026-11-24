@@ -26,6 +26,11 @@ from .execution_audit import (
     ExecutionAuditLedger,
 )
 from .execution_plan import ExecutionPlan, ExecutionPlanner, ExecutionRequirements
+from .gemini_cli_execution import (
+    GeminiCliConfig,
+    GeminiCliExecutionBoundary,
+    GeminiCliExecutionError,
+)
 from .local_execution import (
     LocalExecutionBoundary,
     LocalExecutionCatalog,
@@ -47,6 +52,7 @@ DEFAULT_PROVIDERS_CONFIG = ROOT / "config" / "providers.toml"
 DEFAULT_AUDIT_LEDGER = ROOT / ".ai-workspace" / "audit.jsonl"
 DEFAULT_APPROVAL_KEY = ROOT / ".ai-workspace" / "approval.key"
 DEFAULT_LOCAL_CONFIG = ROOT / "config" / "local_execution.toml"
+DEFAULT_GEMINI_CONFIG = ROOT / "config" / "gemini_cli.toml"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -97,6 +103,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
     )
     local_run.add_argument("--simulate", action="store_true")
+
+    gemini_run = subparsers.add_parser(
+        "gemini-run", help="ejecuta Gemini CLI con autorización y auditoría"
+    )
+    _add_policy_arguments(gemini_run)
+    _add_routing_arguments(gemini_run)
+    gemini_run.add_argument(
+        "--gemini-config", type=Path, default=DEFAULT_GEMINI_CONFIG
+    )
+    gemini_run.add_argument("--gemini-executable", type=Path)
+    gemini_run.add_argument("--task-id", required=True)
+    gemini_run.add_argument("--prompt-file", type=Path, required=True)
+    gemini_run.add_argument("--approval-file", type=Path)
+    gemini_run.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    gemini_run.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
 
     audit = subparsers.add_parser(
         "audit", help="registra y verifica metadatos sanitizados de ejecución"
@@ -246,6 +271,8 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "gemini-run":
+        return _run_gemini(args)
     if args.command == "local-run":
         return _run_local(args)
     if args.command == "approvals":
@@ -524,6 +551,75 @@ def _run_local(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {"error": str(error), "error_code": code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    return 0 if result.succeeded else 2
+
+
+def _run_gemini(args: argparse.Namespace) -> int:
+    try:
+        policy = AutomaticPolicy.from_file(args.config)
+        providers = ProviderRegistry.from_file(args.providers_config)
+        config = GeminiCliConfig.from_file(
+            args.gemini_config, workspace_root=ROOT
+        )
+        prompt = _read_prompt(
+            args.prompt_file, max_bytes=config.limits.max_input_bytes
+        )
+        task, usage = _policy_inputs(args)
+        approval_record = (
+            read_approval_record(args.approval_file)
+            if args.approval_file is not None
+            else None
+        )
+        approval_authority = (
+            ApprovalAuthority.from_key_file(args.approval_key_file)
+            if args.approval_file is not None
+            else None
+        )
+        result = GeminiCliExecutionBoundary(
+            policy=policy,
+            providers=providers,
+            config=config,
+            audit_ledger=ExecutionAuditLedger(args.audit_ledger),
+        ).execute(
+            task=task,
+            usage=usage,
+            request=ExecutionRequest(task_id=args.task_id, prompt=prompt),
+            approval_authority=approval_authority,
+            approval_record=approval_record,
+            capabilities=tuple(args.capability),
+            allow_remote=not args.local_only,
+            executable=args.gemini_executable,
+        )
+    except GeminiCliExecutionError as error:
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": error.code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    except (
+        AdapterBoundaryError,
+        ApprovalRecordError,
+        AuditLedgerError,
+        OSError,
+        ProviderConfigError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+    ):
+        print(
+            json.dumps(
+                {
+                    "error": "Gemini CLI execution could not be prepared",
+                    "error_code": "gemini_execution_error",
+                },
                 indent=2,
                 sort_keys=True,
             )
