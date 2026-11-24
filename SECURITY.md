@@ -28,6 +28,7 @@ prueba de regresión y una estrategia de rotación para cualquier secreto expues
 - integración con ChatGPT, Gemini CLI y agentes locales;
 - manejo de credenciales, caché, registros y contenido externo;
 - claves locales y registros de aprobación humana;
+- procesos locales, listas de ejecutables, límites y entorno sanitizado;
 - automatizaciones y flujos de GitHub.
 
 No se aceptan credenciales reales en pruebas. Usa valores claramente ficticios y

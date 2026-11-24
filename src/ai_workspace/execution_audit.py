@@ -20,9 +20,17 @@ from uuid import uuid4
 from .policy import MODE_VALUES
 
 
-AUDIT_SCHEMA_VERSION = 1
+AUDIT_SCHEMA_VERSION = 2
+SUPPORTED_AUDIT_SCHEMA_VERSIONS = (1, 2)
 GENESIS_HASH = "0" * 64
-STATUS_VALUES = ("prepared", "succeeded", "failed", "blocked", "cancelled")
+STATUS_VALUES = (
+    "prepared",
+    "succeeded",
+    "failed",
+    "blocked",
+    "cancelled",
+    "timed-out",
+)
 APPROVAL_VALUES = ("not-required", "required", "approved", "denied", "expired")
 SAFE_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 REASON_CODE_PATTERN = re.compile(r"^[a-z][a-z0-9._-]{0,63}$")
@@ -74,6 +82,82 @@ class AuditUsage:
 
 
 @dataclass(frozen=True, slots=True)
+class AuditExecution:
+    """Sanitized process metrics without command, prompt, or response content."""
+
+    duration_ms: int = 0
+    exit_code: int | None = None
+    input_bytes: int = 0
+    stdout_bytes: int = 0
+    stderr_bytes: int = 0
+    timed_out: bool = False
+    cancelled: bool = False
+    output_limited: bool = False
+    simulated: bool = False
+    stdout_sha256: str | None = None
+    stderr_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        for name in (
+            "duration_ms",
+            "input_bytes",
+            "stdout_bytes",
+            "stderr_bytes",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise AuditLedgerError(f"{name} must be a non-negative integer")
+        if self.exit_code is not None and type(self.exit_code) is not int:
+            raise AuditLedgerError("exit_code must be an integer or null")
+        for name in ("timed_out", "cancelled", "output_limited", "simulated"):
+            if type(getattr(self, name)) is not bool:
+                raise AuditLedgerError(f"{name} must be a boolean")
+        for name in ("stdout_sha256", "stderr_sha256"):
+            value = getattr(self, name)
+            if value is not None:
+                _validate_sha256(name, value)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "duration_ms": self.duration_ms,
+            "exit_code": self.exit_code,
+            "input_bytes": self.input_bytes,
+            "stdout_bytes": self.stdout_bytes,
+            "stderr_bytes": self.stderr_bytes,
+            "timed_out": self.timed_out,
+            "cancelled": self.cancelled,
+            "output_limited": self.output_limited,
+            "simulated": self.simulated,
+            "stdout_sha256": self.stdout_sha256,
+            "stderr_sha256": self.stderr_sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, value: object) -> "AuditExecution":
+        if not isinstance(value, dict) or set(value) != {
+            "duration_ms",
+            "exit_code",
+            "input_bytes",
+            "stdout_bytes",
+            "stderr_bytes",
+            "timed_out",
+            "cancelled",
+            "output_limited",
+            "simulated",
+            "stdout_sha256",
+            "stderr_sha256",
+        }:
+            raise AuditLedgerError("execution fields do not match audit schema")
+        try:
+            result = cls(**value)
+        except TypeError as error:
+            raise AuditLedgerError("execution contains invalid value types") from error
+        if result.to_dict() != value:
+            raise AuditLedgerError("execution values are not canonical")
+        return result
+
+
+@dataclass(frozen=True, slots=True)
 class AuditEvent:
     """Validated metadata for one execution lifecycle event."""
 
@@ -88,6 +172,7 @@ class AuditEvent:
     approval_reference: str | None = None
     reason_codes: tuple[str, ...] = ()
     summary_sha256: str | None = None
+    execution: AuditExecution | None = None
 
     def __post_init__(self) -> None:
         for name in ("task_id", "policy_version", "provider"):
@@ -122,6 +207,13 @@ class AuditEvent:
         for code in self.reason_codes:
             if not REASON_CODE_PATTERN.fullmatch(code):
                 raise AuditLedgerError(f"unsafe reason code: {code!r}")
+        if self.execution is not None:
+            if self.status == "succeeded" and self.execution.exit_code != 0:
+                raise AuditLedgerError("successful process events require exit_code 0")
+            if self.status == "timed-out" and not self.execution.timed_out:
+                raise AuditLedgerError("timed-out events require timed_out metrics")
+            if self.status == "cancelled" and not self.execution.cancelled:
+                raise AuditLedgerError("cancelled events require cancelled metrics")
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +266,9 @@ class ExecutionAuditLedger:
             "usage": event.usage.to_dict(),
             "reason_codes": list(event.reason_codes),
             "summary_sha256": event.summary_sha256,
+            "execution": (
+                event.execution.to_dict() if event.execution is not None else None
+            ),
             "previous_hash": previous_hash,
         }
         record["record_hash"] = _record_hash(record)
@@ -273,7 +368,7 @@ def _validate_record(
 ) -> None:
     if not isinstance(candidate, dict):
         raise AuditLedgerError("record must be a JSON object")
-    required = {
+    common = {
         "schema_version",
         "sequence",
         "event_id",
@@ -291,10 +386,15 @@ def _validate_record(
         "previous_hash",
         "record_hash",
     }
+    schema_version = candidate.get("schema_version")
+    if schema_version == 1:
+        required = common
+    elif schema_version == 2:
+        required = common | {"execution"}
+    else:
+        raise AuditLedgerError("unsupported schema version")
     if set(candidate) != required:
         raise AuditLedgerError("record fields do not match audit schema")
-    if candidate["schema_version"] != AUDIT_SCHEMA_VERSION:
-        raise AuditLedgerError("unsupported schema version")
     if candidate["sequence"] != expected_sequence:
         raise AuditLedgerError("sequence is not contiguous")
     _validate_safe_id("event_id", candidate["event_id"])
@@ -338,6 +438,9 @@ def _validate_record(
         isinstance(code, str) for code in reason_codes
     ):
         raise AuditLedgerError("reason_codes must be a string list")
+    execution = None
+    if schema_version == 2 and candidate["execution"] is not None:
+        execution = AuditExecution.from_dict(candidate["execution"])
     try:
         AuditEvent(
             task_id=candidate["task_id"],
@@ -351,6 +454,7 @@ def _validate_record(
             usage=parsed_usage,
             reason_codes=tuple(reason_codes),
             summary_sha256=candidate["summary_sha256"],
+            execution=execution,
         )
     except TypeError as error:
         raise AuditLedgerError("record contains invalid value types") from error

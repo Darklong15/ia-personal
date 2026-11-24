@@ -22,9 +22,11 @@ REQUIRED_PATHS = (
     "CONTRIBUTING.md",
     "SECURITY.md",
     "config/automatic.toml",
+    "config/local_execution.toml",
     "config/providers.toml",
     "docs/approval-records.md",
     "docs/execution-audit.md",
+    "docs/local-execution.md",
     "docs/provider-adapters.md",
 )
 TEXT_SUFFIXES = {

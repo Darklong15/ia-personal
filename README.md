@@ -111,6 +111,22 @@ python -m ai_workspace.cli approvals verify --help
 La clave y los registros viven localmente en `.ai-workspace/`. Consulta
 [la guía de aprobaciones](docs/approval-records.md).
 
+## Ejecución local
+
+El primer flujo operativo usa exclusivamente el adaptador local, programas
+permitidos, `stdin`, `shell=False`, entorno mínimo, límites y auditoría:
+
+```bash
+python -m ai_workspace.cli local-run \
+  --risk low --scope small --depth basic \
+  --branch feature/local-execution \
+  --task-id local-001 \
+  --prompt-file .ai-workspace/local-001.txt
+```
+
+Consulta [la guía de ejecución local](docs/local-execution.md). Esta etapa no
+habilita conexiones reales con ChatGPT ni Gemini.
+
 ## Flujo de colaboración
 
 El trabajo normal parte de `develob`, usa una rama con propósito y regresa por
