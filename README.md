@@ -125,7 +125,25 @@ python -m ai_workspace.cli local-run \
 ```
 
 Consulta [la guía de ejecución local](docs/local-execution.md). Esta etapa no
-habilita conexiones reales con ChatGPT ni Gemini.
+habilita conexiones reales con ChatGPT.
+
+## Ejecución con Gemini CLI
+
+El adaptador `gemini-cli` puede ejecutar una instalación compatible mediante una
+ruta absoluta conocida, entrada por `stdin`, JSON estructurado, límites y
+auditoría. ChatGPT permanece en modo de preparación sin conexión real.
+
+```bash
+python -m ai_workspace.cli gemini-run \
+  --risk low --scope small --depth basic \
+  --branch feature/gemini-cli-execution \
+  --task-id gemini-001 \
+  --prompt-file .ai-workspace/gemini-001.txt
+```
+
+La CLI sólo muestra estado, hashes y métricas sanitizadas; la respuesta privada
+no se imprime ni se guarda en la bitácora. Consulta
+[la guía de Gemini CLI](docs/gemini-cli-execution.md).
 
 ## Flujo de colaboración
 

@@ -8,6 +8,10 @@ detecta durante la verificación.
 El esquema versión 2 añade métricas sanitizadas de procesos locales y conserva la
 lectura de registros versión 1.
 
+Gemini CLI añade los códigos `provider_usage_reported` o `usage_estimated` para
+distinguir tokens medidos por el proveedor de las estimaciones previas. El costo
+permanece identificado como estimado porque Gemini CLI no lo reporta directamente.
+
 ## Datos registrados
 
 - identificador y huella SHA-256 de la tarea;

@@ -8,12 +8,10 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import threading
-from time import monotonic
 import tomllib
-from typing import Any, BinaryIO
+from typing import Any
 
 from .approval_records import ApprovalAuthority, ApprovalRecord, ApprovalScope
 from .execution_audit import (
@@ -24,6 +22,7 @@ from .execution_audit import (
 )
 from .execution_plan import ExecutionPlan, ExecutionPlanner, ExecutionRequirements
 from .policy import AutomaticPolicy, BudgetUsage, TaskProfile
+from .process_execution import ProcessOutcome, run_bounded_process
 from .provider_adapters import DryRunExecutionBoundary, ExecutionRequest
 from .provider_registry import ProviderRegistry
 
@@ -283,23 +282,6 @@ class LocalExecutionResult:
         }
 
 
-@dataclass(frozen=True, slots=True)
-class _ProcessOutcome:
-    status: str
-    reason_code: str
-    exit_code: int | None
-    duration_ms: int
-    input_bytes: int
-    stdout_bytes: int
-    stderr_bytes: int
-    stdout: bytes = field(repr=False)
-    stderr: bytes = field(repr=False)
-    timed_out: bool = False
-    cancelled: bool = False
-    output_limited: bool = False
-    simulated: bool = False
-
-
 class LocalExecutionBoundary:
     """Authorize, execute, and audit one allowlisted local program."""
 
@@ -536,7 +518,7 @@ class LocalExecutionBoundary:
 
     def _simulate(
         self, program: LocalProgramSpec, request: ExecutionRequest
-    ) -> _ProcessOutcome:
+    ) -> ProcessOutcome:
         payload = json.dumps(
             {
                 "input_bytes": len(request.prompt.encode("utf-8")),
@@ -550,7 +532,7 @@ class LocalExecutionBoundary:
         ).encode("utf-8")
         limited = len(payload) > self.catalog.limits.max_output_bytes
         captured = payload[: self.catalog.limits.max_output_bytes]
-        return _ProcessOutcome(
+        return ProcessOutcome(
             status="failed" if limited else "succeeded",
             reason_code=(
                 "output_limit_exceeded" if limited else "local_execution_succeeded"
@@ -571,133 +553,15 @@ class LocalExecutionBoundary:
         program: LocalProgramSpec,
         prompt: bytes,
         cancel_event: threading.Event,
-    ) -> _ProcessOutcome:
-        started = monotonic()
-        try:
-            process = subprocess.Popen(
-                list(program.command),
-                shell=False,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                cwd=self.catalog.workdir,
-                env=_sanitized_environment(),
-            )
-        except OSError:
-            return _ProcessOutcome(
-                status="failed",
-                reason_code="process_spawn_failed",
-                exit_code=None,
-                duration_ms=_elapsed_ms(started),
-                input_bytes=len(prompt),
-                stdout_bytes=0,
-                stderr_bytes=0,
-                stdout=b"",
-                stderr=b"",
-            )
-
-        stdout_buffer = bytearray()
-        stderr_buffer = bytearray()
-        observed = {"stdout": 0, "stderr": 0}
-        lock = threading.Lock()
-        output_limit = threading.Event()
-        readers = (
-            threading.Thread(
-                target=_read_bounded,
-                args=(
-                    process.stdout,
-                    stdout_buffer,
-                    "stdout",
-                    observed,
-                    lock,
-                    output_limit,
-                    self.catalog.limits.max_output_bytes,
-                ),
-                daemon=True,
-            ),
-            threading.Thread(
-                target=_read_bounded,
-                args=(
-                    process.stderr,
-                    stderr_buffer,
-                    "stderr",
-                    observed,
-                    lock,
-                    output_limit,
-                    self.catalog.limits.max_output_bytes,
-                ),
-                daemon=True,
-            ),
-        )
-        writer = threading.Thread(
-            target=_write_input,
-            args=(process.stdin, prompt),
-            daemon=True,
-        )
-        for reader in readers:
-            reader.start()
-        writer.start()
-
-        terminal_reason: str | None = None
-        try:
-            while process.poll() is None:
-                if cancel_event.is_set():
-                    terminal_reason = "cancelled"
-                    process.kill()
-                    break
-                if output_limit.is_set():
-                    terminal_reason = "output_limit_exceeded"
-                    process.kill()
-                    break
-                if _elapsed_ms(started) >= self.catalog.limits.timeout_ms:
-                    terminal_reason = "execution_timeout"
-                    process.kill()
-                    break
-                cancel_event.wait(self.catalog.limits.poll_interval_ms / 1000)
-        except KeyboardInterrupt:
-            terminal_reason = "cancelled"
-            process.kill()
-        finally:
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-            writer.join(timeout=1)
-            for reader in readers:
-                reader.join(timeout=1)
-            for stream in (process.stdin, process.stdout, process.stderr):
-                if stream is not None and not stream.closed:
-                    stream.close()
-
-        if output_limit.is_set():
-            terminal_reason = "output_limit_exceeded"
-        exit_code = process.returncode
-        if terminal_reason == "cancelled":
-            status = "cancelled"
-        elif terminal_reason == "execution_timeout":
-            status = "timed-out"
-        elif terminal_reason == "output_limit_exceeded":
-            status = "failed"
-        elif exit_code == 0:
-            status = "succeeded"
-            terminal_reason = "local_execution_succeeded"
-        else:
-            status = "failed"
-            terminal_reason = "process_nonzero_exit"
-        return _ProcessOutcome(
-            status=status,
-            reason_code=terminal_reason,
-            exit_code=exit_code,
-            duration_ms=_elapsed_ms(started),
-            input_bytes=len(prompt),
-            stdout_bytes=observed["stdout"],
-            stderr_bytes=observed["stderr"],
-            stdout=bytes(stdout_buffer),
-            stderr=bytes(stderr_buffer),
-            timed_out=status == "timed-out",
-            cancelled=status == "cancelled",
-            output_limited=terminal_reason == "output_limit_exceeded",
+    ) -> ProcessOutcome:
+        return run_bounded_process(
+            program.command,
+            prompt,
+            cwd=self.catalog.workdir,
+            environment=_sanitized_environment(),
+            limits=self.catalog.limits,
+            cancel_event=cancel_event,
+            success_reason="local_execution_succeeded",
         )
 
 
@@ -727,48 +591,6 @@ def current_git_branch(workspace_root: str | Path) -> str:
     return head.removeprefix(prefix)
 
 
-def _read_bounded(
-    stream: BinaryIO | None,
-    buffer: bytearray,
-    name: str,
-    observed: dict[str, int],
-    lock: threading.Lock,
-    limit_event: threading.Event,
-    maximum: int,
-) -> None:
-    if stream is None:
-        return
-    while not limit_event.is_set():
-        chunk = stream.read(8192)
-        if not chunk:
-            break
-        with lock:
-            observed[name] += len(chunk)
-            captured_total = len(buffer)
-            other_total = sum(observed.values()) - observed[name]
-            remaining = max(0, maximum - other_total - captured_total)
-            if remaining:
-                buffer.extend(chunk[:remaining])
-            if sum(observed.values()) > maximum:
-                limit_event.set()
-                break
-
-
-def _write_input(stream: BinaryIO | None, prompt: bytes) -> None:
-    if stream is None:
-        return
-    try:
-        stream.write(prompt)
-        stream.flush()
-    except (BrokenPipeError, OSError):
-        pass
-    finally:
-        try:
-            stream.close()
-        except OSError:
-            pass
-
-
 def _sanitized_environment() -> dict[str, str]:
     environment = {
         "PYTHONIOENCODING": "utf-8",
@@ -779,12 +601,6 @@ def _sanitized_environment() -> dict[str, str]:
         if value:
             environment[name] = value
     return environment
-
-
-def _elapsed_ms(started: float) -> int:
-    return max(0, int((monotonic() - started) * 1000))
-
-
 def _validate_safe_name(label: str, value: object) -> None:
     if (
         not isinstance(value, str)

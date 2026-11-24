@@ -18,6 +18,8 @@ primera versión.
   simulaciones sensibles.
 - Ejecución local controlada con programas permitidos, `shell=False`, entorno
   sanitizado, timeout, cancelación, límites y auditoría de proceso.
+- Ejecución real de Gemini CLI detrás del adaptador seguro, con detección por
+  rutas absolutas, versión mínima, métricas diferenciadas y pruebas sin red.
 - Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.

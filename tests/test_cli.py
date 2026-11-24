@@ -7,6 +7,7 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -17,6 +18,7 @@ from ai_workspace.approval_records import (
     ApprovalScope,
     write_approval_record,
 )
+from ai_workspace.gemini_cli_execution import GeminiCliCommand
 
 
 class CliTests(unittest.TestCase):
@@ -508,6 +510,53 @@ class CliTests(unittest.TestCase):
         self.assertEqual("succeeded", result["status"])
         self.assertTrue(result["simulated"])
         self.assertNotIn(prompt, payload)
+
+    def test_gemini_run_is_machine_readable_and_sanitized(self) -> None:
+        prompt = "contenido remoto que no debe aparecer"
+        fake_cli = Path(__file__).resolve().parent / "fake_gemini_cli.py"
+        command = GeminiCliCommand(
+            Path(sys.executable).resolve(),
+            (str(fake_cli), "success", "0.71.1"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.gemini_cli_execution.current_git_branch",
+                return_value="feature/gemini-cli-execution",
+            ), patch(
+                "ai_workspace.gemini_cli_execution.resolve_gemini_cli",
+                return_value=command,
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "gemini-run",
+                        "--risk",
+                        "low",
+                        "--scope",
+                        "small",
+                        "--depth",
+                        "basic",
+                        "--branch",
+                        "feature/gemini-cli-execution",
+                        "--task-id",
+                        "cli-gemini-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--audit-ledger",
+                        str(root / "audit.jsonl"),
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("succeeded", result["status"])
+        self.assertEqual("gemini-cli", result["adapter"])
+        self.assertNotIn(prompt, payload)
+        self.assertNotIn("private fake response", payload)
 
 
 if __name__ == "__main__":
