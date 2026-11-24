@@ -26,6 +26,11 @@ from .execution_audit import (
     ExecutionAuditLedger,
 )
 from .execution_plan import ExecutionPlan, ExecutionPlanner, ExecutionRequirements
+from .local_execution import (
+    LocalExecutionBoundary,
+    LocalExecutionCatalog,
+    LocalExecutionError,
+)
 from .policy import AutomaticPolicy, BudgetUsage, MODE_VALUES, TaskProfile
 from .provider_adapters import (
     AdapterBoundaryError,
@@ -41,6 +46,7 @@ DEFAULT_CONFIG = ROOT / "config" / "automatic.toml"
 DEFAULT_PROVIDERS_CONFIG = ROOT / "config" / "providers.toml"
 DEFAULT_AUDIT_LEDGER = ROOT / ".ai-workspace" / "audit.jsonl"
 DEFAULT_APPROVAL_KEY = ROOT / ".ai-workspace" / "approval.key"
+DEFAULT_LOCAL_CONFIG = ROOT / "config" / "local_execution.toml"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -69,6 +75,28 @@ def build_parser() -> argparse.ArgumentParser:
     dry_run.add_argument(
         "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
     )
+
+    local_run = subparsers.add_parser(
+        "local-run", help="ejecuta un programa local autorizado y auditado"
+    )
+    _add_policy_arguments(local_run)
+    local_run.add_argument(
+        "--providers-config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+    )
+    local_run.add_argument(
+        "--local-config", type=Path, default=DEFAULT_LOCAL_CONFIG
+    )
+    local_run.add_argument("--program", default="builtin_worker")
+    local_run.add_argument("--task-id", required=True)
+    local_run.add_argument("--prompt-file", type=Path, required=True)
+    local_run.add_argument("--approval-file", type=Path)
+    local_run.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    local_run.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+    local_run.add_argument("--simulate", action="store_true")
 
     audit = subparsers.add_parser(
         "audit", help="registra y verifica metadatos sanitizados de ejecución"
@@ -218,6 +246,8 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "local-run":
+        return _run_local(args)
     if args.command == "approvals":
         return _run_approvals(args)
     if args.command == "audit":
@@ -445,6 +475,62 @@ def _run_audit(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _run_local(args: argparse.Namespace) -> int:
+    try:
+        policy = AutomaticPolicy.from_file(args.config)
+        providers = ProviderRegistry.from_file(args.providers_config)
+        catalog = LocalExecutionCatalog.from_file(
+            args.local_config, workspace_root=ROOT
+        )
+        prompt = _read_prompt(args.prompt_file)
+        task, usage = _policy_inputs(args)
+        approval_record = (
+            read_approval_record(args.approval_file)
+            if args.approval_file is not None
+            else None
+        )
+        approval_authority = (
+            ApprovalAuthority.from_key_file(args.approval_key_file)
+            if args.approval_file is not None
+            else None
+        )
+        result = LocalExecutionBoundary(
+            policy=policy,
+            providers=providers,
+            catalog=catalog,
+            audit_ledger=ExecutionAuditLedger(args.audit_ledger),
+        ).execute(
+            task=task,
+            usage=usage,
+            request=ExecutionRequest(task_id=args.task_id, prompt=prompt),
+            program_name=args.program,
+            approval_authority=approval_authority,
+            approval_record=approval_record,
+            simulate=args.simulate,
+        )
+    except (
+        AdapterBoundaryError,
+        ApprovalRecordError,
+        AuditLedgerError,
+        LocalExecutionError,
+        OSError,
+        ProviderConfigError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+    ) as error:
+        code = error.code if isinstance(error, LocalExecutionError) else "local_error"
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    return 0 if result.succeeded else 2
 
 
 def _run_approvals(args: argparse.Namespace) -> int:

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from ai_workspace.cli import main
 from ai_workspace.approval_records import (
@@ -467,6 +468,46 @@ class CliTests(unittest.TestCase):
         self.assertTrue(issue_result["issued"])
         self.assertEqual(0, verify_exit)
         self.assertTrue(verify_result["valid"])
+
+    def test_local_run_simulation_is_machine_readable_and_sanitized(self) -> None:
+        prompt = "contenido local que no debe aparecer"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            ledger_path = root / "audit.jsonl"
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.local_execution.current_git_branch",
+                return_value="feature/local-execution",
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "local-run",
+                        "--risk",
+                        "low",
+                        "--scope",
+                        "small",
+                        "--depth",
+                        "basic",
+                        "--branch",
+                        "feature/local-execution",
+                        "--task-id",
+                        "cli-local-run-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--audit-ledger",
+                        str(ledger_path),
+                        "--simulate",
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("succeeded", result["status"])
+        self.assertTrue(result["simulated"])
+        self.assertNotIn(prompt, payload)
 
 
 if __name__ == "__main__":

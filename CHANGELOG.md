@@ -16,6 +16,8 @@ primera versión.
   aprobaciones sin conservar prompts ni respuestas.
 - Aprobaciones HMAC con alcance exacto, caducidad y verificación previa para
   simulaciones sensibles.
+- Ejecución local controlada con programas permitidos, `shell=False`, entorno
+  sanitizado, timeout, cancelación, límites y auditoría de proceso.
 - Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.

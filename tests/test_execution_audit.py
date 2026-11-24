@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal
+from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
@@ -10,6 +11,7 @@ import unittest
 from ai_workspace.execution_audit import (
     GENESIS_HASH,
     AuditEvent,
+    AuditExecution,
     AuditLedgerError,
     AuditUsage,
     ExecutionAuditLedger,
@@ -143,6 +145,86 @@ class ExecutionAuditLedgerTests(unittest.TestCase):
         self.assertTrue(verification.valid)
         self.assertEqual(0, verification.entries)
         self.assertEqual(GENESIS_HASH, verification.head_hash)
+
+    def test_process_metrics_are_sanitized_and_verifiable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audit.jsonl"
+            ledger = ExecutionAuditLedger(path)
+            record = ledger.append(
+                AuditEvent(
+                    task_id="local-001",
+                    task_sha256=TASK_HASH,
+                    policy_version="1.0",
+                    provider="local",
+                    mode="fast",
+                    status="succeeded",
+                    approval_status="not-required",
+                    usage=AuditUsage(),
+                    reason_codes=("local_execution_succeeded",),
+                    execution=AuditExecution(
+                        duration_ms=25,
+                        exit_code=0,
+                        input_bytes=10,
+                        stdout_bytes=64,
+                        stdout_sha256=SUMMARY_HASH,
+                        stderr_sha256=TASK_HASH,
+                    ),
+                )
+            )
+
+            verification = ledger.verify()
+
+        self.assertEqual(2, record["schema_version"])
+        self.assertEqual(25, record["execution"]["duration_ms"])
+        self.assertEqual(0, record["execution"]["exit_code"])
+        self.assertNotIn("stdout", record)
+        self.assertTrue(verification.valid)
+
+    def test_version_one_records_remain_verifiable(self) -> None:
+        legacy = {
+            "schema_version": 1,
+            "sequence": 1,
+            "event_id": "legacy-event-001",
+            "recorded_at": "2026-11-22T12:00:00Z",
+            "task_id": "legacy-task-001",
+            "task_sha256": TASK_HASH,
+            "policy_version": "1.0",
+            "provider": "local",
+            "mode": "fast",
+            "status": "blocked",
+            "approval": {"status": "required", "reference": None},
+            "usage": {
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "cache_read_tokens": 0,
+                "cost_usd": "0",
+                "rounds": 0,
+                "agents": 1,
+            },
+            "reason_codes": ["waiting_for_human_approval"],
+            "summary_sha256": None,
+            "previous_hash": GENESIS_HASH,
+        }
+        canonical = json.dumps(
+            legacy, ensure_ascii=False, separators=(",", ":"), sort_keys=True
+        )
+        legacy["record_hash"] = sha256(canonical.encode("utf-8")).hexdigest()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "audit.jsonl"
+            path.write_text(
+                json.dumps(
+                    legacy,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            verification = ExecutionAuditLedger(path).verify()
+
+        self.assertTrue(verification.valid)
+        self.assertEqual(1, verification.entries)
 
 
 if __name__ == "__main__":

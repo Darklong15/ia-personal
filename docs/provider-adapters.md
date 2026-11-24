@@ -1,8 +1,9 @@
 # Adaptadores de proveedores
 
-Los adaptadores forman la frontera entre el planificador y las futuras
-integraciones reales con ChatGPT, Gemini CLI y agentes locales. La implementación
-actual sólo prepara una invocación sanitizada; nunca la ejecuta.
+Los adaptadores forman la frontera entre el planificador y las integraciones con
+ChatGPT, Gemini CLI y agentes locales. ChatGPT y Gemini sólo preparan invocaciones
+sanitizadas. El adaptador `local` también puede cruzar una frontera de proceso
+controlada y auditada.
 
 ## Garantías actuales
 
@@ -14,6 +15,10 @@ actual sólo prepara una invocación sanitizada; nunca la ejecuta.
 - No inicia procesos, abre conexiones, usa credenciales ni transmite contenido.
 - Exige una aprobación firmada y vigente cuando la política marca la tarea como
   sensible.
+
+Las garantías anteriores corresponden a `dry-run`. `local-run` añade un proceso
+permitido con `shell=False`, entrada por `stdin`, entorno mínimo y límites. Consulta
+[la guía de ejecución local](local-execution.md).
 
 Consulta [aprobaciones humanas verificables](approval-records.md) para crear el
 registro limitado a la tarea, ruta, permisos y presupuesto exactos.
@@ -40,8 +45,8 @@ incorporen por accidente al repositorio.
 
 ## Próxima etapa
 
-Cada integración real deberá vivir detrás de su adaptador, volver a validar el
-plan inmediatamente antes del efecto externo y registrar uso y costo reportado
-en la [bitácora de ejecuciones](execution-audit.md).
-Las conexiones remotas y los subprocesos requerirán autorización específica y
-pruebas de integración independientes.
+Las integraciones reales de ChatGPT y Gemini deberán vivir detrás de sus
+adaptadores, volver a validar el plan inmediatamente antes del efecto externo y
+registrar uso y costo reportado en la
+[bitácora de ejecuciones](execution-audit.md). Las conexiones remotas requerirán
+autorización específica y pruebas de integración independientes.

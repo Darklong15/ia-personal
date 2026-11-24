@@ -5,6 +5,9 @@ recursos. Su formato es JSON Lines y cada registro incluye el hash del registro
 anterior, por lo que una modificación, eliminación o reordenamiento posterior se
 detecta durante la verificación.
 
+El esquema versión 2 añade métricas sanitizadas de procesos locales y conserva la
+lectura de registros versión 1.
+
 ## Datos registrados
 
 - identificador y huella SHA-256 de la tarea;
@@ -14,6 +17,7 @@ detecta durante la verificación.
 - costo en USD como decimal, rondas y agentes;
 - códigos de motivo y hash opcional del resumen;
 - fecha UTC, secuencia y cadena de hashes.
+- duración, código de salida, tamaños, hashes y señales de timeout o cancelación.
 
 No existen campos para prompts, respuestas, secretos ni notas de texto libre.
 Los identificadores y códigos aceptan únicamente caracteres acotados. El archivo
