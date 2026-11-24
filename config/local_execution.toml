@@ -1,0 +1,11 @@
+[local]
+version = "1.0"
+workdir = ".ai-workspace/local-runtime"
+timeout_ms = 30000
+max_input_bytes = 1000000
+max_output_bytes = 1000000
+poll_interval_ms = 10
+
+[programs.builtin_worker]
+executable = "{python}"
+arguments = ["-m", "ai_workspace.local_worker"]
