@@ -1,170 +1,94 @@
-# IA Personal
+# `ia-personal`
 
-Plataforma modular para coordinar ChatGPT, Gemini CLI y agentes locales con una
-política común de ejecución. La primera capacidad del repositorio es el **modo
-Automático**, que clasifica cada tarea y selecciona uno de tres modos:
+> **Asistente personal modular en Python (3.11+) con enfoque _local-first_, gobernanza estricta, aprobaciones firmadas con HMAC-SHA-256 y control de costos.**
 
-- `fast`: tareas acotadas y de bajo riesgo.
-- `balanced`: trabajo cotidiano que necesita más contexto o verificación.
-- `quality`: tareas críticas, amplias, avanzadas o de alto riesgo.
+`ia-personal` no es un chatbot genérico: es un espacio de trabajo inteligente (_AI Workspace_) diseñado para organizar, investigar, documentar y asistir en el desarrollo de proyectos personales, académicos y técnicos sin sacrificar privacidad ni perder el control sobre qué se ejecuta, dónde se ejecuta y cuánto cuesta.
 
-La selección no autoriza por sí sola una operación sensible. El motor también
-calcula límites de tokens y costo, y puede exigir aprobación humana o detener la
-ejecución.
+---
 
-## Inicio rápido
+## Por qué existe este proyecto
 
-Requiere Python 3.11 o posterior. No hay dependencias de producción.
+La mayoría de los agentes autónomos ejecutan comandos directamente en la terminal, filtran contexto sensible hacia APIs externas o consumen cuota sin límites claros. `ia-personal` resuelve eso separando estrictamente la **decisión** de la **ejecución real**:
 
-```bash
-python -m pip install -e .
-python -m unittest discover -s tests -v
-python -m ai_workspace.cli classify \
-  --risk high --scope large --depth advanced --critical
-```
+- **Seguridad verificable:** Toda ejecución cruza una frontera de adaptadores con lista blanca explícita, `subprocess.Popen(..., shell=False)`, entrada por `stdin`, entorno sanitizado y aprobaciones humanas firmadas con **HMAC-SHA-256**.
+- **Privacidad _local-first_:** Las tareas marcadas como `private-context` o `local-only` tienen prohibido salir a APIs remotas (`allow_remote=false`) y permanecen en ejecución local.
+- **Bitácora encadenada v2 sin fugas:** Registra ciclo de vida, duración, métricas y hashes encadenados. Nunca guarda prompts completos, respuestas privadas ni secretos.
+- **Control real de Git:** Todo desarrollo entra por ramas `feature/*`, `fix/*` o `docs/*` hacia `develob`. La rama `main` permanece protegida y bloqueada ante ejecución automática.
+- **Control de presupuesto y modos:** Clasifica automáticamente cada tarea para evitar gastar cuota de modelos complejos en trabajo rutinario.
 
-Resultado esperado para el ejemplo:
+---
 
-```json
-{
-  "mode": "quality",
-  "approval_required": true,
-  "execution_allowed": false
-}
-```
+## Sistema de modos de ejecución
 
-Para confirmar una tarea que requiere intervención humana, se debe repetir la
-evaluación con `--human-approved`. La aprobación no permite rebasar un límite
-duro de seguridad o presupuesto.
+El modo predeterminado es `auto`, que evalúa riesgo, alcance, profundidad y criticidad para elegir el nivel adecuado (aunque el usuario también puede elegirlo manualmente sin evadir los candados de seguridad):
 
-Consulta [la política completa](docs/automatic-mode.md) y
-[la decisión de arquitectura](docs/adr/0001-automatic-mode.md).
+| Modo           | Cuándo se usa                                                        | Enfoque operativo                                                             |
+| :------------- | :------------------------------------------------------------------- | :---------------------------------------------------------------------------- |
+| **`fast`**     | Correcciones, mensajes, consultas rápidas, resúmenes cortos          | Contexto acotado, mínima latencia y preferencia por ejecución local           |
+| **`balanced`** | Tareas técnicas moderadas, documentación, cambios pequeños de código | Equilibrio entre costo, velocidad y pruebas automatizadas                     |
+| **`quality`**  | Arquitectura, auditorías de seguridad, cambios críticos o complejos  | Planeación detallada, verificación estricta y aprobación humana HMAC          |
+| **`auto`**     | Predeterminado                                                       | Clasificación automática con explicación breve de modo, presupuesto y riesgos |
 
-## Habilidades portables
+---
 
-El catálogo de `.agents/skills/` permite que ChatGPT, Gemini CLI y agentes locales
-descubran capacidades con el mismo contrato y carguen instrucciones sólo cuando
-son relevantes:
+## Estado actual vs. Hoja de ruta
 
-```bash
-python -m ai_workspace.cli skills validate
-python -m ai_workspace.cli skills list
-python -m ai_workspace.cli skills show automatic-mode
-```
+> Este proyecto se encuentra en desarrollo activo sobre la rama `develob`. La documentación distingue explícitamente lo implementado de lo planificado.
 
-Consulta [el diseño del registro](docs/skill-registry.md) para crear, validar e
-incorporar habilidades de forma segura.
+### Implementado en `develob`
 
-## Proveedores y planificación
+- CLI unificada (`src/ai_workspace/cli.py`) con clasificación automática de tareas y validación de skills y proveedores.
+- Motor de políticas (bloqueo de `main`, control de presupuestos, `allow_remote` y aislamiento `private-context` / `local-only`).
+- Registros de aprobación humana firmados con **HMAC-SHA-256** (alcance exacto y vigencia).
+- Bitácora encadenada v2 sanitizada (cero fugas de prompts o secretos).
+- Adaptador de ejecución local controlado (`shell=False`, `cwd` acotado, entorno sanitizado, `timeout`, cancelación y límites de E/S).
+- Integración continua en GitHub Actions (`Python 3.11`, `3.12` y `3.13`) con `unittest` y `scripts/check_repository.py`.
 
-El workspace registra ChatGPT, Gemini CLI y agentes locales sin conectarse a
-ellos durante la planificación:
+### Próximas fases
+
+- **Fase 1 — Adaptadores completos:** Adaptador real de Gemini CLI (`feature/gemini-cli-execution`), adaptador HTTP compatible con OpenAI (`feature/chatgpt-execution`) y backend LLM 100% local (`Ollama` / `Jan`).
+- **Fase 2 — Cerebro estable (`v0.1.0`):** Orquestador por roles (`explore` / `implementer` / `planner`), aprobación interactiva HMAC en CLI, memoria local con **SQLite + FTS5** (`ai resume`) y diagnóstico (`ai doctor`).
+- **Fase 3 — Nodo Central y Voz Local:** API interna (FastAPI) accesible únicamente por túnel privado (**Tailscale / WireGuard**) con regla _Fail-Safe_ (`127.0.0.1`) y voz local (`faster-whisper` + `Piper TTS`).
+- **Fase 4 y posteriores — Hardware y Distribución:** Compañero físico 2 en 1 (_Push-to-Talk_ sobre ESP32 / app puente Android), empaquetado modular por _extras_ en `pyproject.toml` y panel de escritorio ligero (Tauri).
+
+---
+
+## Instalación rápida (entorno de desarrollo)
+
+Requisitos: **Python 3.11+** y **Git**.
 
 ```bash
-python -m ai_workspace.cli providers validate
-python -m ai_workspace.cli providers list
-python -m ai_workspace.cli plan \
-  --risk medium --scope medium --depth standard \
-  --branch feature/mi-cambio
-```
-
-Usa `--capability private-context --local-only` para impedir que una tarea salga
-del equipo. Consulta [el registro de proveedores](docs/provider-registry.md).
-
-La frontera de adaptadores también puede preparar una simulación sanitizada sin
-ejecutar servicios ni mostrar el prompt:
-
-```bash
-python -m ai_workspace.cli dry-run \
-  --risk low --scope small --depth basic \
-  --branch feature/mi-cambio \
-  --capability private-context --local-only \
-  --task-id ejemplo-001 --prompt-file .ai-workspace/prompt-local.txt
-```
-
-Consulta [la guía de adaptadores](docs/provider-adapters.md).
-
-## Medición y auditoría
-
-Las ejecuciones pueden registrar tokens, lecturas de caché, costo, rondas,
-proveedor y aprobación en una bitácora local que no admite prompts ni respuestas:
-
-```bash
-python -m ai_workspace.cli audit verify
-python -m ai_workspace.cli audit summary --month 2026-11
-```
-
-Cada evento se enlaza con el anterior mediante SHA-256. Si el archivo cambia, la
-verificación falla y se bloquean nuevas incorporaciones. Consulta
-[la guía de auditoría](docs/execution-audit.md).
-
-## Aprobaciones verificables
-
-Las simulaciones sensibles exigen un registro firmado que vincula la aprobación
-con la tarea, la rama, el proveedor, los permisos y el presupuesto exactos:
-
-```bash
-python -m ai_workspace.cli approvals keygen
-python -m ai_workspace.cli approvals verify --help
-```
-
-La clave y los registros viven localmente en `.ai-workspace/`. Consulta
-[la guía de aprobaciones](docs/approval-records.md).
-
-## Ejecución local
-
-El primer flujo operativo usa exclusivamente el adaptador local, programas
-permitidos, `stdin`, `shell=False`, entorno mínimo, límites y auditoría:
-
-```bash
-python -m ai_workspace.cli local-run \
-  --risk low --scope small --depth basic \
-  --branch feature/local-execution \
-  --task-id local-001 \
-  --prompt-file .ai-workspace/local-001.txt
-```
-
-Consulta [la guía de ejecución local](docs/local-execution.md). Esta etapa no
-habilita conexiones reales con ChatGPT.
-
-## Ejecución con Gemini CLI
-
-El adaptador `gemini-cli` puede ejecutar una instalación compatible mediante una
-ruta absoluta conocida, entrada por `stdin`, JSON estructurado, límites y
-auditoría. ChatGPT permanece en modo de preparación sin conexión real.
-
-```bash
-python -m ai_workspace.cli gemini-run \
-  --risk low --scope small --depth basic \
-  --branch feature/gemini-cli-execution \
-  --task-id gemini-001 \
-  --prompt-file .ai-workspace/gemini-001.txt
-```
-
-La CLI sólo muestra estado, hashes y métricas sanitizadas; la respuesta privada
-no se imprime ni se guarda en la bitácora. Consulta
-[la guía de Gemini CLI](docs/gemini-cli-execution.md).
-
-## Flujo de colaboración
-
-El trabajo normal parte de `develob`, usa una rama con propósito y regresa por
-pull request:
-
-```bash
+git clone [https://github.com/Darklong15/ia-personal.git](https://github.com/Darklong15/ia-personal.git)
+cd ia-personal
 git switch develob
-git pull --ff-only
-git switch -c feature/nombre-corto
+python -m venv .venv
 ```
 
-Los prefijos admitidos son `feature/`, `fix/`, `chore/`, `docs/`, `test/`,
-`refactor/`, `release/` y `hotfix/`. Consulta [CONTRIBUTING.md](CONTRIBUTING.md)
-para el proceso completo y [el gobierno del repositorio](docs/repository-governance.md)
-para las protecciones recomendadas en GitHub.
+Activa el entorno virtual:
 
-## Desarrollo seguro
+- **Windows (PowerShell):**
+  ```powershell
+  .\.venv\Scripts\Activate.ps1
+  ```
+- **Linux / macOS:**
+  ```bash
+  source .venv/bin/activate
+  ```
 
-- La rama de integración es `develob`; `main` no recibe cambios directos.
-- CI se ejecuta en pushes a `develob` y en PR cuyo destino sea `develob`.
-- No se guardan secretos, prompts completos ni contenido externo sin filtrar.
-- Los cambios de política requieren pruebas de regresión y revisión humana.
-- `python scripts/check_repository.py` valida gobierno, formato y secretos comunes.
+Instala el paquete en modo editable:
+
+```bash
+pip install -e .
+```
+
+---
+
+## Validación y pruebas
+
+Todas las pruebas automáticas operan con procesos falsos y modos deterministas, sin depender de credenciales ni servicios de pago:
+
+```bash
+python -m unittest discover -s tests -v
+python scripts/check_repository.py
+python -m ai_workspace
+```
