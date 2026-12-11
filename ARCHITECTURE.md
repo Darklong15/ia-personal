@@ -22,9 +22,9 @@ flowchart TD
     GATE -->|Aprobado / Permitido| ORCH[Orquestador de Ejecución]
     GATE -->|Rechazado| LOG[(Bitácora Encadenada v2<br/>Metadatos y hashes)]
 
-    ORCH --> A1[Adaptador Local<br/>shell=False · Lista blanca]
-    ORCH --> A2[Adaptador Gemini CLI<br/>Fase 1 · stdin seguro]
-    ORCH --> A3[Adaptador ChatGPT / OpenAI API<br/>Fase 1 · Presupuesto]
+    ORCH --> A1[Adaptador Local<br/>shell=False · Implementado]
+    ORCH --> A2[Adaptador Gemini CLI<br/>stdin seguro · Implementado]
+    ORCH --> A3[Adaptador ChatGPT / OpenAI API<br/>Siguiente: Fase 1]
     ORCH --> A4[Backend Local LLM<br/>Ollama / Jan · private-context]
 
     A1 & A2 & A3 & A4 --> LOG
@@ -52,13 +52,15 @@ ia-personal/
 ├── .ai-workspace/         # Directorio controlado de ejecución y estado local
 ├── .github/               # Workflows de CI y validaciones automáticas
 ├── config/                # Configuraciones declarativas de políticas y proveedores
-├── docs/                  # Documentación técnica complementaria
+├── docs/
+│   ├── adr/               # ADRs técnicos por módulo (0001 a 0007+)
+│   └── templates/         # Plantillas genéricas de espacio de trabajo
 ├── scripts/               # Utilidades de auditoría (check_repository.py)
 ├── src/
-│   └── ai_workspace/      # Núcleo Python (CLI, clasificador, políticas, seguridad, adaptadores)
+│   └── ai_workspace/      # Núcleo Python (CLI, políticas, seguridad, adaptadores)
 ├── tests/                 # Suite automatizada (unittest, mocks y procesos falsos)
 ├── ARCHITECTURE.md        # Arquitectura del sistema y hoja de ruta técnica
-├── DECISIONS.md           # Registro de Decisiones Arquitectónicas (ADRs)
+├── DECISIONS.md           # Índice de ADRs y decisiones estratégicas
 ├── CHANGELOG.md           # Historial de cambios
 ├── CONTRIBUTING.md        # Reglas de contribución y flujo Git
 ├── SECURITY.md            # Política de seguridad y manejo de secretos
@@ -70,15 +72,16 @@ ia-personal/
 
 ## 3. Capas del núcleo
 
-| Capa                                | Responsabilidad                                                                                                                                                                                            | Estado actual |
-| :---------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :------------ |
-| **CLI (`src/ai_workspace/cli.py`)** | Punto de entrada unificado para clasificación, validación de skills/proveedores y ejecución controlada.                                                                                                    | Implementado  |
-| **Clasificador y Modos**            | Evalúa riesgo, alcance, profundidad y criticidad para asignar modo (`fast`, `balanced`, `quality`) con soporte para selección manual.                                                                      | Implementado  |
-| **Motor de Políticas**              | Bloquea cualquier ejecución sobre `main`, controla límites presupuestarios y hace cumplir `allow_remote`, `private-context` y `local-only`.                                                                | Implementado  |
-| **Aprobaciones Firmadas**           | Genera y verifica registros de autorización humana firmados con **HMAC-SHA-256**, alcance exacto y expiración (TTL).                                                                                       | Implementado  |
-| **Bitácora Encadenada v2**          | Registra ciclo de vida, duración, códigos de salida, métricas y hashes encadenados. **Prohibido persistir prompts completos, respuestas privadas o secretos.**                                             | Implementado  |
-| **Adaptador Local**                 | Ejecución aislada con catálogo explícito de ejecutables/argumentos, `subprocess.Popen(..., shell=False)`, entrada por `stdin`, `cwd` acotado, entorno sanitizado, `timeout`, cancelación y límites de E/S. | Implementado  |
-| **Validación y Calidad**            | Suite `unittest`, `scripts/check_repository.py`, `skills validate` y `providers validate`.                                                                                                                 | Implementado  |
+| Capa                                    | Responsabilidad                                                                                                                                                     | Estado actual |
+| :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------ |
+| **CLI (`src/ai_workspace/cli.py`)**     | Comandos `classify`, `plan`, `dry-run`, `local-run`, `gemini-run`, `audit`, `approvals`, `providers` y `skills`.                                                    | Implementado  |
+| **Clasificador y Modos**                | Evalúa riesgo, alcance, profundidad y criticidad para asignar modo (`fast`, `balanced`, `quality`) con soporte para selección manual.                               | Implementado  |
+| **Motor de Políticas**                  | Bloquea cualquier ejecución sobre `main`, controla límites presupuestarios y hace cumplir `allow_remote`, `private-context` y `local-only`.                         | Implementado  |
+| **Aprobaciones Firmadas**               | Genera y verifica registros de autorización humana firmados con **HMAC-SHA-256**, alcance exacto y expiración (TTL).                                                | Implementado  |
+| **Bitácora Encadenada v2**              | Registra ciclo de vida, duración, códigos de salida, métricas y hashes encadenados. **Prohibido persistir prompts completos, respuestas privadas o secretos.**      | Implementado  |
+| **Adaptador Local (`local-run`)**       | Ejecución aislada con lista blanca explícita, `shell=False`, entrada por `stdin`, `cwd` acotado, entorno sanitizado, `timeout`, cancelación y límites de E/S.       | Implementado  |
+| **Adaptador Gemini CLI (`gemini-run`)** | Integración segura detrás de la frontera de adaptadores con detección de binario, validación de versión, entrada por `stdin`, métricas y pruebas con proceso falso. | Implementado  |
+| **Validación y Calidad**                | Suite `unittest`, `scripts/check_repository.py`, `skills validate` y `providers validate`.                                                                          | Implementado  |
 
 ---
 
@@ -102,7 +105,7 @@ Ningún adaptador local o remoto puede ejecutar procesos ni consumir APIs sin su
 
 El sistema separa el conocimiento en espacios de trabajo independientes (por ejemplo: `personal`, `academic`, `business`):
 
-- Cada espacio mantiene sus propios archivos Markdown de contexto (`PROJECT_CONTEXT.md`, `DECISIONS.md`, `TASKS.md`, `LESSONS.md`).
+- Cada espacio mantiene sus propios archivos Markdown de contexto (`PROJECT_CONTEXT.md`, `DECISIONS.md`, `TASKS.md`, `LESSONS.md`), a partir de las plantillas en `docs/templates/`.
 - Los archivos `.env`, credenciales, rutas locales de equipos y datos de clientes o salud se mantienen siempre fuera del repositorio Git.
 - Toda tarea etiquetada como `private-context` o `local-only` tiene prohibido el tráfico hacia APIs remotas (`allow_remote=false`) y se resuelve exclusivamente en local.
 
@@ -125,10 +128,10 @@ Las pruebas automáticas de CI no dependen de servicios de pago ni credenciales 
 
 ## 7. Hoja de ruta evolutiva
 
-### Fase 1 — Adaptadores completos
+### Fase 1 — Adaptadores completos (En curso)
 
-- **Adaptador Gemini CLI (`feature/gemini-cli-execution`):** Integración detrás de la frontera segura con detección de ejecutable, validación de versión mínima, entrada por `stdin`, métricas y pruebas con proceso falso.
-- **Adaptador ChatGPT / OpenAI (`feature/chatgpt-execution`):** Cliente HTTP compatible con protocolo OpenAI, control de presupuesto, sanitización y pruebas en modo simulado.
+- **Adaptador Local y Gemini CLI (`local-run` / `gemini-run`):** Completados e integrados en `develob`.
+- **Adaptador ChatGPT / OpenAI (`feature/chatgpt-execution` — Siguiente):** Cliente HTTP compatible con protocolo OpenAI, control de presupuesto, sanitización y pruebas en modo simulado.
 - **Backend Local LLM (`Ollama` / `Jan`):** Ejecución 100% offline a costo $0 para modo `fast` y tareas `private-context` / `local-only`.
 
 ### Fase 2 — Cerebro estable (`v0.1.0`)
