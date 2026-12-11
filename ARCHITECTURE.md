@@ -1,6 +1,7 @@
 # Arquitectura de `ia-personal`
 
-> **Rama de integración:** `develob` · **Rama estable protegida:** `main` (intacta)  
+> **Rama de integración:** `develob` · **Rama estable protegida:** `main` (intacta)
+>
 > **Principios rectores:** _Local-first_, mínimo privilegio, frontera estricta de ejecución, trazabilidad verificable y control de costos.
 
 ---
