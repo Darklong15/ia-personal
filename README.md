@@ -37,16 +37,18 @@ El modo predeterminado es `auto`, que evalúa riesgo, alcance, profundidad y cri
 
 ### Implementado en `develob`
 
-- CLI unificada (`src/ai_workspace/cli.py`) con clasificación automática de tareas y validación de skills y proveedores.
+- CLI unificada (`python -m ai_workspace.cli`) con los subcomandos `classify`, `plan`, `dry-run`, `local-run`, `gemini-run`, `audit`, `approvals`, `providers` y `skills`.
 - Motor de políticas (bloqueo de `main`, control de presupuestos, `allow_remote` y aislamiento `private-context` / `local-only`).
 - Registros de aprobación humana firmados con **HMAC-SHA-256** (alcance exacto y vigencia).
 - Bitácora encadenada v2 sanitizada (cero fugas de prompts o secretos).
-- Adaptador de ejecución local controlado (`shell=False`, `cwd` acotado, entorno sanitizado, `timeout`, cancelación y límites de E/S).
+- Adaptador de ejecución local controlado (`local-run`, `shell=False`, `cwd` acotado, entorno sanitizado, `timeout`, cancelación y límites de E/S).
+- Adaptador de ejecución segura para Gemini CLI (`gemini-run`, detección de binario, validación de versión, entrada por `stdin` y pruebas con proceso falso).
+- Plantillas genéricas de memoria y seguimiento por espacio de trabajo en `docs/templates/`.
 - Integración continua en GitHub Actions (`Python 3.11`, `3.12` y `3.13`) con `unittest` y `scripts/check_repository.py`.
 
 ### Próximas fases
 
-- **Fase 1 — Adaptadores completos:** Adaptador real de Gemini CLI (`feature/gemini-cli-execution`), adaptador HTTP compatible con OpenAI (`feature/chatgpt-execution`) y backend LLM 100% local (`Ollama` / `Jan`).
+- **Fase 1 — Cierre de adaptadores:** Adaptador HTTP compatible con OpenAI (`feature/chatgpt-execution`) y backend LLM 100% local (`Ollama` / `Jan`).
 - **Fase 2 — Cerebro estable (`v0.1.0`):** Orquestador por roles (`explore` / `implementer` / `planner`), aprobación interactiva HMAC en CLI, memoria local con **SQLite + FTS5** (`ai resume`) y diagnóstico (`ai doctor`).
 - **Fase 3 — Nodo Central y Voz Local:** API interna (FastAPI) accesible únicamente por túnel privado (**Tailscale / WireGuard**) con regla _Fail-Safe_ (`127.0.0.1`) y voz local (`faster-whisper` + `Piper TTS`).
 - **Fase 4 y posteriores — Hardware y Distribución:** Compañero físico 2 en 1 (_Push-to-Talk_ sobre ESP32 / app puente Android), empaquetado modular por _extras_ en `pyproject.toml` y panel de escritorio ligero (Tauri).
@@ -90,5 +92,23 @@ Todas las pruebas automáticas operan con procesos falsos y modos deterministas,
 ```bash
 python -m unittest discover -s tests -v
 python scripts/check_repository.py
-python -m ai_workspace
+python -m ai_workspace.cli skills validate
+python -m ai_workspace.cli providers validate
 ```
+
+---
+
+## Documentación del proyecto
+
+- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Diagrama del sistema, capas del núcleo, frontera de seguridad y hoja de ruta.
+- [`DECISIONS.md`](DECISIONS.md) — Índice de ADRs técnicos (`docs/adr/`) y decisiones estratégicas (`ADR-001` a `ADR-008`).
+- [`docs/templates/`](docs/templates/) — Plantillas genéricas (`PROJECT_CONTEXT.md`, `TASKS.md`, `LESSONS.md`).
+- [`SECURITY.md`](SECURITY.md) — Política de seguridad, aislamiento de contextos y manejo de secretos.
+- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Flujo de ramas, _Conventional Commits_ y requisitos de Pull Request.
+- [`CHANGELOG.md`](CHANGELOG.md) — Historial de versiones y cambios.
+
+---
+
+## Aislamiento público / privado
+
+Este repositorio contiene únicamente el motor genérico, políticas base, pruebas y plantillas. Cualquier configuración real de proyectos personales, académicos o empresariales, así como archivos `.env` y credenciales, debe mantenerse siempre fuera del repositorio.
