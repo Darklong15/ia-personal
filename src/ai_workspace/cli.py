@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 import json
 from pathlib import Path
@@ -31,6 +32,13 @@ from .execution_audit import (
     ExecutionAuditLedger,
 )
 from .execution_plan import ExecutionPlan, ExecutionPlanner, ExecutionRequirements
+from .execution_orchestrator import (
+    AdapterAttempt,
+    ExecutionOrchestrator,
+    OperationalAdapter,
+    OrchestrationRules,
+    adapter_attempt_from_result,
+)
 from .gemini_cli_execution import (
     GeminiCliConfig,
     GeminiCliExecutionBoundary,
@@ -170,6 +178,39 @@ def build_parser() -> argparse.ArgumentParser:
     )
     local_llm_run.add_argument(
         "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+
+    orchestrate = subparsers.add_parser(
+        "orchestrate-run",
+        help="coordina proveedores con reintentos y fallback gobernados",
+    )
+    _add_policy_arguments(orchestrate)
+    _add_routing_arguments(orchestrate)
+    orchestrate.add_argument("--task-id", required=True)
+    orchestrate.add_argument("--prompt-file", type=Path, required=True)
+    orchestrate.add_argument("--approval-file", type=Path, action="append", default=[])
+    orchestrate.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    orchestrate.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+    orchestrate.add_argument("--allow-fallback", action="store_true")
+    orchestrate.add_argument("--max-attempts-per-provider", type=int, default=1)
+    orchestrate.add_argument("--program", default="builtin_worker")
+    orchestrate.add_argument("--simulate-local", action="store_true")
+    orchestrate.add_argument(
+        "--local-config", type=Path, default=DEFAULT_LOCAL_CONFIG
+    )
+    orchestrate.add_argument(
+        "--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG
+    )
+    orchestrate.add_argument(
+        "--gemini-config", type=Path, default=DEFAULT_GEMINI_CONFIG
+    )
+    orchestrate.add_argument("--gemini-executable", type=Path)
+    orchestrate.add_argument(
+        "--chatgpt-config", type=Path, default=DEFAULT_CHATGPT_CONFIG
     )
 
     audit = subparsers.add_parser(
@@ -320,6 +361,8 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "orchestrate-run":
+        return _run_orchestrate(args)
     if args.command == "local-llm-run":
         return _run_local_llm(args)
     if args.command == "chatgpt-run":
@@ -424,6 +467,213 @@ def main(argv: Sequence[str] | None = None) -> int:
     decision = policy.evaluate(task, usage, human_approved=args.human_approved)
     print(json.dumps(decision.to_dict(), indent=2, sort_keys=True))
     return 0 if decision.execution_allowed else 2
+
+
+class _TransientAuditLedger:
+    """Satisfy inner adapter contracts while the orchestrator owns persistence."""
+
+    def __init__(self) -> None:
+        self.sequence = 0
+
+    def append(self, event: AuditEvent) -> dict[str, int]:
+        del event
+        self.sequence += 1
+        return {"sequence": self.sequence}
+
+
+class _BoundaryOperationalAdapter:
+    def __init__(
+        self,
+        boundary: object,
+        *,
+        provider: str,
+        program: str = "builtin_worker",
+        simulate_local: bool = False,
+        executable: Path | None = None,
+    ) -> None:
+        self.boundary = boundary
+        self.provider = provider
+        self.program = program
+        self.simulate_local = simulate_local
+        self.executable = executable
+
+    def execute(
+        self,
+        provider: object,
+        task: TaskProfile,
+        usage: BudgetUsage,
+        request: ExecutionRequest,
+        *,
+        approval_authority: ApprovalAuthority | None,
+        approval_record: object | None,
+        capabilities: tuple[str, ...],
+        allow_remote: bool,
+        cancel_event: object,
+    ) -> AdapterAttempt:
+        del provider
+        common = {
+            "approval_authority": approval_authority,
+            "approval_record": approval_record,
+            "capabilities": capabilities,
+            "cancel_event": cancel_event,
+        }
+        if self.provider == "local":
+            result = self.boundary.execute(
+                task,
+                usage,
+                request,
+                program_name=self.program,
+                simulate=self.simulate_local,
+                **common,
+            )
+        elif self.provider == "gemini_cli":
+            result = self.boundary.execute(
+                task,
+                usage,
+                request,
+                allow_remote=allow_remote,
+                executable=self.executable,
+                **common,
+            )
+        else:
+            result = self.boundary.execute(
+                task,
+                usage,
+                request,
+                allow_remote=allow_remote,
+                **common,
+            )
+        return adapter_attempt_from_result(result, usage)
+
+
+def _run_orchestrate(args: argparse.Namespace) -> int:
+    try:
+        policy = AutomaticPolicy.from_file(args.config)
+        providers = ProviderRegistry.from_file(args.providers_config)
+        prompt = _read_prompt(args.prompt_file)
+        task, usage = _policy_inputs(args)
+        request = ExecutionRequest(task_id=args.task_id, prompt=prompt)
+        authority = (
+            ApprovalAuthority.from_key_file(args.approval_key_file)
+            if args.approval_file
+            else None
+        )
+        approvals = {}
+        for path in args.approval_file:
+            record = read_approval_record(path)
+            provider_name = record.scope.provider
+            if provider_name in approvals:
+                raise ApprovalRecordError(
+                    f"duplicate approval for provider: {provider_name}"
+                )
+            approvals[provider_name] = record
+
+        transient = _TransientAuditLedger()
+        local_llm_config = LocalLlmConfig.from_file(
+            args.local_llm_config, workspace_root=ROOT
+        )
+        local_llm_config = replace(
+            local_llm_config,
+            limits=replace(local_llm_config.limits, max_retries=0),
+        )
+        chatgpt_config = ChatGptConfig.from_file(
+            args.chatgpt_config, workspace_root=ROOT
+        )
+        chatgpt_config = replace(
+            chatgpt_config,
+            limits=replace(chatgpt_config.limits, max_retries=0),
+        )
+        adapters: dict[str, OperationalAdapter] = {
+            "local": _BoundaryOperationalAdapter(
+                LocalExecutionBoundary(
+                    policy=policy,
+                    providers=providers,
+                    catalog=LocalExecutionCatalog.from_file(
+                        args.local_config, workspace_root=ROOT
+                    ),
+                    audit_ledger=transient,
+                ),
+                provider="local",
+                program=args.program,
+                simulate_local=args.simulate_local,
+            ),
+            "local_llm": _BoundaryOperationalAdapter(
+                LocalLlmExecutionBoundary(
+                    policy=policy,
+                    providers=providers,
+                    config=local_llm_config,
+                    audit_ledger=transient,
+                ),
+                provider="local_llm",
+            ),
+            "gemini_cli": _BoundaryOperationalAdapter(
+                GeminiCliExecutionBoundary(
+                    policy=policy,
+                    providers=providers,
+                    config=GeminiCliConfig.from_file(
+                        args.gemini_config, workspace_root=ROOT
+                    ),
+                    audit_ledger=transient,
+                ),
+                provider="gemini_cli",
+                executable=args.gemini_executable,
+            ),
+            "chatgpt": _BoundaryOperationalAdapter(
+                ChatGptExecutionBoundary(
+                    policy=policy,
+                    providers=providers,
+                    config=chatgpt_config,
+                    audit_ledger=transient,
+                ),
+                provider="chatgpt",
+            ),
+        }
+        result = ExecutionOrchestrator(
+            policy=policy,
+            providers=providers,
+            adapters=adapters,
+            audit_ledger=ExecutionAuditLedger(args.audit_ledger),
+            workspace_root=ROOT,
+        ).execute(
+            task=task,
+            usage=usage,
+            request=request,
+            requirements=ExecutionRequirements(
+                capabilities=tuple(args.capability),
+                allow_remote=not args.local_only,
+            ),
+            rules=OrchestrationRules(
+                allow_fallback=args.allow_fallback,
+                max_attempts_per_provider=args.max_attempts_per_provider,
+            ),
+            approval_authority=authority,
+            approval_records=approvals,
+        )
+    except (
+        AdapterBoundaryError,
+        ApprovalRecordError,
+        AuditLedgerError,
+        ChatGptExecutionError,
+        GeminiCliExecutionError,
+        LocalExecutionError,
+        LocalLlmExecutionError,
+        OSError,
+        ProviderConfigError,
+        UnicodeDecodeError,
+        ValueError,
+        tomllib.TOMLDecodeError,
+    ) as error:
+        code = getattr(error, "code", "orchestration_error")
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    return 0 if result.succeeded else 2
 
 
 def _policy_inputs(args: argparse.Namespace) -> tuple[TaskProfile, BudgetUsage]:
