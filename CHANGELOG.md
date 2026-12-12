@@ -20,6 +20,9 @@ primera versión.
   sanitizado, timeout, cancelación, límites y auditoría de proceso.
 - Ejecución real de Gemini CLI detrás del adaptador seguro, con detección por
   rutas absolutas, versión mínima, métricas diferenciadas y pruebas sin red.
+- Ejecución real de ChatGPT mediante un endpoint HTTPS compatible con OpenAI
+  Responses, credencial efímera, revalidación HMAC, límites, reintentos acotados
+  y pruebas con transporte falso.
 - Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.
