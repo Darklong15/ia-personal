@@ -15,6 +15,7 @@ Decisiones detalladas ligadas a implementaciones ya integradas en `develob`:
 - [`0005-scoped-approval-records.md`](docs/adr/0005-scoped-approval-records.md) — Registros de aprobación firmados con alcance.
 - [`0006-controlled-local-execution.md`](docs/adr/0006-controlled-local-execution.md) — Ejecución local controlada (`local-run`).
 - [`0007-gemini-cli-execution.md`](docs/adr/0007-gemini-cli-execution.md) — Ejecución segura de Gemini CLI (`gemini-run`).
+- [`0008-chatgpt-execution.md`](docs/adr/0008-chatgpt-execution.md) — Ejecución HTTPS segura de OpenAI Responses (`chatgpt-run`).
 
 ---
 
