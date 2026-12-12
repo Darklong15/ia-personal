@@ -118,7 +118,7 @@ class GeminiCliExecutionTests(unittest.TestCase):
             provider="gemini_cli",
             mode="quality",
             policy_version="1.0",
-            registry_version="1.0",
+            registry_version="1.1",
             capabilities=(),
             allow_remote=True,
             risk="high",

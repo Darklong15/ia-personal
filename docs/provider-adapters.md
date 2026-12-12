@@ -1,8 +1,9 @@
 # Adaptadores de proveedores
 
 Los adaptadores forman la frontera entre el planificador y las integraciones con
-ChatGPT, Gemini CLI y agentes locales. Los adaptadores `local`, `gemini-cli` y
-`chatgpt` pueden cruzar fronteras controladas y auditadas.
+ChatGPT, Gemini CLI, procesos locales y servidores LLM locales. Los adaptadores
+`local`, `local-llm`, `gemini-cli` y `chatgpt` cruzan fronteras controladas y
+auditadas.
 
 ## Garantías actuales
 
@@ -21,8 +22,11 @@ permitido sin red. `gemini-run` añade una llamada remota por una instalación d
 Gemini CLI validada, manteniendo `shell=False`, entrada por `stdin`, entorno
 permitido explícitamente y límites. `chatgpt-run` añade una petición HTTPS
 Responses con credencial efímera, reintentos acotados y límites de tiempo y
-tamaño. Consulta [la guía de ejecución local](local-execution.md), [la guía de
-Gemini CLI](gemini-cli-execution.md) y [la guía de ChatGPT](chatgpt-execution.md).
+tamaño. `local-llm-run` añade una petición OpenAI-compatible exclusivamente por
+loopback, sin proxy, redirecciones o credenciales, y conserva contexto privado a
+costo $0. Consulta [la guía de ejecución local](local-execution.md), [la guía de
+LLM local](local-llm-execution.md), [la guía de Gemini CLI](gemini-cli-execution.md)
+y [la guía de ChatGPT](chatgpt-execution.md).
 
 Consulta [aprobaciones humanas verificables](approval-records.md) para crear el
 registro limitado a la tarea, ruta, permisos y presupuesto exactos.
@@ -49,7 +53,7 @@ incorporen por accidente al repositorio.
 
 ## Estado de integraciones
 
-Gemini CLI y ChatGPT vuelven a validar plan, rama y aprobación antes de cada
-efecto remoto y registran uso reportado o estimado en la [bitácora de
-ejecuciones](execution-audit.md). Ninguno habilita todavía el orquestador
-multiproveedor.
+Gemini CLI, ChatGPT y el backend LLM local vuelven a validar plan, rama y
+aprobación antes de cada efecto. Registran uso reportado o estimado en la
+[bitácora de ejecuciones](execution-audit.md); el backend local registra costo
+cero. Ninguno habilita todavía el orquestador multiproveedor.

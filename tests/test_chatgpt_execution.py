@@ -221,7 +221,7 @@ class ChatGptExecutionTests(unittest.TestCase):
                 provider="chatgpt",
                 mode="quality",
                 policy_version="1.0",
-                registry_version="1.0",
+                registry_version="1.1",
                 capabilities=(),
                 allow_remote=True,
                 risk="high",

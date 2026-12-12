@@ -106,7 +106,7 @@ class LocalExecutionTests(unittest.TestCase):
             provider="local",
             mode="quality",
             policy_version="1.0",
-            registry_version="1.0",
+            registry_version="1.1",
             capabilities=("private-context",),
             allow_remote=False,
             risk="high",

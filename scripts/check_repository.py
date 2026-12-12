@@ -25,12 +25,14 @@ REQUIRED_PATHS = (
     "config/chatgpt.toml",
     "config/gemini_cli.toml",
     "config/local_execution.toml",
+    "config/local_llm.toml",
     "config/providers.toml",
     "docs/approval-records.md",
     "docs/chatgpt-execution.md",
     "docs/execution-audit.md",
     "docs/gemini-cli-execution.md",
     "docs/local-execution.md",
+    "docs/local-llm-execution.md",
     "docs/provider-adapters.md",
 )
 TEXT_SUFFIXES = {
