@@ -315,6 +315,7 @@ class LocalExecutionBoundary:
         requirements = ExecutionRequirements(
             capabilities=tuple(sorted(set((*capabilities, "private-context")))),
             allow_remote=False,
+            provider="local",
         )
         planner = ExecutionPlanner(self.policy, self.providers)
         initial_plan = planner.plan(task, usage, requirements=requirements)

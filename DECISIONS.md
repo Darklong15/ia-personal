@@ -16,6 +16,7 @@ Decisiones detalladas ligadas a implementaciones ya integradas en `develob`:
 - [`0006-controlled-local-execution.md`](docs/adr/0006-controlled-local-execution.md) — Ejecución local controlada (`local-run`).
 - [`0007-gemini-cli-execution.md`](docs/adr/0007-gemini-cli-execution.md) — Ejecución segura de Gemini CLI (`gemini-run`).
 - [`0008-chatgpt-execution.md`](docs/adr/0008-chatgpt-execution.md) — Ejecución HTTPS segura de OpenAI Responses (`chatgpt-run`).
+- [`0009-local-llm-backend.md`](docs/adr/0009-local-llm-backend.md) — Inferencia local OpenAI-compatible limitada a loopback (`local-llm-run`).
 
 ---
 
@@ -44,7 +45,7 @@ Decisiones detalladas ligadas a implementaciones ya integradas en `develob`:
 
 ### ADR-004: Estrategia _Local-First_ y aislamiento `private-context` / `local-only`
 
-- **Estado:** Aceptada (política implementada; backend local LLM en Fase 1)
+- **Estado:** Aceptada e implementada
 - **Contexto:** El asistente opera sobre proyectos personales, académicos, datos empresariales confidenciales y métricas privadas.
 - **Decisión:** Toda tarea marcada como `private-context` o `local-only` tiene prohibido salir a APIs remotas (`allow_remote=false`) y se procesa exclusivamente en local (`Ollama` / `Jan` en hardware propio a costo $0). Los proveedores remotos se reservan para tareas no confidenciales en modos `balanced`/`quality` bajo límites presupuestarios.
 - **Consecuencias:** Máxima privacidad sobre datos sensibles y ahorro sostenido de cuota al delegar exploración y tareas rápidas al modelo local.
