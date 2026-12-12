@@ -74,7 +74,7 @@ ia-personal/
 
 | Capa                                    | Responsabilidad                                                                                                                                                     | Estado actual |
 | :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------ |
-| **CLI (`src/ai_workspace/cli.py`)**     | Comandos `classify`, `plan`, `dry-run`, `local-run`, `gemini-run`, `chatgpt-run`, `audit`, `approvals`, `providers` y `skills`.                                     | Implementado  |
+| **CLI (`src/ai_workspace/cli.py`)**     | Comandos `classify`, `plan`, `dry-run`, `local-run`, `local-llm-run`, `gemini-run`, `chatgpt-run`, `audit`, `approvals`, `providers` y `skills`.                    | Implementado  |
 | **Clasificador y Modos**                | Evalúa riesgo, alcance, profundidad y criticidad para asignar modo (`fast`, `balanced`, `quality`) con soporte para selección manual.                               | Implementado  |
 | **Motor de Políticas**                  | Bloquea cualquier ejecución sobre `main`, controla límites presupuestarios y hace cumplir `allow_remote`, `private-context` y `local-only`.                         | Implementado  |
 | **Aprobaciones Firmadas**               | Genera y verifica registros de autorización humana firmados con **HMAC-SHA-256**, alcance exacto y expiración (TTL).                                                | Implementado  |
@@ -82,6 +82,7 @@ ia-personal/
 | **Adaptador Local (`local-run`)**       | Ejecución aislada con lista blanca explícita, `shell=False`, entrada por `stdin`, `cwd` acotado, entorno sanitizado, `timeout`, cancelación y límites de E/S.       | Implementado  |
 | **Adaptador Gemini CLI (`gemini-run`)** | Integración segura detrás de la frontera de adaptadores con detección de binario, validación de versión, entrada por `stdin`, métricas y pruebas con proceso falso. | Implementado  |
 | **Adaptador ChatGPT (`chatgpt-run`)**   | Cliente HTTPS Responses con credencial efímera, revalidación HMAC, timeout total, reintentos acotados, métricas y transporte falso.                                | Implementado  |
+| **Backend LLM local (`local-llm-run`)** | Cliente OpenAI Chat Completions limitado a loopback, sin proxy, redirecciones o credenciales; acepta contexto privado y registra costo `$0.00`.                    | Implementado  |
 | **Validación y Calidad**                | Suite `unittest`, `scripts/check_repository.py`, `skills validate` y `providers validate`.                                                                          | Implementado  |
 
 ---
@@ -129,10 +130,10 @@ Las pruebas automáticas de CI no dependen de servicios de pago ni credenciales 
 
 ## 7. Hoja de ruta evolutiva
 
-### Fase 1 — Adaptadores completos (En curso)
+### Fase 1 — Adaptadores completos (Cerrada)
 
-- **Adaptadores Local, Gemini CLI y ChatGPT (`local-run` / `gemini-run` / `chatgpt-run`):** Completados; ChatGPT queda listo para revisión antes de integrarse en `develob`.
-- **Backend Local LLM (`Ollama` / `Jan`):** Ejecución 100% offline a costo $0 para modo `fast` y tareas `private-context` / `local-only`.
+- **Adaptadores Local, Gemini CLI y ChatGPT (`local-run` / `gemini-run` / `chatgpt-run`):** Completados.
+- **Backend Local LLM (`local-llm-run`):** Integración OpenAI-compatible para Ollama/Jan, restringida a loopback, a costo $0 y apta para modo `fast`, `private-context` y `local-only`.
 
 ### Fase 2 — Cerebro estable (`v0.1.0`)
 

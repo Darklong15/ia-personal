@@ -29,7 +29,8 @@ class ProviderAdapterTests(unittest.TestCase):
 
     def test_builtin_registry_contains_expected_adapters(self) -> None:
         self.assertEqual(
-            ("chatgpt", "gemini-cli", "local"), AdapterRegistry().names()
+            ("chatgpt", "gemini-cli", "local", "local-llm"),
+            AdapterRegistry().names(),
         )
 
     def test_approved_plan_prepares_sanitized_chatgpt_invocation(self) -> None:
@@ -78,8 +79,8 @@ class ProviderAdapterTests(unittest.TestCase):
         invocation = self.boundary.prepare(
             plan, ExecutionRequest("local-001", "private")
         )
-        self.assertEqual("local", invocation.provider)
-        self.assertEqual("local-runtime", invocation.transport)
+        self.assertEqual("local_llm", invocation.provider)
+        self.assertEqual("loopback-http", invocation.transport)
         self.assertFalse(invocation.remote)
 
     def test_blank_prompt_is_rejected(self) -> None:

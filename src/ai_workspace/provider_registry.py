@@ -12,9 +12,13 @@ import tomllib
 from typing import Any, Iterable, Mapping
 
 
-PROVIDER_ADAPTERS = ("chatgpt", "gemini-cli", "local")
+PROVIDER_ADAPTERS = ("chatgpt", "gemini-cli", "local", "local-llm")
 MODE_VALUES = ("fast", "balanced", "quality")
-ACCOUNTING_VALUES = ("provider-reported", "estimated-energy-and-runtime")
+ACCOUNTING_VALUES = (
+    "provider-reported",
+    "estimated-energy-and-runtime",
+    "local-zero-cost",
+)
 
 
 class ProviderConfigError(ValueError):

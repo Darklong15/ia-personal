@@ -23,6 +23,9 @@ primera versión.
 - Ejecución real de ChatGPT mediante un endpoint HTTPS compatible con OpenAI
   Responses, credencial efímera, revalidación HMAC, límites, reintentos acotados
   y pruebas con transporte falso.
+- Backend LLM local compatible con OpenAI Chat Completions para Ollama, Jan y
+  servidores equivalentes, limitado a loopback, sin credenciales ni proxies,
+  con soporte privado/local-only y costo `$0.00`.
 - Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.

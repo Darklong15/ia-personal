@@ -122,6 +122,9 @@ class AdapterRegistry:
             MetadataOnlyAdapter("chatgpt", "https-api", "responses.create"),
             MetadataOnlyAdapter("gemini-cli", "subprocess", "gemini"),
             MetadataOnlyAdapter("local", "local-runtime", "generate"),
+            MetadataOnlyAdapter(
+                "local-llm", "loopback-http", "chat.completions.create"
+            ),
         )
         self._adapters: dict[str, ProviderAdapter] = {}
         for adapter in adapters:

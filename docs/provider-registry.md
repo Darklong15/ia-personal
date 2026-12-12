@@ -1,7 +1,7 @@
 # Registro de proveedores
 
-El registro describe las capacidades de ChatGPT, Gemini CLI y agentes locales
-sin conectarse a ellos. Su configuración canónica vive en
+El registro describe las capacidades de ChatGPT, Gemini CLI, procesos locales y
+servidores LLM locales sin conectarse a ellos. Su configuración canónica vive en
 `config/providers.toml` y se carga con `ProviderRegistry`.
 
 ## Responsabilidades
@@ -31,14 +31,14 @@ un contrato de ejecución: no concede permisos adicionales ni llama al proveedor
 
 | Modo | Prioridad |
 | --- | --- |
-| `fast` | local, Gemini CLI, ChatGPT |
-| `balanced` | Gemini CLI, ChatGPT, local |
-| `quality` | ChatGPT, Gemini CLI, local |
+| `fast` | LLM local, proceso local, Gemini CLI, ChatGPT |
+| `balanced` | Gemini CLI, ChatGPT, LLM local, proceso local |
+| `quality` | ChatGPT, Gemini CLI, LLM local, proceso local |
 
 La prioridad no ignora capacidades ni seguridad. Una tarea que requiera
-`private-context` y prohíba servicios remotos sólo puede elegir el proveedor
-local. Si ningún candidato satisface el contrato, la planificación debe detenerse
-sin ejecutar nada.
+`private-context` y prohíba servicios remotos prioriza `local_llm` y conserva el
+proveedor `local` como alternativa sólo si también satisface las capacidades. Si
+ningún candidato cumple el contrato, la planificación se detiene sin ejecutar.
 
 ## Extensión segura
 

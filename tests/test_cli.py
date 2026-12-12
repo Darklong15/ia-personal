@@ -20,6 +20,7 @@ from ai_workspace.approval_records import (
     write_approval_record,
 )
 from ai_workspace.gemini_cli_execution import GeminiCliCommand
+from ai_workspace.local_llm_execution import LocalLlmHttpResponse
 
 
 class CliTests(unittest.TestCase):
@@ -70,11 +71,11 @@ class CliTests(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(0, exit_code)
         self.assertEqual(
-            ["chatgpt", "gemini_cli", "local"],
+            ["chatgpt", "gemini_cli", "local", "local_llm"],
             [provider["name"] for provider in result],
         )
 
-    def test_execution_plan_selects_local_for_private_context(self) -> None:
+    def test_execution_plan_selects_local_llm_for_private_context(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             exit_code = main(
@@ -96,7 +97,7 @@ class CliTests(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(0, exit_code)
         self.assertTrue(result["execution_allowed"])
-        self.assertEqual("local", result["routing"]["primary"]["name"])
+        self.assertEqual("local_llm", result["routing"]["primary"]["name"])
 
     def test_dry_run_prepares_local_invocation_without_echoing_prompt(self) -> None:
         prompt = "contenido privado que no debe aparecer"
@@ -130,7 +131,7 @@ class CliTests(unittest.TestCase):
         self.assertEqual(0, exit_code)
         self.assertEqual("prepared", result["status"])
         self.assertFalse(result["executed"])
-        self.assertEqual("local", result["invocation"]["provider"])
+        self.assertEqual("local_llm", result["invocation"]["provider"])
         self.assertNotIn(prompt, payload)
 
     def test_dry_run_rejects_plan_waiting_for_approval(self) -> None:
@@ -274,7 +275,7 @@ class CliTests(unittest.TestCase):
                 provider="chatgpt",
                 mode="quality",
                 policy_version="1.0",
-                registry_version="1.0",
+                registry_version="1.1",
                 capabilities=(),
                 allow_remote=True,
                 risk="high",
@@ -344,7 +345,7 @@ class CliTests(unittest.TestCase):
                 provider="chatgpt",
                 mode="quality",
                 policy_version="1.0",
-                registry_version="1.0",
+                registry_version="1.1",
                 capabilities=(),
                 allow_remote=True,
                 risk="high",
@@ -631,6 +632,104 @@ class CliTests(unittest.TestCase):
         self.assertEqual("credential_missing", result["error_code"])
         self.assertNotIn(prompt, payload)
         self.assertNotIn("private fake response", payload)
+
+    def test_local_llm_run_is_private_machine_readable_and_zero_cost(self) -> None:
+        prompt = "contenido privado local que no debe aparecer"
+        response = LocalLlmHttpResponse(
+            status=200,
+            headers={"content-type": "application/json"},
+            body=json.dumps(
+                {
+                    "choices": [
+                        {"message": {"content": "respuesta privada efimera"}}
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 5},
+                }
+            ).encode("utf-8"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.local_llm_execution.current_git_branch",
+                return_value="feature/local-llm-backend",
+            ), patch(
+                "ai_workspace.local_llm_execution.LoopbackHttpTransport.send",
+                return_value=response,
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "local-llm-run",
+                        "--risk",
+                        "low",
+                        "--scope",
+                        "small",
+                        "--depth",
+                        "basic",
+                        "--branch",
+                        "feature/local-llm-backend",
+                        "--capability",
+                        "private-context",
+                        "--local-only",
+                        "--task-id",
+                        "cli-local-llm-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--audit-ledger",
+                        str(root / "audit.jsonl"),
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("succeeded", result["status"])
+        self.assertEqual("local-llm", result["adapter"])
+        self.assertEqual("0", result["usage"]["cost_usd"])
+        self.assertEqual("provider-reported", result["usage"]["token_source"])
+        self.assertNotIn(prompt, payload)
+        self.assertNotIn("respuesta privada efimera", payload)
+
+    def test_local_llm_run_requires_signed_approval_despite_boolean_flag(self) -> None:
+        prompt = "contenido privado sensible"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.local_llm_execution.current_git_branch",
+                return_value="feature/local-llm-backend",
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "local-llm-run",
+                        "--risk",
+                        "high",
+                        "--scope",
+                        "large",
+                        "--depth",
+                        "advanced",
+                        "--branch",
+                        "feature/local-llm-backend",
+                        "--capability",
+                        "private-context",
+                        "--local-only",
+                        "--task-id",
+                        "cli-local-llm-approval-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--human-approved",
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(2, exit_code)
+        self.assertEqual("approval_required", result["error_code"])
+        self.assertNotIn(prompt, payload)
 
 
 if __name__ == "__main__":
