@@ -11,6 +11,8 @@ lectura de registros versión 1.
 Gemini CLI añade los códigos `provider_usage_reported` o `usage_estimated` para
 distinguir tokens medidos por el proveedor de las estimaciones previas. El costo
 permanece identificado como estimado porque Gemini CLI no lo reporta directamente.
+ChatGPT aplica la misma distinción y añade `provider_cost_reported` únicamente
+cuando el endpoint lo entrega; de lo contrario registra `cost_estimated`.
 
 ## Datos registrados
 
@@ -21,7 +23,8 @@ permanece identificado como estimado porque Gemini CLI no lo reporta directament
 - costo en USD como decimal, rondas y agentes;
 - códigos de motivo y hash opcional del resumen;
 - fecha UTC, secuencia y cadena de hashes.
-- duración, código de salida, tamaños, hashes y señales de timeout o cancelación.
+- duración, código de salida o estado HTTP sanitizado, tamaños, hashes y señales
+  de timeout o cancelación.
 
 No existen campos para prompts, respuestas, secretos ni notas de texto libre.
 Los identificadores y códigos aceptan únicamente caracteres acotados. El archivo
