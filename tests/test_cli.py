@@ -6,6 +6,7 @@ from decimal import Decimal
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -555,6 +556,79 @@ class CliTests(unittest.TestCase):
         self.assertEqual(0, exit_code)
         self.assertEqual("succeeded", result["status"])
         self.assertEqual("gemini-cli", result["adapter"])
+        self.assertNotIn(prompt, payload)
+
+    def test_chatgpt_run_requires_signed_approval_despite_boolean_flag(self) -> None:
+        prompt = "contenido remoto que no debe aparecer"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.chatgpt_execution.current_git_branch",
+                return_value="feature/chatgpt-execution",
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "chatgpt-run",
+                        "--risk",
+                        "high",
+                        "--scope",
+                        "large",
+                        "--depth",
+                        "advanced",
+                        "--branch",
+                        "feature/chatgpt-execution",
+                        "--task-id",
+                        "cli-chatgpt-approval-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--human-approved",
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(2, exit_code)
+        self.assertEqual("approval_required", result["error_code"])
+        self.assertNotIn(prompt, payload)
+
+    def test_chatgpt_run_missing_credential_is_machine_readable(self) -> None:
+        prompt = "contenido remoto que no debe aparecer"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.chatgpt_execution.current_git_branch",
+                return_value="feature/chatgpt-execution",
+            ), patch.dict(
+                os.environ, {"OPENAI_API_KEY": ""}
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "chatgpt-run",
+                        "--risk",
+                        "low",
+                        "--scope",
+                        "small",
+                        "--depth",
+                        "basic",
+                        "--branch",
+                        "feature/chatgpt-execution",
+                        "--task-id",
+                        "cli-chatgpt-credential-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(2, exit_code)
+        self.assertEqual("credential_missing", result["error_code"])
         self.assertNotIn(prompt, payload)
         self.assertNotIn("private fake response", payload)
 

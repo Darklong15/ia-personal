@@ -31,6 +31,8 @@ prueba de regresión y una estrategia de rotación para cualquier secreto expues
 - procesos locales, listas de ejecutables, límites y entorno sanitizado;
 - Gemini CLI con ruta absoluta, versión mínima, `shell=False`, entrada por
   `stdin`, credenciales del proveedor permitidas explícitamente y salida privada;
+- ChatGPT por HTTPS con credencial efímera, revalidación HMAC antes de cada
+  intento, timeout total y reintentos acotados;
 - automatizaciones y flujos de GitHub.
 
 No se aceptan credenciales reales en pruebas. Usa valores claramente ficticios y
@@ -44,3 +46,9 @@ El adaptador de Gemini sólo reenvía variables de autenticación específicas d
 proveedor. No hereda el entorno general y no admite `private-context` ni
 `--local-only`. La salida y los errores del proceso son transitorios; la CLI y la
 bitácora conservan únicamente códigos, tamaños, hashes y métricas sanitizadas.
+
+El adaptador de ChatGPT lee únicamente la variable de credencial configurada,
+no hereda ni transmite el resto del entorno y rechaza contexto privado o local.
+La respuesta, los cuerpos de error y la credencial permanecen fuera de la CLI y
+de la bitácora; sólo se conservan metadatos acotados y hashes. El transporte no
+hereda proxies ni sigue redirecciones del proveedor.

@@ -10,6 +10,20 @@ from .approval_records import (
     read_approval_record,
     write_approval_record,
 )
+from .chatgpt_execution import (
+    ChatGptConfig,
+    ChatGptExecutionBoundary,
+    ChatGptExecutionError,
+    ChatGptExecutionResult,
+    ChatGptHttpRequest,
+    ChatGptHttpResponse,
+    HttpsChatGptTransport,
+    ChatGptLimits,
+    ChatGptTransport,
+    ChatGptTransportError,
+    ChatGptUsage,
+    UrlLibChatGptTransport,
+)
 from .execution_audit import (
     APPROVAL_VALUES,
     STATUS_VALUES,
@@ -76,6 +90,18 @@ from .skill_registry import (
 )
 
 __all__ = [
+    "ChatGptConfig",
+    "ChatGptExecutionBoundary",
+    "ChatGptExecutionError",
+    "ChatGptExecutionResult",
+    "ChatGptHttpRequest",
+    "ChatGptHttpResponse",
+    "HttpsChatGptTransport",
+    "ChatGptLimits",
+    "ChatGptTransport",
+    "ChatGptTransportError",
+    "ChatGptUsage",
+    "UrlLibChatGptTransport",
     "ApprovalAuthority",
     "ApprovalRecord",
     "ApprovalRecordError",
