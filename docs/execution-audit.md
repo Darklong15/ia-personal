@@ -13,6 +13,8 @@ distinguir tokens medidos por el proveedor de las estimaciones previas. El costo
 permanece identificado como estimado porque Gemini CLI no lo reporta directamente.
 ChatGPT aplica la misma distinción y añade `provider_cost_reported` únicamente
 cuando el endpoint lo entrega; de lo contrario registra `cost_estimated`.
+El backend `local_llm` distingue igualmente `provider_usage_reported` de
+`usage_estimated` y registra siempre `local_zero_cost` con costo USD `0`.
 
 ## Datos registrados
 

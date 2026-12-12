@@ -19,9 +19,9 @@ class ProviderRegistryTests(unittest.TestCase):
         with cls.config_path.open("rb") as stream:
             cls.config = tomllib.load(stream)
 
-    def test_catalog_contains_three_enabled_providers(self) -> None:
+    def test_catalog_contains_four_enabled_providers(self) -> None:
         self.assertEqual(
-            ["chatgpt", "gemini_cli", "local"],
+            ["chatgpt", "gemini_cli", "local", "local_llm"],
             [provider.name for provider in self.registry.catalog()],
         )
 
@@ -33,7 +33,9 @@ class ProviderRegistryTests(unittest.TestCase):
         candidates = self.registry.candidates(
             "fast", required_capabilities=["private-context"], allow_remote=False
         )
-        self.assertEqual(["local"], [item.name for item in candidates])
+        self.assertEqual(
+            ["local_llm", "local"], [item.name for item in candidates]
+        )
 
     def test_unknown_capability_returns_no_candidate(self) -> None:
         self.assertEqual((), self.registry.candidates("balanced", required_capabilities=["audio"]))

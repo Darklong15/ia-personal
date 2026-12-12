@@ -37,7 +37,7 @@ El modo predeterminado es `auto`, que evalúa riesgo, alcance, profundidad y cri
 
 ### Implementado en `develob`
 
-- CLI unificada (`python -m ai_workspace.cli`) con los subcomandos `classify`, `plan`, `dry-run`, `local-run`, `gemini-run`, `chatgpt-run`, `audit`, `approvals`, `providers` y `skills`.
+- CLI unificada (`python -m ai_workspace.cli`) con los subcomandos `classify`, `plan`, `dry-run`, `local-run`, `local-llm-run`, `gemini-run`, `chatgpt-run`, `audit`, `approvals`, `providers` y `skills`.
 - Motor de políticas (bloqueo de `main`, control de presupuestos, `allow_remote` y aislamiento `private-context` / `local-only`).
 - Registros de aprobación humana firmados con **HMAC-SHA-256** (alcance exacto y vigencia).
 - Bitácora encadenada v2 sanitizada (cero fugas de prompts o secretos).
@@ -46,12 +46,16 @@ El modo predeterminado es `auto`, que evalúa riesgo, alcance, profundidad y cri
 - Adaptador HTTPS compatible con OpenAI Responses (`chatgpt-run`, credencial
   efímera, aprobación HMAC, timeout total, reintentos acotados y pruebas con
   transporte falso).
+- Backend LLM local compatible con OpenAI Chat Completions (`local-llm-run`),
+  limitado estrictamente a loopback, sin proxies, redirecciones ni credenciales,
+  apto para `private-context` / `local-only` y con costo registrado en `$0.00`.
 - Plantillas genéricas de memoria y seguimiento por espacio de trabajo en `docs/templates/`.
 - Integración continua en GitHub Actions (`Python 3.11`, `3.12` y `3.13`) con `unittest` y `scripts/check_repository.py`.
 
 ### Próximas fases
 
-- **Fase 1 — Cierre de adaptadores:** Backend LLM 100% local (`Ollama` / `Jan`).
+- **Fase 1 — Adaptadores completos:** Cerrada con ejecución local, Gemini CLI,
+  ChatGPT y backend LLM local para Ollama/Jan.
 - **Fase 2 — Cerebro estable (`v0.1.0`):** Orquestador por roles (`explore` / `implementer` / `planner`), aprobación interactiva HMAC en CLI, memoria local con **SQLite + FTS5** (`ai resume`) y diagnóstico (`ai doctor`).
 - **Fase 3 — Nodo Central y Voz Local:** API interna (FastAPI) accesible únicamente por túnel privado (**Tailscale / WireGuard**) con regla _Fail-Safe_ (`127.0.0.1`) y voz local (`faster-whisper` + `Piper TTS`).
 - **Fase 4 y posteriores — Hardware y Distribución:** Compañero físico 2 en 1 (_Push-to-Talk_ sobre ESP32 / app puente Android), empaquetado modular por _extras_ en `pyproject.toml` y panel de escritorio ligero (Tauri).
@@ -108,6 +112,8 @@ python -m ai_workspace.cli providers validate
 - [`docs/templates/`](docs/templates/) — Plantillas genéricas (`PROJECT_CONTEXT.md`, `TASKS.md`, `LESSONS.md`).
 - [`docs/chatgpt-execution.md`](docs/chatgpt-execution.md) — Frontera segura,
   configuración y límites de `chatgpt-run`.
+- [`docs/local-llm-execution.md`](docs/local-llm-execution.md) — Configuración
+  loopback-only para Ollama, Jan y servidores locales equivalentes.
 - [`SECURITY.md`](SECURITY.md) — Política de seguridad, aislamiento de contextos y manejo de secretos.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Flujo de ramas, _Conventional Commits_ y requisitos de Pull Request.
 - [`CHANGELOG.md`](CHANGELOG.md) — Historial de versiones y cambios.

@@ -47,11 +47,11 @@ class ExecutionPlannerTests(unittest.TestCase):
         )
         self.assertTrue(plan.execution_allowed)
         self.assertEqual(
-            ["gemini_cli", "local"],
+            ["gemini_cli", "local_llm", "local"],
             [item.name for item in plan.fallback_providers],
         )
 
-    def test_local_only_private_task_routes_to_local(self) -> None:
+    def test_local_only_private_task_routes_to_local_llm(self) -> None:
         plan = self.planner.plan(
             TaskProfile(
                 "low", "small", "basic", branch="feature/provider-orchestration"
@@ -61,8 +61,8 @@ class ExecutionPlannerTests(unittest.TestCase):
             ),
         )
         self.assertTrue(plan.execution_allowed)
-        self.assertEqual("local", plan.primary_provider.name)
-        self.assertEqual((), plan.fallback_providers)
+        self.assertEqual("local_llm", plan.primary_provider.name)
+        self.assertEqual(["local"], [item.name for item in plan.fallback_providers])
 
     def test_missing_capability_is_a_hard_stop(self) -> None:
         plan = self.planner.plan(

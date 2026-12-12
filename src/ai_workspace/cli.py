@@ -41,6 +41,11 @@ from .local_execution import (
     LocalExecutionCatalog,
     LocalExecutionError,
 )
+from .local_llm_execution import (
+    LocalLlmConfig,
+    LocalLlmExecutionBoundary,
+    LocalLlmExecutionError,
+)
 from .policy import AutomaticPolicy, BudgetUsage, MODE_VALUES, TaskProfile
 from .provider_adapters import (
     AdapterBoundaryError,
@@ -59,6 +64,7 @@ DEFAULT_APPROVAL_KEY = ROOT / ".ai-workspace" / "approval.key"
 DEFAULT_LOCAL_CONFIG = ROOT / "config" / "local_execution.toml"
 DEFAULT_GEMINI_CONFIG = ROOT / "config" / "gemini_cli.toml"
 DEFAULT_CHATGPT_CONFIG = ROOT / "config" / "chatgpt.toml"
+DEFAULT_LOCAL_LLM_CONFIG = ROOT / "config" / "local_llm.toml"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -144,6 +150,25 @@ def build_parser() -> argparse.ArgumentParser:
         "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
     )
     chatgpt_run.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+
+    local_llm_run = subparsers.add_parser(
+        "local-llm-run",
+        help="ejecuta un LLM OpenAI-compatible limitado a loopback",
+    )
+    _add_policy_arguments(local_llm_run)
+    _add_routing_arguments(local_llm_run)
+    local_llm_run.add_argument(
+        "--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG
+    )
+    local_llm_run.add_argument("--task-id", required=True)
+    local_llm_run.add_argument("--prompt-file", type=Path, required=True)
+    local_llm_run.add_argument("--approval-file", type=Path)
+    local_llm_run.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    local_llm_run.add_argument(
         "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
     )
 
@@ -272,7 +297,7 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--provider", required=True)
     parser.add_argument("--mode", choices=MODE_VALUES, required=True)
     parser.add_argument("--policy-version", default="1.0")
-    parser.add_argument("--registry-version", default="1.0")
+    parser.add_argument("--registry-version", default="1.1")
     parser.add_argument("--capability", action="append", default=[])
     parser.add_argument("--local-only", action="store_true")
     parser.add_argument(
@@ -295,6 +320,8 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "local-llm-run":
+        return _run_local_llm(args)
     if args.command == "chatgpt-run":
         return _run_chatgpt(args)
     if args.command == "gemini-run":
@@ -713,6 +740,74 @@ def _run_chatgpt(args: argparse.Namespace) -> int:
                 {
                     "error": "ChatGPT execution could not be prepared",
                     "error_code": "chatgpt_execution_error",
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    return 0 if result.succeeded else 2
+
+
+def _run_local_llm(args: argparse.Namespace) -> int:
+    try:
+        policy = AutomaticPolicy.from_file(args.config)
+        providers = ProviderRegistry.from_file(args.providers_config)
+        config = LocalLlmConfig.from_file(
+            args.local_llm_config, workspace_root=ROOT
+        )
+        prompt = _read_prompt(
+            args.prompt_file, max_bytes=config.limits.max_input_bytes
+        )
+        task, usage = _policy_inputs(args)
+        approval_record = (
+            read_approval_record(args.approval_file)
+            if args.approval_file is not None
+            else None
+        )
+        approval_authority = (
+            ApprovalAuthority.from_key_file(args.approval_key_file)
+            if args.approval_file is not None
+            else None
+        )
+        result = LocalLlmExecutionBoundary(
+            policy=policy,
+            providers=providers,
+            config=config,
+            audit_ledger=ExecutionAuditLedger(args.audit_ledger),
+        ).execute(
+            task=task,
+            usage=usage,
+            request=ExecutionRequest(task_id=args.task_id, prompt=prompt),
+            approval_authority=approval_authority,
+            approval_record=approval_record,
+            capabilities=tuple(args.capability),
+            allow_remote=False,
+        )
+    except LocalLlmExecutionError as error:
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": error.code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    except (
+        AdapterBoundaryError,
+        ApprovalRecordError,
+        AuditLedgerError,
+        OSError,
+        ProviderConfigError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+    ):
+        print(
+            json.dumps(
+                {
+                    "error": "local LLM execution could not be prepared",
+                    "error_code": "local_llm_execution_error",
                 },
                 indent=2,
                 sort_keys=True,

@@ -33,6 +33,8 @@ prueba de regresión y una estrategia de rotación para cualquier secreto expues
   `stdin`, credenciales del proveedor permitidas explícitamente y salida privada;
 - ChatGPT por HTTPS con credencial efímera, revalidación HMAC antes de cada
   intento, timeout total y reintentos acotados;
+- backend LLM local limitado a `127.0.0.1`, `localhost` o `::1`, sin proxies,
+  redirecciones ni credenciales, con revalidación HMAC y costo `$0.00`;
 - automatizaciones y flujos de GitHub.
 
 No se aceptan credenciales reales en pruebas. Usa valores claramente ficticios y
@@ -52,3 +54,9 @@ no hereda ni transmite el resto del entorno y rechaza contexto privado o local.
 La respuesta, los cuerpos de error y la credencial permanecen fuera de la CLI y
 de la bitácora; sólo se conservan metadatos acotados y hashes. El transporte no
 hereda proxies ni sigue redirecciones del proveedor.
+
+El backend LLM local fuerza `allow_remote=false` y acepta contexto privado sólo
+por una conexión directa de loopback. Rechaza IPs LAN/públicas, URLs con
+credenciales, redirecciones y proxies ambientales. No envía cabecera de
+autorización; prompts, respuestas y errores crudos permanecen fuera de la CLI y
+de la bitácora v2.

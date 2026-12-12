@@ -1,5 +1,5 @@
 [registry]
-version = "1.0"
+version = "1.1"
 
 [providers.chatgpt]
 adapter = "chatgpt"
@@ -31,11 +31,21 @@ capabilities = ["private-context", "reasoning", "tools"]
 supported_modes = ["fast", "balanced", "quality"]
 max_context_tokens = 32768
 
+[providers.local_llm]
+adapter = "local-llm"
+enabled = true
+remote = false
+requires_network = false
+cost_accounting = "local-zero-cost"
+capabilities = ["private-context", "reasoning"]
+supported_modes = ["fast", "balanced", "quality"]
+max_context_tokens = 32768
+
 [routing.fast]
-priority = ["local", "gemini_cli", "chatgpt"]
+priority = ["local_llm", "local", "gemini_cli", "chatgpt"]
 
 [routing.balanced]
-priority = ["gemini_cli", "chatgpt", "local"]
+priority = ["gemini_cli", "chatgpt", "local_llm", "local"]
 
 [routing.quality]
-priority = ["chatgpt", "gemini_cli", "local"]
+priority = ["chatgpt", "gemini_cli", "local_llm", "local"]
