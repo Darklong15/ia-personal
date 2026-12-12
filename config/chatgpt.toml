@@ -1,0 +1,15 @@
+[chatgpt]
+version = "1.0"
+endpoint = "https://api.openai.com/v1/responses"
+model = "gpt-6.3-astra"
+credential_env = "OPENAI_API_KEY"
+allowed_hosts = ["api.openai.com"]
+workdir = ".ai-workspace/chatgpt-runtime"
+request_timeout_ms = 60000
+total_timeout_ms = 120000
+max_input_bytes = 1000000
+max_output_bytes = 2000000
+max_output_tokens = 4096
+max_retries = 2
+initial_backoff_ms = 250
+max_backoff_ms = 2000
