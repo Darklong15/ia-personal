@@ -26,6 +26,8 @@ primera versión.
 - Backend LLM local compatible con OpenAI Chat Completions para Ollama, Jan y
   servidores equivalentes, limitado a loopback, sin credenciales ni proxies,
   con soporte privado/local-only y costo `$0.00`.
+- Orquestador operativo multiproveedor con fallback explícito, aprobaciones HMAC
+  por destino, recálculo presupuestario, cancelación y auditoría v2 sanitizada.
 - Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.

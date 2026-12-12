@@ -24,6 +24,29 @@ from ai_workspace.local_llm_execution import LocalLlmHttpResponse
 
 
 class CliTests(unittest.TestCase):
+    def test_orchestrate_run_dispatches_dedicated_command(self) -> None:
+        with patch("ai_workspace.cli._run_orchestrate", return_value=0) as run:
+            exit_code = main(
+                [
+                    "orchestrate-run",
+                    "--risk",
+                    "low",
+                    "--scope",
+                    "small",
+                    "--depth",
+                    "basic",
+                    "--branch",
+                    "feature/execution-orchestrator",
+                    "--task-id",
+                    "cli-orchestrator-001",
+                    "--prompt-file",
+                    "prompt.txt",
+                    "--allow-fallback",
+                ]
+            )
+        self.assertEqual(0, exit_code)
+        self.assertTrue(run.call_args.args[0].allow_fallback)
+
     def test_requested_case_is_machine_readable_and_blocked_pending_approval(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):

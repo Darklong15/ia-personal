@@ -56,4 +56,6 @@ incorporen por accidente al repositorio.
 Gemini CLI, ChatGPT y el backend LLM local vuelven a validar plan, rama y
 aprobación antes de cada efecto. Registran uso reportado o estimado en la
 [bitácora de ejecuciones](execution-audit.md); el backend local registra costo
-cero. Ninguno habilita todavía el orquestador multiproveedor.
+cero. `orchestrate-run` coordina estos adaptadores con reintentos externos
+acotados y fallback opt-in. Cada proveedor alternativo exige una aprobación
+HMAC propia y nunca se permite pasar de un proveedor local a uno remoto.
