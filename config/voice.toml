@@ -1,0 +1,13 @@
+version = "1.0"
+mode = "push_to_talk"
+language = "es"
+stt_backend = "faster_whisper"
+stt_model = "small"
+stt_device = "auto"
+tts_backend = "piper"
+tts_device = "cpu"
+max_audio_bytes = 5_000_000
+max_audio_duration_ms = 60_000
+max_tts_chars = 1000
+persist_audio = false
+persist_transcript = false

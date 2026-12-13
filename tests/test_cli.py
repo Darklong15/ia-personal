@@ -24,6 +24,38 @@ from ai_workspace.local_llm_execution import LocalLlmHttpResponse
 
 
 class CliTests(unittest.TestCase):
+    def test_voice_status_is_machine_readable_and_private(self) -> None:
+        output = io.StringIO()
+        with patch(
+            "ai_workspace.cli.find_spec", return_value=None
+        ), contextlib.redirect_stdout(output):
+            exit_code = main(["voice-status"])
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(0, exit_code)
+        self.assertTrue(result["valid"])
+        self.assertFalse(result["persist_audio"])
+        self.assertFalse(result["persist_transcript"])
+        self.assertEqual(
+            {"faster_whisper": False, "piper": False},
+            result["dependencies"],
+        )
+
+    def test_voice_simulate_runs_offline_and_returns_sanitized_metrics(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exit_code = main(["voice-simulate"])
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertTrue(result["simulated"])
+        self.assertEqual("memory_only", result["storage"])
+        self.assertEqual(64, len(result["stt"]["audio_sha256"]))
+        self.assertEqual(64, len(result["tts"]["audio_sha256"]))
+        self.assertNotIn("ciclo local determinista", payload)
+        self.assertEqual(2, len(result["audit_events"]))
+
     def test_api_serve_dry_run_is_sanitized_and_opens_no_server(self) -> None:
         credential = "cli-device-token-for-dry-run"
         output = io.StringIO()
