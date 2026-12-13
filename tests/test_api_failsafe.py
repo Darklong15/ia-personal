@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import importlib.util
 import json
 from pathlib import Path
 import tempfile
 import unittest
 
-from ai_workspace.api_server import ApiCore
+from ai_workspace.api_server import ApiCore, create_fastapi_app
 from ai_workspace.execution_audit import ExecutionAuditLedger
 from ai_workspace.network_guard import (
     BindDecision,
@@ -15,6 +17,7 @@ from ai_workspace.network_guard import (
 
 
 DEVICE_CREDENTIAL = "device-token-for-offline-tests"
+FASTAPI_AVAILABLE = importlib.util.find_spec("fastapi") is not None
 
 
 class FakeTunnelVerifier:
@@ -28,6 +31,46 @@ class FakeTunnelVerifier:
 
 
 class ApiFailsafeTests(unittest.TestCase):
+    @unittest.skipUnless(FASTAPI_AVAILABLE, "FastAPI optional extra is unavailable")
+    def test_fastapi_adapter_handles_real_asgi_requests(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            app = create_fastapi_app(self._core(Path(directory)), enable_docs=False)
+
+            docs = asyncio.run(self._asgi_request(app, "GET", "/docs"))
+            missing = asyncio.run(self._asgi_request(app, "GET", "/health"))
+            health = asyncio.run(
+                self._asgi_request(
+                    app, "GET", "/health", headers=self._headers()
+                )
+            )
+            doctor = asyncio.run(
+                self._asgi_request(
+                    app, "GET", "/v1/doctor", headers=self._headers()
+                )
+            )
+            approval = asyncio.run(
+                self._asgi_request(
+                    app,
+                    "POST",
+                    "/v1/approvals/verify",
+                    headers=self._headers(),
+                    body={},
+                )
+            )
+
+            self.assertEqual(404, docs[0])
+            self.assertIn(missing[0], {401, 403})
+            self.assertNotEqual(422, missing[0])
+            self.assertEqual(200, health[0])
+            self.assertEqual("ok", health[1]["status"])
+            self.assertEqual(200, doctor[0])
+            self.assertEqual("ok", doctor[1]["overall_status"])
+            self.assertNotIn(
+                DEVICE_CREDENTIAL, json.dumps([health[1], doctor[1]])
+            )
+            self.assertEqual(400, approval[0])
+            self.assertEqual("invalid_approval_request", approval[1]["error"])
+
     def test_default_loopback_and_forbidden_bindings_degrade(self) -> None:
         default = resolve_bind_host(
             "127.0.0.1", allow_private_tunnel=False
@@ -245,6 +288,66 @@ class ApiFailsafeTests(unittest.TestCase):
     @staticmethod
     def _headers() -> dict[str, str]:
         return {"Authorization": f"Bearer {DEVICE_CREDENTIAL}"}
+
+    @staticmethod
+    async def _asgi_request(
+        app: object,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: object = None,
+    ) -> tuple[int, object]:
+        request_body = b"" if body is None else json.dumps(body).encode("utf-8")
+        request_pending = True
+        messages: list[dict[str, object]] = []
+
+        async def receive() -> dict[str, object]:
+            nonlocal request_pending
+            if request_pending:
+                request_pending = False
+                return {
+                    "type": "http.request",
+                    "body": request_body,
+                    "more_body": False,
+                }
+            return {"type": "http.disconnect"}
+
+        async def send(message: dict[str, object]) -> None:
+            messages.append(message)
+
+        encoded_headers = [
+            (key.lower().encode("latin-1"), value.encode("latin-1"))
+            for key, value in (headers or {}).items()
+        ]
+        if body is not None:
+            encoded_headers.append((b"content-type", b"application/json"))
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0", "spec_version": "2.3"},
+            "http_version": "1.1",
+            "method": method,
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": b"",
+            "root_path": "",
+            "headers": encoded_headers,
+            "client": ("test-client", 12345),
+            "server": ("test-server", 80),
+        }
+        await app(scope, receive, send)
+        start = next(
+            message
+            for message in messages
+            if message["type"] == "http.response.start"
+        )
+        response_body = b"".join(
+            message.get("body", b"")
+            for message in messages
+            if message["type"] == "http.response.body"
+        )
+        return int(start["status"]), json.loads(response_body)
 
 
 if __name__ == "__main__":
