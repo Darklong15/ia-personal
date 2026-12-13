@@ -20,6 +20,7 @@ from ai_workspace.execution_plan import ExecutionPlanner, ExecutionRequirements
 from ai_workspace.policy import AutomaticPolicy, BudgetUsage, TaskProfile
 from ai_workspace.provider_adapters import ExecutionRequest
 from ai_workspace.provider_registry import ProviderRegistry
+from ai_workspace.sanitized_cache import SanitizedCache
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -87,7 +88,9 @@ class ExecutionOrchestratorTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.ledger_path = Path(self.temp.name) / "audit.jsonl"
 
-    def orchestrator(self, adapters, *, estimator=None, branch=BRANCH):
+    def orchestrator(
+        self, adapters, *, estimator=None, branch=BRANCH, cache=None
+    ):
         return ExecutionOrchestrator(
             policy=self.policy,
             providers=self.providers,
@@ -96,6 +99,8 @@ class ExecutionOrchestratorTests(unittest.TestCase):
             workspace_root=ROOT,
             usage_estimator=estimator,
             branch_reader=lambda root: branch,
+            cache=cache,
+            model_programs={name: f"test:{name}" for name in adapters},
         )
 
     def approval(
@@ -149,6 +154,7 @@ class ExecutionOrchestratorTests(unittest.TestCase):
             approval_authority=kwargs.pop("approval_authority", None),
             approval_records=kwargs.pop("approval_records", None),
             cancel_event=kwargs.pop("cancel_event", None),
+            use_cache=kwargs.pop("use_cache", False),
         )
 
     def test_primary_provider_succeeds_with_real_evidence(self) -> None:
@@ -158,6 +164,107 @@ class ExecutionOrchestratorTests(unittest.TestCase):
         self.assertEqual("gemini_cli", result.provider)
         self.assertEqual(EVIDENCE, result.evidence_sha256)
         self.assertEqual(1, primary.calls)
+
+    def test_cache_hit_skips_adapter_and_audits_sanitized_read(self) -> None:
+        cache = SanitizedCache(Path(self.temp.name) / "cache")
+        adapter = FakeAdapter(succeeded())
+        orchestrator = self.orchestrator({"gemini_cli": adapter}, cache=cache)
+        first = orchestrator.execute(
+            task=self.task,
+            usage=self.usage,
+            request=self.request,
+            use_cache=True,
+        )
+        second = orchestrator.execute(
+            task=self.task,
+            usage=self.usage,
+            request=self.request,
+            use_cache=True,
+        )
+
+        self.assertTrue(first.succeeded)
+        self.assertTrue(second.succeeded)
+        self.assertEqual("cache_hit", second.reason_code)
+        self.assertEqual("cache", second.attempts[0].kind)
+        self.assertEqual(1, adapter.calls)
+        records = [json.loads(line) for line in self.ledger_path.read_text().splitlines()]
+        self.assertIn("cache_hit", records[-1]["reason_codes"])
+        self.assertIn("cache_read", records[-1]["reason_codes"])
+        serialized = json.dumps(records)
+        self.assertNotIn(self.request.prompt, serialized)
+
+    def test_cache_never_bypasses_main_budget_or_required_hmac_approval(self) -> None:
+        cache = SanitizedCache(Path(self.temp.name) / "cache-controls")
+        seed_adapter = FakeAdapter(succeeded())
+        self.orchestrator({"gemini_cli": seed_adapter}, cache=cache).execute(
+            task=self.task,
+            usage=self.usage,
+            request=self.request,
+            use_cache=True,
+        )
+
+        with self.subTest("main"):
+            adapter = FakeAdapter(succeeded())
+            result = self.orchestrator(
+                {"gemini_cli": adapter}, branch="main", cache=cache
+            ).execute(
+                task=self.task,
+                usage=self.usage,
+                request=self.request,
+                use_cache=True,
+            )
+            self.assertEqual("main_forbidden", result.reason_code)
+            self.assertEqual(0, adapter.calls)
+
+        self.ledger_path = Path(self.temp.name) / "cache-budget.jsonl"
+        with self.subTest("monthly hard stop"):
+            adapter = FakeAdapter(succeeded())
+            result = self.orchestrator({"gemini_cli": adapter}, cache=cache).execute(
+                task=self.task,
+                usage=BudgetUsage(
+                    estimated_input_tokens=10,
+                    estimated_output_tokens=5,
+                    estimated_cost_usd=0.01,
+                    monthly_cost_to_date_usd=100,
+                ),
+                request=self.request,
+                use_cache=True,
+            )
+            self.assertEqual("monthly_cost_hard_stop", result.reason_code)
+            self.assertEqual(0, adapter.calls)
+
+        self.ledger_path = Path(self.temp.name) / "cache-approval.jsonl"
+        with self.subTest("approval HMAC"):
+            sensitive = TaskProfile(
+                risk="high", scope="large", depth="advanced", branch=BRANCH
+            )
+            plan = ExecutionPlanner(self.policy, self.providers).plan(
+                sensitive, self.usage, requirements=ExecutionRequirements()
+            )
+            provider = plan.primary_provider.name
+            approved_adapter = FakeAdapter(succeeded())
+            approved = self.orchestrator(
+                {provider: approved_adapter}, cache=cache
+            ).execute(
+                task=sensitive,
+                usage=self.usage,
+                request=self.request,
+                approval_authority=self.authority,
+                approval_records={provider: self.approval(provider, task=sensitive)},
+                use_cache=True,
+            )
+            self.assertTrue(approved.succeeded)
+            blocked_adapter = FakeAdapter(succeeded())
+            blocked = self.orchestrator(
+                {provider: blocked_adapter}, cache=cache
+            ).execute(
+                task=sensitive,
+                usage=self.usage,
+                request=self.request,
+                use_cache=True,
+            )
+            self.assertEqual("approval_required", blocked.reason_code)
+            self.assertEqual(0, blocked_adapter.calls)
 
     def test_authorized_fallback_runs_only_after_recoverable_failure(self) -> None:
         primary = FakeAdapter(recoverable())
