@@ -63,6 +63,7 @@ from .provider_adapters import (
     ExecutionRequest,
 )
 from .provider_registry import ProviderConfigError, ProviderRegistry
+from .sanitized_cache import SanitizedCache, SanitizedCacheError
 from .skill_registry import SkillRegistry, SkillRegistryError
 
 
@@ -75,6 +76,7 @@ DEFAULT_LOCAL_CONFIG = ROOT / "config" / "local_execution.toml"
 DEFAULT_GEMINI_CONFIG = ROOT / "config" / "gemini_cli.toml"
 DEFAULT_CHATGPT_CONFIG = ROOT / "config" / "chatgpt.toml"
 DEFAULT_LOCAL_LLM_CONFIG = ROOT / "config" / "local_llm.toml"
+DEFAULT_CACHE_DIR = ROOT / ".ai-workspace" / "cache"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -219,6 +221,28 @@ def build_parser() -> argparse.ArgumentParser:
     orchestrate.add_argument(
         "--chatgpt-config", type=Path, default=DEFAULT_CHATGPT_CONFIG
     )
+    cache_mode = orchestrate.add_mutually_exclusive_group()
+    cache_mode.add_argument(
+        "--use-cache",
+        action="store_true",
+        help="activa la caché local sanitizada para esta ejecución",
+    )
+    cache_mode.add_argument(
+        "--no-cache",
+        action="store_false",
+        dest="use_cache",
+        help="desactiva explícitamente la caché local (predeterminado)",
+    )
+    orchestrate.set_defaults(use_cache=False)
+    orchestrate.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+
+    cache = subparsers.add_parser(
+        "cache", help="consulta o limpia la caché local sanitizada"
+    )
+    cache_commands = cache.add_subparsers(dest="cache_command", required=True)
+    for command in ("stats", "clear"):
+        cache_command = cache_commands.add_parser(command)
+        cache_command.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
 
     audit = subparsers.add_parser(
         "audit", help="registra y verifica metadatos sanitizados de ejecución"
@@ -392,6 +416,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "doctor":
         return _run_doctor(args)
+    if args.command == "cache":
+        return _run_cache(args)
     if args.command == "orchestrate-run":
         return _run_orchestrate(args)
     if args.command == "local-llm-run":
@@ -619,6 +645,9 @@ def _run_orchestrate(args: argparse.Namespace) -> int:
             chatgpt_config,
             limits=replace(chatgpt_config.limits, max_retries=0),
         )
+        gemini_config = GeminiCliConfig.from_file(
+            args.gemini_config, workspace_root=ROOT
+        )
         adapters: dict[str, OperationalAdapter] = {
             "local": _BoundaryOperationalAdapter(
                 LocalExecutionBoundary(
@@ -646,9 +675,7 @@ def _run_orchestrate(args: argparse.Namespace) -> int:
                 GeminiCliExecutionBoundary(
                     policy=policy,
                     providers=providers,
-                    config=GeminiCliConfig.from_file(
-                        args.gemini_config, workspace_root=ROOT
-                    ),
+                    config=gemini_config,
                     audit_ledger=transient,
                 ),
                 provider="gemini_cli",
@@ -670,6 +697,18 @@ def _run_orchestrate(args: argparse.Namespace) -> int:
             adapters=adapters,
             audit_ledger=ExecutionAuditLedger(args.audit_ledger),
             workspace_root=ROOT,
+            cache=SanitizedCache(args.cache_dir) if args.use_cache else None,
+            model_programs={
+                "local": f"program:{args.program}",
+                "local_llm": f"model:{local_llm_config.model}",
+                "gemini_cli": "program:"
+                + (
+                    str(args.gemini_executable.resolve())
+                    if args.gemini_executable is not None
+                    else "gemini-cli"
+                ),
+                "chatgpt": f"model:{chatgpt_config.model}",
+            },
         ).execute(
             task=task,
             usage=usage,
@@ -685,6 +724,7 @@ def _run_orchestrate(args: argparse.Namespace) -> int:
             approval_authority=authority,
             approval_records=approvals,
             interactive_approval_issuer=interactive_approval,
+            use_cache=args.use_cache,
         )
     except (
         AdapterBoundaryError,
@@ -696,6 +736,7 @@ def _run_orchestrate(args: argparse.Namespace) -> int:
         LocalLlmExecutionError,
         OSError,
         ProviderConfigError,
+        SanitizedCacheError,
         UnicodeDecodeError,
         ValueError,
         tomllib.TOMLDecodeError,
@@ -711,6 +752,20 @@ def _run_orchestrate(args: argparse.Namespace) -> int:
         return 2
     print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
     return 0 if result.succeeded else 2
+
+
+def _run_cache(args: argparse.Namespace) -> int:
+    cache = SanitizedCache(args.cache_dir)
+    try:
+        if args.cache_command == "stats":
+            result: dict[str, object] = cache.stats()
+        else:
+            result = {"removed": cache.clear()}
+    except SanitizedCacheError as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
 
 
 def _policy_inputs(args: argparse.Namespace) -> tuple[TaskProfile, BudgetUsage]:

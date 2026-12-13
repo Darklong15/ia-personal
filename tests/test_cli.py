@@ -43,11 +43,35 @@ class CliTests(unittest.TestCase):
                     "prompt.txt",
                     "--allow-fallback",
                     "--interactive-approval",
+                    "--use-cache",
                 ]
             )
         self.assertEqual(0, exit_code)
         self.assertTrue(run.call_args.args[0].allow_fallback)
         self.assertTrue(run.call_args.args[0].interactive_approval)
+        self.assertTrue(run.call_args.args[0].use_cache)
+
+    def test_cache_stats_and_clear_are_machine_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache_dir = Path(directory) / "cache"
+            cache_dir.mkdir()
+            (cache_dir / ("a" * 64 + ".json")).write_text("{}", encoding="utf-8")
+            stats_output = io.StringIO()
+            with contextlib.redirect_stdout(stats_output):
+                stats_exit = main(
+                    ["cache", "stats", "--cache-dir", str(cache_dir)]
+                )
+            (cache_dir / ("b" * 64 + ".json")).write_text("{}", encoding="utf-8")
+            clear_output = io.StringIO()
+            with contextlib.redirect_stdout(clear_output):
+                clear_exit = main(
+                    ["cache", "clear", "--cache-dir", str(cache_dir)]
+                )
+
+        self.assertEqual(0, stats_exit)
+        self.assertEqual(1, json.loads(stats_output.getvalue())["invalid_removed"])
+        self.assertEqual(0, clear_exit)
+        self.assertEqual(1, json.loads(clear_output.getvalue())["removed"])
 
     def test_requested_case_is_machine_readable_and_blocked_pending_approval(self) -> None:
         output = io.StringIO()
