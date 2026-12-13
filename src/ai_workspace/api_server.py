@@ -785,12 +785,16 @@ def create_fastapi_app(core: ApiCore, *, enable_docs: bool = False) -> Any:
         openapi_url="/openapi.json" if enable_docs else None,
     )
 
-    @app.api_route(
-        "/{api_path:path}",
-        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-        include_in_schema=False,
+    disabled_docs_paths = (
+        frozenset({"/docs", "/redoc", "/openapi.json"})
+        if not enable_docs
+        else frozenset()
     )
-    async def dispatch(request: Request, api_path: str) -> JSONResponse:
+
+    async def dispatch(request: Any, api_path: str) -> Any:
+        request_path = "/" + api_path
+        if request_path in disabled_docs_paths:
+            return JSONResponse({"detail": "Not Found"}, status_code=404)
         client_id = request.client.host if request.client is not None else "unknown"
         body: object = None
         if request.method == "POST":
@@ -802,13 +806,27 @@ def create_fastapi_app(core: ApiCore, *, enable_docs: bool = False) -> Any:
                 )
         response = core.handle(
             request.method,
-            "/" + api_path,
+            request_path,
             headers=dict(request.headers),
             client_id=client_id,
             query_params=dict(request.query_params),
             body=body,
         )
         return JSONResponse(dict(response.body), status_code=response.status)
+
+    # ``Request`` is imported lazily, so postponed annotations cannot resolve it
+    # from this module's globals.  Install the concrete runtime types before
+    # FastAPI inspects the handler signature.
+    dispatch.__annotations__ = {
+        "request": Request,
+        "api_path": str,
+        "return": JSONResponse,
+    }
+    app.api_route(
+        "/{api_path:path}",
+        methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        include_in_schema=False,
+    )(dispatch)
 
     return app
 
