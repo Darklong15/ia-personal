@@ -87,6 +87,33 @@ class CliTests(unittest.TestCase):
         self.assertTrue(result["valid"])
         self.assertEqual([], result["issues"])
 
+    def test_doctor_is_machine_readable_and_read_only_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "missing.jsonl"
+            output = io.StringIO()
+            openai_secret = "cli-openai-secret"
+            gemini_secret = "cli-gemini-secret"
+            with patch(
+                "ai_workspace.doctor.current_git_branch",
+                return_value="feature/doctor-cli",
+            ), patch.dict(
+                os.environ,
+                {
+                    "OPENAI_API_KEY": openai_secret,
+                    "GEMINI_API_KEY": gemini_secret,
+                },
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(["doctor", "--audit-ledger", str(ledger)])
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("warn", result["overall_status"])
+        self.assertFalse(ledger.exists())
+        self.assertNotIn(openai_secret, payload)
+        self.assertNotIn(gemini_secret, payload)
+        self.assertTrue(result["checks"])
+
     def test_provider_catalog_is_machine_readable(self) -> None:
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
