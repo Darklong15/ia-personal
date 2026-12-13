@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -32,6 +34,7 @@ from .execution_audit import (
 from .local_memory import LocalMemory, LocalMemoryError
 from .network_guard import BindDecision, TunnelVerifier, resolve_bind_host
 from .remote_approvals import NonceRegistry, NonceRegistryError
+from .voice_pipeline import VoicePipeline, VoiceValidationError
 
 
 WORKSPACE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
@@ -40,6 +43,24 @@ BRIEF_PATH_PATTERN = re.compile(r"^/v1/workspaces/([^/]+)/brief$")
 SEARCH_PATH_PATTERN = re.compile(r"^/v1/workspaces/([^/]+)/search$")
 NONCE_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{15,127}$")
 DEFAULT_TOKEN_HEADER = "x-ai-workspace-token"
+VOICE_WRITE_TERMS = frozenset(
+    {
+        "create",
+        "delete",
+        "deploy",
+        "destroy",
+        "drop",
+        "execute",
+        "merge",
+        "modify",
+        "push",
+        "remove",
+        "run",
+        "update",
+        "write",
+    }
+)
+VOICE_READ_INTENTS = frozenset({"brief", "doctor", "health", "resume"})
 
 
 class ApiConfigurationError(ValueError):
@@ -260,6 +281,7 @@ class ApiCore:
         max_remote_approval_ttl_seconds: int = 300,
         max_search_limit: int = 20,
         max_query_length: int = 200,
+        voice_pipeline: VoicePipeline | None = None,
     ) -> None:
         if not isinstance(token, str) or len(token) < 16:
             raise ApiConfigurationError("device token must contain at least 16 characters")
@@ -272,6 +294,7 @@ class ApiCore:
         self.max_remote_approval_ttl_seconds = max_remote_approval_ttl_seconds
         self.max_search_limit = max_search_limit
         self.max_query_length = max_query_length
+        self.voice_pipeline = voice_pipeline
         self.nonce_registry = NonceRegistry(
             nonce_registry_path or self.memory_root / "remote-approval-nonces.sqlite3"
         )
@@ -318,8 +341,22 @@ class ApiCore:
         request_method = method.upper()
         if request_method == "POST" and path == "/v1/approvals/verify":
             return self._verify_remote_approval(body)
+        if request_method == "POST" and path == "/v1/voice/transcribe":
+            return self._voice_transcribe(body)
+        if request_method == "POST" and path == "/v1/voice/synthesize":
+            return self._voice_synthesize(body)
+        if request_method == "POST" and path == "/v1/voice/command":
+            return self._voice_command(body)
         if request_method != "GET":
             return ApiResponse(405, {"error": "method_not_allowed"})
+        return self._dispatch_read(path, query_params=query_params)
+
+    def _dispatch_read(
+        self,
+        path: str,
+        *,
+        query_params: Mapping[str, object] | None = None,
+    ) -> ApiResponse:
         if path == "/health":
             return ApiResponse(
                 200,
@@ -402,6 +439,178 @@ class ApiCore:
                 {"workspace": workspace, "count": len(matches), "matches": matches},
             )
         return ApiResponse(404, {"error": "not_found"})
+
+    def _voice_transcribe(self, body: object) -> ApiResponse:
+        parsed = self._parse_voice_audio_request(
+            body, allowed_fields={"audio_b64", "duration_ms", "push_to_talk_active"}
+        )
+        if isinstance(parsed, ApiResponse):
+            return parsed
+        audio, duration_ms = parsed
+        try:
+            result = self._require_voice_pipeline().transcribe_bytes(
+                audio,
+                duration_ms=duration_ms,
+                push_to_talk_active=True,
+            )
+        except VoiceValidationError:
+            return self._voice_rejected("invalid_voice_input")
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return self._voice_rejected("voice_unavailable", status=503)
+        self.audit.log(
+            "api_voice_transcribed",
+            status="succeeded",
+            reason="api_voice_transcribed",
+        )
+        return ApiResponse(200, _sanitized_stt_metadata(result))
+
+    def _voice_synthesize(self, body: object) -> ApiResponse:
+        if not isinstance(body, Mapping) or set(body) != {"text"}:
+            return self._voice_rejected("invalid_voice_request")
+        text = body["text"]
+        try:
+            result = self._require_voice_pipeline().synthesize_text(text)
+        except VoiceValidationError:
+            return self._voice_rejected("invalid_synthesis_text")
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return self._voice_rejected("voice_unavailable", status=503)
+        self.audit.log(
+            "api_voice_synthesized",
+            status="succeeded",
+            reason="api_voice_synthesized",
+        )
+        return ApiResponse(
+            200,
+            {
+                "audio_b64": base64.b64encode(result.audio).decode("ascii"),
+                **_sanitized_tts_metadata(result),
+            },
+        )
+
+    def _voice_command(self, body: object) -> ApiResponse:
+        parsed = self._parse_voice_audio_request(
+            body,
+            allowed_fields={
+                "audio_b64",
+                "duration_ms",
+                "push_to_talk_active",
+                "workspace",
+            },
+        )
+        if isinstance(parsed, ApiResponse):
+            return parsed
+        audio, duration_ms = parsed
+        workspace_value = body.get("workspace") if isinstance(body, Mapping) else None
+        if workspace_value is not None and (
+            not isinstance(workspace_value, str)
+            or not WORKSPACE_PATTERN.fullmatch(workspace_value)
+        ):
+            return self._voice_rejected("invalid_workspace")
+        try:
+            pipeline = self._require_voice_pipeline()
+            stt_result = pipeline.transcribe_bytes(
+                audio,
+                duration_ms=duration_ms,
+                push_to_talk_active=True,
+            )
+        except VoiceValidationError:
+            return self._voice_rejected("invalid_voice_input")
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return self._voice_rejected("voice_unavailable", status=503)
+        self.audit.log(
+            "api_voice_transcribed",
+            status="succeeded",
+            reason="api_voice_transcribed",
+        )
+        command = _parse_voice_intent(stt_result.transcript, workspace_value)
+        if isinstance(command, ApiResponse):
+            return self._voice_rejected(
+                str(command.body["error"]), status=command.status
+            )
+        intent, workspace = command
+        path = {
+            "health": "/health",
+            "doctor": "/v1/doctor",
+            "brief": f"/v1/workspaces/{workspace}/brief",
+            "resume": f"/v1/workspaces/{workspace}/resume",
+        }[intent]
+        read_response = self._dispatch_read(path)
+        if read_response.status != 200:
+            return self._voice_rejected(
+                str(read_response.body.get("error", "command_unavailable")),
+                status=read_response.status,
+            )
+        try:
+            summary = _voice_response_summary(intent, read_response.body)
+            tts_result = pipeline.synthesize_text(summary)
+        except (ContextSummaryError, VoiceValidationError):
+            return self._voice_rejected("unsafe_command_response", status=503)
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return self._voice_rejected("voice_unavailable", status=503)
+        self.audit.log(
+            "api_voice_synthesized",
+            status="succeeded",
+            reason="api_voice_synthesized",
+        )
+        self.audit.log(
+            "api_voice_command_completed",
+            status="succeeded",
+            reason="api_voice_command_completed",
+        )
+        return ApiResponse(
+            200,
+            {
+                "intent": intent,
+                "summary": summary,
+                "response_audio_b64": base64.b64encode(tts_result.audio).decode(
+                    "ascii"
+                ),
+                "input": _sanitized_stt_metadata(stt_result),
+                "response": _sanitized_tts_metadata(tts_result),
+                "status": "succeeded",
+            },
+        )
+
+    def _parse_voice_audio_request(
+        self, body: object, *, allowed_fields: set[str]
+    ) -> tuple[bytes, int] | ApiResponse:
+        if not isinstance(body, Mapping) or not {
+            "audio_b64",
+            "duration_ms",
+            "push_to_talk_active",
+        } <= set(body) or not set(body) <= allowed_fields:
+            return self._voice_rejected("invalid_voice_request")
+        push_to_talk = body["push_to_talk_active"]
+        if type(push_to_talk) is not bool:
+            return self._voice_rejected("invalid_push_to_talk")
+        if not push_to_talk:
+            return self._voice_rejected("push_to_talk_required", status=403)
+        duration_ms = body["duration_ms"]
+        if type(duration_ms) is not int or duration_ms <= 0:
+            return self._voice_rejected("invalid_duration_ms")
+        audio_b64 = body["audio_b64"]
+        if not isinstance(audio_b64, str) or not audio_b64:
+            return self._voice_rejected("invalid_audio_b64")
+        try:
+            audio = base64.b64decode(audio_b64, validate=True)
+        except (binascii.Error, ValueError):
+            return self._voice_rejected("invalid_audio_b64")
+        if not audio:
+            return self._voice_rejected("invalid_audio_b64")
+        return audio, duration_ms
+
+    def _require_voice_pipeline(self) -> VoicePipeline:
+        if self.voice_pipeline is None:
+            raise RuntimeError("voice pipeline is unavailable")
+        return self.voice_pipeline
+
+    def _voice_rejected(self, reason: str, *, status: int = 400) -> ApiResponse:
+        self.audit.log(
+            "api_voice_rejected",
+            status="blocked",
+            reason="api_voice_rejected",
+        )
+        return ApiResponse(status, {"error": reason})
 
     def _verify_remote_approval(self, body: object) -> ApiResponse:
         if not isinstance(body, Mapping) or set(body) != {
@@ -506,6 +715,7 @@ def build_api_core(
     verifier: TunnelVerifier | None = None,
     audit_ledger: ExecutionAuditLedger | None = None,
     approval_authority: ApprovalAuthority | None = None,
+    voice_pipeline: VoicePipeline | None = None,
 ) -> ApiCore:
     root = Path(workspace_root)
     decision, _ = evaluate_api_configuration(
@@ -553,6 +763,7 @@ def build_api_core(
         max_remote_approval_ttl_seconds=config.max_remote_approval_ttl_seconds,
         max_search_limit=config.max_search_limit,
         max_query_length=config.max_query_length,
+        voice_pipeline=voice_pipeline,
     )
 
 
@@ -647,6 +858,81 @@ def _raw_remote_scope_forbidden(value: object) -> bool:
     return isinstance(value, Mapping) and (
         value.get("branch") == "main" or value.get("destructive_action") is True
     )
+
+
+def _sanitized_stt_metadata(result: Any) -> dict[str, object]:
+    return {
+        "audio_sha256": result.audio_sha256,
+        "transcript_sha256": result.transcript_sha256,
+        "audio_bytes": result.audio_bytes,
+        "duration_ms": result.duration_ms,
+        "backend": result.backend,
+        "status": result.status,
+    }
+
+
+def _sanitized_tts_metadata(result: Any) -> dict[str, object]:
+    return {
+        "text_sha256": result.text_sha256,
+        "audio_sha256": result.audio_sha256,
+        "audio_bytes": result.audio_bytes,
+        "backend": result.backend,
+        "status": result.status,
+    }
+
+
+def _parse_voice_intent(
+    transcript: str, workspace: object
+) -> tuple[str, str | None] | ApiResponse:
+    words = re.findall(r"[a-z0-9._-]+", transcript.casefold())
+    if not words:
+        return ApiResponse(400, {"error": "unknown_voice_command"})
+    if any(word in VOICE_WRITE_TERMS for word in words):
+        return ApiResponse(403, {"error": "forbidden_voice_command"})
+    intent = words[0]
+    if intent not in VOICE_READ_INTENTS:
+        return ApiResponse(400, {"error": "unknown_voice_command"})
+    if intent in {"health", "doctor"}:
+        if len(words) != 1 or workspace is not None:
+            return ApiResponse(400, {"error": "invalid_voice_command"})
+        return intent, None
+    command_workspace = workspace if workspace is not None else (
+        words[1] if len(words) == 2 else None
+    )
+    expected_words = 1 if workspace is not None else 2
+    if (
+        len(words) != expected_words
+        or not isinstance(command_workspace, str)
+        or not WORKSPACE_PATTERN.fullmatch(command_workspace)
+    ):
+        return ApiResponse(400, {"error": "invalid_voice_command"})
+    return intent, command_workspace
+
+
+def _voice_response_summary(intent: str, payload: Mapping[str, Any]) -> str:
+    if intent == "health":
+        raw = (
+            f"Health {payload.get('status', 'unknown')}. "
+            f"Mode {payload.get('mode', 'unknown')}."
+        )
+    elif intent == "doctor":
+        raw = f"Doctor status {payload.get('overall_status', 'unknown')}."
+    else:
+        details = payload
+        if intent == "resume" and isinstance(payload.get("latest_summary"), Mapping):
+            details = payload["latest_summary"]
+        objective = details.get("objective")
+        if not isinstance(objective, str) or not objective.strip():
+            objective = "No current objective"
+        pending = details.get("pending_items", [])
+        risks = details.get("open_risks", [])
+        files = payload.get("indexed_file_count", len(payload.get("indexed_files", [])))
+        raw = (
+            f"{intent.title()} for {payload.get('workspace', 'workspace')}. "
+            f"Objective: {objective}. Pending items: {len(pending)}. "
+            f"Open risks: {len(risks)}. Indexed files: {files}."
+        )
+    return sanitize_text(raw)
 
 
 def _token_is_configured(
