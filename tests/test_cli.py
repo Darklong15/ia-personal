@@ -42,10 +42,12 @@ class CliTests(unittest.TestCase):
                     "--prompt-file",
                     "prompt.txt",
                     "--allow-fallback",
+                    "--interactive-approval",
                 ]
             )
         self.assertEqual(0, exit_code)
         self.assertTrue(run.call_args.args[0].allow_fallback)
+        self.assertTrue(run.call_args.args[0].interactive_approval)
 
     def test_requested_case_is_machine_readable_and_blocked_pending_approval(self) -> None:
         output = io.StringIO()
