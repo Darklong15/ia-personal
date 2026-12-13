@@ -133,7 +133,7 @@ class LocalMemory:
             with closing(self._connect(create=False)) as connection:
                 row = connection.execute(
                     """
-                    SELECT content FROM documents
+                    SELECT task_id, content FROM documents
                     WHERE workspace = ? AND source_type = 'summary'
                     ORDER BY indexed_at DESC, id DESC LIMIT 1
                     """,
@@ -152,10 +152,11 @@ class LocalMemory:
         latest = None
         if row is not None:
             try:
-                summary = summary_from_mapping(json.loads(row[0]))
+                summary = summary_from_mapping(json.loads(row[1]))
             except (json.JSONDecodeError, ContextSummaryError) as error:
                 raise LocalMemoryError("indexed summary is invalid") from error
             latest = {
+                "task_id": row[0],
                 "created_at": summary.created_at,
                 "objective": summary.objective,
                 "decisions": list(summary.decisions),
