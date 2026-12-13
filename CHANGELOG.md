@@ -6,6 +6,8 @@ primera versión.
 
 ## [Sin publicar]
 
+## [0.1.0] - 2026-12-12
+
 ### Añadido
 
 - Registro portable de Agent Skills con descubrimiento progresivo y validación.

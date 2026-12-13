@@ -33,11 +33,14 @@ El modo predeterminado es `auto`, que evalúa riesgo, alcance, profundidad y cri
 
 ## Estado actual vs. Hoja de ruta
 
-> Este proyecto se encuentra en desarrollo activo sobre la rama `develob`. La documentación distingue explícitamente lo implementado de lo planificado.
+> La versión `0.1.0` consolida las fases 1 y 2. La documentación distingue
+> explícitamente lo implementado de lo planificado.
 
 ### Implementado en `develob`
 
-- CLI unificada (`python -m ai_workspace.cli`) con los subcomandos `classify`, `plan`, `dry-run`, `local-run`, `local-llm-run`, `gemini-run`, `chatgpt-run`, `audit`, `approvals`, `providers` y `skills`.
+- CLI unificada (`python -m ai_workspace.cli`) con clasificación, planificación,
+  ejecución y orquestación multiproveedor, caché, resúmenes, memoria, auditoría,
+  aprobaciones, validación de registros y diagnóstico.
 - Motor de políticas (bloqueo de `main`, control de presupuestos, `allow_remote` y aislamiento `private-context` / `local-only`).
 - Registros de aprobación humana firmados con **HMAC-SHA-256** (alcance exacto y vigencia).
 - Bitácora encadenada v2 sanitizada (cero fugas de prompts o secretos).
@@ -49,14 +52,20 @@ El modo predeterminado es `auto`, que evalúa riesgo, alcance, profundidad y cri
 - Backend LLM local compatible con OpenAI Chat Completions (`local-llm-run`),
   limitado estrictamente a loopback, sin proxies, redirecciones ni credenciales,
   apto para `private-context` / `local-only` y con costo registrado en `$0.00`.
+- Orquestador multiproveedor con fallback explícito, límites duros, caché
+  sanitizada y aprobación HMAC por destino.
+- Memoria local SQLite/FTS5 reconstruible desde Markdown, resúmenes sanitizados
+  y diagnóstico operativo mediante `doctor`.
 - Plantillas genéricas de memoria y seguimiento por espacio de trabajo en `docs/templates/`.
 - Integración continua en GitHub Actions (`Python 3.11`, `3.12` y `3.13`) con `unittest` y `scripts/check_repository.py`.
 
-### Próximas fases
+### Fases del proyecto
 
 - **Fase 1 — Adaptadores completos:** Cerrada con ejecución local, Gemini CLI,
   ChatGPT y backend LLM local para Ollama/Jan.
-- **Fase 2 — Cerebro estable (`v0.1.0`):** Orquestador por roles (`explore` / `implementer` / `planner`), aprobación interactiva HMAC en CLI, memoria local con **SQLite + FTS5** (`ai resume`) y diagnóstico (`ai doctor`).
+- **Fase 2 — Cerebro estable (`v0.1.0`):** Cerrada con orquestador por roles,
+  aprobación interactiva HMAC en CLI, memoria local con **SQLite + FTS5**
+  (`resume`) y diagnóstico (`doctor`).
 - **Fase 3 — Nodo Central y Voz Local:** API interna (FastAPI) accesible únicamente por túnel privado (**Tailscale / WireGuard**) con regla _Fail-Safe_ (`127.0.0.1`) y voz local (`faster-whisper` + `Piper TTS`).
 - **Fase 4 y posteriores — Hardware y Distribución:** Compañero físico 2 en 1 (_Push-to-Talk_ sobre ESP32 / app puente Android), empaquetado modular por _extras_ en `pyproject.toml` y panel de escritorio ligero (Tauri).
 
@@ -64,10 +73,12 @@ El modo predeterminado es `auto`, que evalúa riesgo, alcance, profundidad y cri
 
 ## Instalación rápida (entorno de desarrollo)
 
-Requisitos: **Python 3.11+** y **Git**.
+Requisitos: **Python 3.11+** y **Git**. El núcleo no instala dependencias de
+terceros; Ollama y Gemini CLI son integraciones opcionales y se instalan por
+separado únicamente cuando se necesitan.
 
 ```bash
-git clone [https://github.com/Darklong15/ia-personal.git](https://github.com/Darklong15/ia-personal.git)
+git clone https://github.com/Darklong15/ia-personal.git
 cd ia-personal
 git switch develob
 python -m venv .venv
@@ -114,6 +125,8 @@ python -m ai_workspace.cli providers validate
   configuración y límites de `chatgpt-run`.
 - [`docs/local-llm-execution.md`](docs/local-llm-execution.md) — Configuración
   loopback-only para Ollama, Jan y servidores locales equivalentes.
+- [`docs/operations.md`](docs/operations.md) — Instalación, actualización segura
+  y recuperación de datos locales para una release estable.
 - [`SECURITY.md`](SECURITY.md) — Política de seguridad, aislamiento de contextos y manejo de secretos.
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Flujo de ramas, _Conventional Commits_ y requisitos de Pull Request.
 - [`CHANGELOG.md`](CHANGELOG.md) — Historial de versiones y cambios.
