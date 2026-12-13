@@ -24,6 +24,23 @@ from ai_workspace.local_llm_execution import LocalLlmHttpResponse
 
 
 class CliTests(unittest.TestCase):
+    def test_api_serve_dry_run_is_sanitized_and_opens_no_server(self) -> None:
+        credential = "cli-device-token-for-dry-run"
+        output = io.StringIO()
+        with patch.dict(os.environ, {"AI_WORKSPACE_API_TOKEN": credential}), patch(
+            "ai_workspace.cli.run_uvicorn"
+        ) as run, contextlib.redirect_stdout(output):
+            exit_code = main(["api-serve", "--dry-run"])
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertTrue(result["dry_run"])
+        self.assertEqual("127.0.0.1", result["bind"]["effective_host"])
+        self.assertTrue(result["authentication"]["configured"])
+        self.assertNotIn(credential, payload)
+        run.assert_not_called()
+
     def test_context_memory_commands_dispatch_dedicated_handlers(self) -> None:
         cases = (
             (

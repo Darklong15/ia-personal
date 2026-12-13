@@ -10,6 +10,15 @@ from pathlib import Path
 import tomllib
 from typing import Sequence
 
+from .api_server import (
+    ApiConfigurationError,
+    ApiDependencyError,
+    ApiServerConfig,
+    build_api_core,
+    create_fastapi_app,
+    evaluate_api_configuration,
+    run_uvicorn,
+)
 from .approval_records import (
     ApprovalAuthority,
     ApprovalRecordError,
@@ -80,6 +89,7 @@ DEFAULT_CHATGPT_CONFIG = ROOT / "config" / "chatgpt.toml"
 DEFAULT_LOCAL_LLM_CONFIG = ROOT / "config" / "local_llm.toml"
 DEFAULT_CACHE_DIR = ROOT / ".ai-workspace" / "cache"
 DEFAULT_MEMORY_ROOT = ROOT / ".ai-workspace"
+DEFAULT_API_CONFIG = ROOT / "config" / "api_server.toml"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -382,6 +392,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     doctor.add_argument("--gemini-executable", type=Path)
     doctor.add_argument("--check-live", action="store_true")
+
+    api_serve = subparsers.add_parser(
+        "api-serve", help="inicia la API local opcional con enlace fail-safe"
+    )
+    api_serve.add_argument("--config", type=Path, default=DEFAULT_API_CONFIG)
+    api_serve.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+    api_serve.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="evalúa configuración y enlace efectivo sin abrir sockets",
+    )
     return parser
 
 
@@ -450,6 +473,8 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "api-serve":
+        return _run_api_serve(args)
     if args.command == "doctor":
         return _run_doctor(args)
     if args.command == "cache":
@@ -935,6 +960,46 @@ def _run_doctor(args: argparse.Namespace) -> int:
     )
     print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
     return report.exit_code
+
+
+def _run_api_serve(args: argparse.Namespace) -> int:
+    try:
+        config = ApiServerConfig.from_file(args.config, workspace_root=ROOT)
+        decision, token_configured = evaluate_api_configuration(config)
+        if args.dry_run:
+            payload = config.sanitized(
+                decision, token_configured=token_configured
+            )
+            payload["dry_run"] = True
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+        ledger = ExecutionAuditLedger(args.audit_ledger)
+        core = build_api_core(
+            config,
+            workspace_root=ROOT,
+            audit_ledger=ledger,
+        )
+        app = create_fastapi_app(core, enable_docs=config.enable_docs)
+        payload = config.sanitized(
+            core.bind_decision, token_configured=True
+        )
+        payload["dry_run"] = False
+        print(json.dumps(payload, indent=2, sort_keys=True))
+        run_uvicorn(
+            app,
+            host=core.bind_decision.effective_host,
+            port=config.port,
+        )
+        return 0
+    except (ApiConfigurationError, ApiDependencyError, OSError) as error:
+        print(
+            json.dumps(
+                {"error": str(error), "started": False},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
 
 
 def _run_skills(args: argparse.Namespace) -> int:
