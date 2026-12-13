@@ -1,0 +1,844 @@
+from __future__ import annotations
+
+import contextlib
+from datetime import datetime, timezone
+from decimal import Decimal
+from hashlib import sha256
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from ai_workspace.cli import main
+from ai_workspace.approval_records import (
+    ApprovalAuthority,
+    ApprovalScope,
+    write_approval_record,
+)
+from ai_workspace.gemini_cli_execution import GeminiCliCommand
+from ai_workspace.local_llm_execution import LocalLlmHttpResponse
+
+
+class CliTests(unittest.TestCase):
+    def test_context_memory_commands_dispatch_dedicated_handlers(self) -> None:
+        cases = (
+            (
+                [
+                    "summary", "save", "--workspace", "personal",
+                    "--input", "summary.json",
+                ],
+                "_run_summary",
+            ),
+            (
+                [
+                    "memory", "index", "--workspace", "personal",
+                    "--project-dir", ".",
+                ],
+                "_run_memory",
+            ),
+            (
+                [
+                    "memory", "search", "--workspace", "personal",
+                    "--query", "needle",
+                ],
+                "_run_memory",
+            ),
+            (["resume", "--workspace", "personal"], "_run_resume"),
+        )
+        for arguments, handler in cases:
+            with self.subTest(command=arguments[:2]), patch(
+                f"ai_workspace.cli.{handler}", return_value=0
+            ) as run:
+                self.assertEqual(0, main(arguments))
+                run.assert_called_once()
+
+    def test_orchestrate_run_dispatches_dedicated_command(self) -> None:
+        with patch("ai_workspace.cli._run_orchestrate", return_value=0) as run:
+            exit_code = main(
+                [
+                    "orchestrate-run",
+                    "--risk",
+                    "low",
+                    "--scope",
+                    "small",
+                    "--depth",
+                    "basic",
+                    "--branch",
+                    "feature/execution-orchestrator",
+                    "--task-id",
+                    "cli-orchestrator-001",
+                    "--prompt-file",
+                    "prompt.txt",
+                    "--allow-fallback",
+                    "--interactive-approval",
+                    "--use-cache",
+                ]
+            )
+        self.assertEqual(0, exit_code)
+        self.assertTrue(run.call_args.args[0].allow_fallback)
+        self.assertTrue(run.call_args.args[0].interactive_approval)
+        self.assertTrue(run.call_args.args[0].use_cache)
+
+    def test_cache_stats_and_clear_are_machine_readable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            cache_dir = Path(directory) / "cache"
+            cache_dir.mkdir()
+            (cache_dir / ("a" * 64 + ".json")).write_text("{}", encoding="utf-8")
+            stats_output = io.StringIO()
+            with contextlib.redirect_stdout(stats_output):
+                stats_exit = main(
+                    ["cache", "stats", "--cache-dir", str(cache_dir)]
+                )
+            (cache_dir / ("b" * 64 + ".json")).write_text("{}", encoding="utf-8")
+            clear_output = io.StringIO()
+            with contextlib.redirect_stdout(clear_output):
+                clear_exit = main(
+                    ["cache", "clear", "--cache-dir", str(cache_dir)]
+                )
+
+        self.assertEqual(0, stats_exit)
+        self.assertEqual(1, json.loads(stats_output.getvalue())["invalid_removed"])
+        self.assertEqual(0, clear_exit)
+        self.assertEqual(1, json.loads(clear_output.getvalue())["removed"])
+
+    def test_requested_case_is_machine_readable_and_blocked_pending_approval(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exit_code = main(
+                [
+                    "classify",
+                    "--risk",
+                    "high",
+                    "--scope",
+                    "large",
+                    "--depth",
+                    "advanced",
+                    "--critical",
+                ]
+            )
+        result = json.loads(output.getvalue())
+        self.assertEqual(2, exit_code)
+        self.assertEqual("quality", result["mode"])
+        self.assertTrue(result["approval_required"])
+
+    def test_skill_catalog_lists_built_in_skills(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exit_code = main(["skills", "list"])
+        result = json.loads(output.getvalue())
+        self.assertEqual(0, exit_code)
+        self.assertEqual(
+            ["automatic-mode", "repository-development"],
+            [skill["name"] for skill in result],
+        )
+
+    def test_skill_validation_is_machine_readable(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exit_code = main(["skills", "validate"])
+        result = json.loads(output.getvalue())
+        self.assertEqual(0, exit_code)
+        self.assertTrue(result["valid"])
+        self.assertEqual([], result["issues"])
+
+    def test_doctor_is_machine_readable_and_read_only_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "missing.jsonl"
+            output = io.StringIO()
+            openai_secret = "cli-openai-secret"
+            gemini_secret = "cli-gemini-secret"
+            with patch(
+                "ai_workspace.doctor.current_git_branch",
+                return_value="feature/doctor-cli",
+            ), patch.dict(
+                os.environ,
+                {
+                    "OPENAI_API_KEY": openai_secret,
+                    "GEMINI_API_KEY": gemini_secret,
+                },
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(["doctor", "--audit-ledger", str(ledger)])
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("warn", result["overall_status"])
+        self.assertFalse(ledger.exists())
+        self.assertNotIn(openai_secret, payload)
+        self.assertNotIn(gemini_secret, payload)
+        self.assertTrue(result["checks"])
+
+    def test_provider_catalog_is_machine_readable(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exit_code = main(["providers", "list"])
+        result = json.loads(output.getvalue())
+        self.assertEqual(0, exit_code)
+        self.assertEqual(
+            ["chatgpt", "gemini_cli", "local", "local_llm"],
+            [provider["name"] for provider in result],
+        )
+
+    def test_execution_plan_selects_local_llm_for_private_context(self) -> None:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exit_code = main(
+                [
+                    "plan",
+                    "--risk",
+                    "low",
+                    "--scope",
+                    "small",
+                    "--depth",
+                    "basic",
+                    "--branch",
+                    "feature/provider-orchestration",
+                    "--capability",
+                    "private-context",
+                    "--local-only",
+                ]
+            )
+        result = json.loads(output.getvalue())
+        self.assertEqual(0, exit_code)
+        self.assertTrue(result["execution_allowed"])
+        self.assertEqual("local_llm", result["routing"]["primary"]["name"])
+
+    def test_dry_run_prepares_local_invocation_without_echoing_prompt(self) -> None:
+        prompt = "contenido privado que no debe aparecer"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prompt.txt"
+            path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "dry-run",
+                        "--risk",
+                        "low",
+                        "--scope",
+                        "small",
+                        "--depth",
+                        "basic",
+                        "--branch",
+                        "feature/provider-adapters",
+                        "--capability",
+                        "private-context",
+                        "--local-only",
+                        "--task-id",
+                        "cli-local-001",
+                        "--prompt-file",
+                        str(path),
+                    ]
+                )
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("prepared", result["status"])
+        self.assertFalse(result["executed"])
+        self.assertEqual("local_llm", result["invocation"]["provider"])
+        self.assertNotIn(prompt, payload)
+
+    def test_dry_run_rejects_plan_waiting_for_approval(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "prompt.txt"
+            path.write_text("test", encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "dry-run",
+                        "--risk",
+                        "high",
+                        "--scope",
+                        "large",
+                        "--depth",
+                        "advanced",
+                        "--branch",
+                        "feature/provider-adapters",
+                        "--task-id",
+                        "cli-blocked-001",
+                        "--prompt-file",
+                        str(path),
+                    ]
+                )
+        result = json.loads(output.getvalue())
+        self.assertEqual(2, exit_code)
+        self.assertIn("signed approval record", result["error"])
+
+    def test_audit_commands_record_verify_and_summarize_usage(self) -> None:
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "audit.jsonl"
+            record_output = io.StringIO()
+            with contextlib.redirect_stdout(record_output):
+                record_exit = main(
+                    [
+                        "audit",
+                        "record",
+                        "--ledger",
+                        str(ledger),
+                        "--task-id",
+                        "cli-audit-001",
+                        "--task-sha256",
+                        "a" * 64,
+                        "--provider",
+                        "local",
+                        "--mode",
+                        "quality",
+                        "--status",
+                        "succeeded",
+                        "--approval-status",
+                        "approved",
+                        "--approval-reference",
+                        "approval-cli-001",
+                        "--input-tokens",
+                        "120",
+                        "--output-tokens",
+                        "30",
+                        "--cache-read-tokens",
+                        "20",
+                        "--cost-usd",
+                        "0.50",
+                        "--rounds",
+                        "2",
+                        "--reason-code",
+                        "human_approval_recorded",
+                    ]
+                )
+            verify_output = io.StringIO()
+            with contextlib.redirect_stdout(verify_output):
+                verify_exit = main(
+                    ["audit", "verify", "--ledger", str(ledger)]
+                )
+            summary_output = io.StringIO()
+            with contextlib.redirect_stdout(summary_output):
+                summary_exit = main(
+                    [
+                        "audit",
+                        "summary",
+                        "--ledger",
+                        str(ledger),
+                        "--month",
+                        month,
+                    ]
+                )
+
+        recorded = json.loads(record_output.getvalue())
+        verified = json.loads(verify_output.getvalue())
+        summary = json.loads(summary_output.getvalue())
+        self.assertEqual(0, record_exit)
+        self.assertTrue(recorded["recorded"])
+        self.assertEqual(0, verify_exit)
+        self.assertTrue(verified["valid"])
+        self.assertEqual(0, summary_exit)
+        self.assertEqual("0.5", summary["cost_usd"])
+        self.assertEqual(150, summary["total_tokens"])
+
+    def test_audit_command_rejects_unapproved_success(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "audit",
+                        "record",
+                        "--ledger",
+                        str(Path(directory) / "audit.jsonl"),
+                        "--task-id",
+                        "cli-audit-blocked",
+                        "--task-sha256",
+                        "a" * 64,
+                        "--provider",
+                        "local",
+                        "--mode",
+                        "quality",
+                        "--status",
+                        "succeeded",
+                        "--approval-status",
+                        "required",
+                    ]
+                )
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(2, exit_code)
+        self.assertIn("unapproved", result["error"])
+
+    def test_signed_approval_unlocks_matching_quality_dry_run(self) -> None:
+        prompt = "tarea sensible aprobada"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key_path = root / "approval.key"
+            key_path.write_bytes(b"k" * 32)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            approval_path = root / "approval.json"
+            scope = ApprovalScope(
+                task_id="approved-cli-001",
+                task_sha256=sha256(prompt.encode("utf-8")).hexdigest(),
+                branch="feature/approval-records",
+                provider="chatgpt",
+                mode="quality",
+                policy_version="1.0",
+                registry_version="1.1",
+                capabilities=(),
+                allow_remote=True,
+                risk="high",
+                scope="large",
+                depth="advanced",
+                critical=False,
+                external_write=False,
+                destructive_action=False,
+                secret_access=False,
+                estimated_input_tokens=1000,
+                estimated_output_tokens=250,
+                estimated_cost_usd=Decimal("1.25"),
+            )
+            record = ApprovalAuthority(key_path.read_bytes()).issue(
+                scope, "owner-001"
+            )
+            write_approval_record(approval_path, record)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "dry-run",
+                        "--risk",
+                        "high",
+                        "--scope",
+                        "large",
+                        "--depth",
+                        "advanced",
+                        "--branch",
+                        "feature/approval-records",
+                        "--estimated-input-tokens",
+                        "1000",
+                        "--estimated-output-tokens",
+                        "250",
+                        "--estimated-cost-usd",
+                        "1.25",
+                        "--task-id",
+                        "approved-cli-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--approval-file",
+                        str(approval_path),
+                        "--approval-key-file",
+                        str(key_path),
+                    ]
+                )
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(0, exit_code)
+        self.assertEqual("prepared", result["status"])
+        self.assertTrue(result["plan"]["execution_allowed"])
+        self.assertNotIn(prompt, output.getvalue())
+
+    def test_signed_approval_rejects_changed_budget(self) -> None:
+        prompt = "tarea aprobada con presupuesto exacto"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key_path = root / "approval.key"
+            key_path.write_bytes(b"k" * 32)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            approval_path = root / "approval.json"
+            approved_scope = ApprovalScope(
+                task_id="changed-budget-001",
+                task_sha256=sha256(prompt.encode("utf-8")).hexdigest(),
+                branch="feature/approval-records",
+                provider="chatgpt",
+                mode="quality",
+                policy_version="1.0",
+                registry_version="1.1",
+                capabilities=(),
+                allow_remote=True,
+                risk="high",
+                scope="large",
+                depth="advanced",
+                critical=False,
+                external_write=False,
+                destructive_action=False,
+                secret_access=False,
+                estimated_input_tokens=1000,
+                estimated_output_tokens=250,
+                estimated_cost_usd=Decimal("1.25"),
+            )
+            write_approval_record(
+                approval_path,
+                ApprovalAuthority(key_path.read_bytes()).issue(
+                    approved_scope, "owner-001"
+                ),
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "dry-run",
+                        "--risk",
+                        "high",
+                        "--scope",
+                        "large",
+                        "--depth",
+                        "advanced",
+                        "--branch",
+                        "feature/approval-records",
+                        "--estimated-input-tokens",
+                        "1000",
+                        "--estimated-output-tokens",
+                        "250",
+                        "--estimated-cost-usd",
+                        "1.26",
+                        "--task-id",
+                        "changed-budget-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--approval-file",
+                        str(approval_path),
+                        "--approval-key-file",
+                        str(key_path),
+                    ]
+                )
+
+        result = json.loads(output.getvalue())
+        self.assertEqual(2, exit_code)
+        self.assertIn("scope_mismatch", result["error"])
+
+    def test_approval_commands_generate_issue_and_verify_record(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            key_path = root / "approval.key"
+            record_path = root / "approval.json"
+            key_output = io.StringIO()
+            with contextlib.redirect_stdout(key_output):
+                key_exit = main(
+                    ["approvals", "keygen", "--key-file", str(key_path)]
+                )
+            scope_arguments = [
+                "--task-id",
+                "cli-approval-001",
+                "--task-sha256",
+                "a" * 64,
+                "--branch",
+                "feature/approval-records",
+                "--provider",
+                "chatgpt",
+                "--mode",
+                "quality",
+                "--risk",
+                "high",
+                "--scope",
+                "large",
+                "--depth",
+                "advanced",
+                "--estimated-input-tokens",
+                "1000",
+                "--estimated-output-tokens",
+                "250",
+                "--estimated-cost-usd",
+                "1.25",
+            ]
+            issue_output = io.StringIO()
+            with contextlib.redirect_stdout(issue_output):
+                issue_exit = main(
+                    [
+                        "approvals",
+                        "issue",
+                        "--key-file",
+                        str(key_path),
+                        "--output",
+                        str(record_path),
+                        "--approver-reference",
+                        "owner-001",
+                        *scope_arguments,
+                    ]
+                )
+            verify_output = io.StringIO()
+            with contextlib.redirect_stdout(verify_output):
+                verify_exit = main(
+                    [
+                        "approvals",
+                        "verify",
+                        "--key-file",
+                        str(key_path),
+                        "--record",
+                        str(record_path),
+                        *scope_arguments,
+                    ]
+                )
+
+        key_result = json.loads(key_output.getvalue())
+        issue_result = json.loads(issue_output.getvalue())
+        verify_result = json.loads(verify_output.getvalue())
+        self.assertEqual(0, key_exit)
+        self.assertTrue(key_result["created"])
+        self.assertNotIn("key", key_result)
+        self.assertEqual(0, issue_exit)
+        self.assertTrue(issue_result["issued"])
+        self.assertEqual(0, verify_exit)
+        self.assertTrue(verify_result["valid"])
+
+    def test_local_run_simulation_is_machine_readable_and_sanitized(self) -> None:
+        prompt = "contenido local que no debe aparecer"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            ledger_path = root / "audit.jsonl"
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.local_execution.current_git_branch",
+                return_value="feature/local-execution",
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "local-run",
+                        "--risk",
+                        "low",
+                        "--scope",
+                        "small",
+                        "--depth",
+                        "basic",
+                        "--branch",
+                        "feature/local-execution",
+                        "--task-id",
+                        "cli-local-run-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--audit-ledger",
+                        str(ledger_path),
+                        "--simulate",
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("succeeded", result["status"])
+        self.assertTrue(result["simulated"])
+        self.assertNotIn(prompt, payload)
+
+    def test_gemini_run_is_machine_readable_and_sanitized(self) -> None:
+        prompt = "contenido remoto que no debe aparecer"
+        fake_cli = Path(__file__).resolve().parent / "fake_gemini_cli.py"
+        command = GeminiCliCommand(
+            Path(sys.executable).resolve(),
+            (str(fake_cli), "success", "0.71.1"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.gemini_cli_execution.current_git_branch",
+                return_value="feature/gemini-cli-execution",
+            ), patch(
+                "ai_workspace.gemini_cli_execution.resolve_gemini_cli",
+                return_value=command,
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "gemini-run",
+                        "--risk",
+                        "low",
+                        "--scope",
+                        "small",
+                        "--depth",
+                        "basic",
+                        "--branch",
+                        "feature/gemini-cli-execution",
+                        "--task-id",
+                        "cli-gemini-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--audit-ledger",
+                        str(root / "audit.jsonl"),
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("succeeded", result["status"])
+        self.assertEqual("gemini-cli", result["adapter"])
+        self.assertNotIn(prompt, payload)
+
+    def test_chatgpt_run_requires_signed_approval_despite_boolean_flag(self) -> None:
+        prompt = "contenido remoto que no debe aparecer"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.chatgpt_execution.current_git_branch",
+                return_value="feature/chatgpt-execution",
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "chatgpt-run",
+                        "--risk",
+                        "high",
+                        "--scope",
+                        "large",
+                        "--depth",
+                        "advanced",
+                        "--branch",
+                        "feature/chatgpt-execution",
+                        "--task-id",
+                        "cli-chatgpt-approval-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--human-approved",
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(2, exit_code)
+        self.assertEqual("approval_required", result["error_code"])
+        self.assertNotIn(prompt, payload)
+
+    def test_chatgpt_run_missing_credential_is_machine_readable(self) -> None:
+        prompt = "contenido remoto que no debe aparecer"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.chatgpt_execution.current_git_branch",
+                return_value="feature/chatgpt-execution",
+            ), patch.dict(
+                os.environ, {"OPENAI_API_KEY": ""}
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "chatgpt-run",
+                        "--risk",
+                        "low",
+                        "--scope",
+                        "small",
+                        "--depth",
+                        "basic",
+                        "--branch",
+                        "feature/chatgpt-execution",
+                        "--task-id",
+                        "cli-chatgpt-credential-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(2, exit_code)
+        self.assertEqual("credential_missing", result["error_code"])
+        self.assertNotIn(prompt, payload)
+        self.assertNotIn("private fake response", payload)
+
+    def test_local_llm_run_is_private_machine_readable_and_zero_cost(self) -> None:
+        prompt = "contenido privado local que no debe aparecer"
+        response = LocalLlmHttpResponse(
+            status=200,
+            headers={"content-type": "application/json"},
+            body=json.dumps(
+                {
+                    "choices": [
+                        {"message": {"content": "respuesta privada efimera"}}
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 5},
+                }
+            ).encode("utf-8"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.local_llm_execution.current_git_branch",
+                return_value="feature/local-llm-backend",
+            ), patch(
+                "ai_workspace.local_llm_execution.LoopbackHttpTransport.send",
+                return_value=response,
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "local-llm-run",
+                        "--risk",
+                        "low",
+                        "--scope",
+                        "small",
+                        "--depth",
+                        "basic",
+                        "--branch",
+                        "feature/local-llm-backend",
+                        "--capability",
+                        "private-context",
+                        "--local-only",
+                        "--task-id",
+                        "cli-local-llm-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--audit-ledger",
+                        str(root / "audit.jsonl"),
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(0, exit_code)
+        self.assertEqual("succeeded", result["status"])
+        self.assertEqual("local-llm", result["adapter"])
+        self.assertEqual("0", result["usage"]["cost_usd"])
+        self.assertEqual("provider-reported", result["usage"]["token_source"])
+        self.assertNotIn(prompt, payload)
+        self.assertNotIn("respuesta privada efimera", payload)
+
+    def test_local_llm_run_requires_signed_approval_despite_boolean_flag(self) -> None:
+        prompt = "contenido privado sensible"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prompt_path = root / "prompt.txt"
+            prompt_path.write_text(prompt, encoding="utf-8")
+            output = io.StringIO()
+            with patch(
+                "ai_workspace.local_llm_execution.current_git_branch",
+                return_value="feature/local-llm-backend",
+            ), contextlib.redirect_stdout(output):
+                exit_code = main(
+                    [
+                        "local-llm-run",
+                        "--risk",
+                        "high",
+                        "--scope",
+                        "large",
+                        "--depth",
+                        "advanced",
+                        "--branch",
+                        "feature/local-llm-backend",
+                        "--capability",
+                        "private-context",
+                        "--local-only",
+                        "--task-id",
+                        "cli-local-llm-approval-001",
+                        "--prompt-file",
+                        str(prompt_path),
+                        "--human-approved",
+                    ]
+                )
+
+        payload = output.getvalue()
+        result = json.loads(payload)
+        self.assertEqual(2, exit_code)
+        self.assertEqual("approval_required", result["error_code"])
+        self.assertNotIn(prompt, payload)
+
+
+if __name__ == "__main__":
+    unittest.main()

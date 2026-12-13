@@ -1,0 +1,1381 @@
+"""Command-line interface for policy, skills, and provider planning."""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import replace
+from decimal import Decimal, InvalidOperation
+import json
+from pathlib import Path
+import tomllib
+from typing import Sequence
+
+from .approval_records import (
+    ApprovalAuthority,
+    ApprovalRecordError,
+    ApprovalScope,
+    create_approval_key,
+    read_approval_record,
+    write_approval_record,
+)
+from .chatgpt_execution import (
+    ChatGptConfig,
+    ChatGptExecutionBoundary,
+    ChatGptExecutionError,
+)
+from .doctor import DoctorReport, run_doctor
+from .execution_audit import (
+    APPROVAL_VALUES,
+    STATUS_VALUES,
+    AuditEvent,
+    AuditLedgerError,
+    AuditUsage,
+    ExecutionAuditLedger,
+)
+from .execution_plan import ExecutionPlan, ExecutionPlanner, ExecutionRequirements
+from .execution_orchestrator import (
+    AdapterAttempt,
+    ExecutionOrchestrator,
+    OperationalAdapter,
+    OrchestrationRules,
+    adapter_attempt_from_result,
+)
+from .interactive_approval import InteractiveApproval
+from .gemini_cli_execution import (
+    GeminiCliConfig,
+    GeminiCliExecutionBoundary,
+    GeminiCliExecutionError,
+)
+from .local_execution import (
+    LocalExecutionBoundary,
+    LocalExecutionCatalog,
+    LocalExecutionError,
+)
+from .local_llm_execution import (
+    LocalLlmConfig,
+    LocalLlmExecutionBoundary,
+    LocalLlmExecutionError,
+)
+from .context_summaries import ContextSummaryError, load_summary, save_summary
+from .local_memory import LocalMemory, LocalMemoryError
+from .policy import AutomaticPolicy, BudgetUsage, MODE_VALUES, TaskProfile
+from .provider_adapters import (
+    AdapterBoundaryError,
+    DryRunExecutionBoundary,
+    ExecutionRequest,
+)
+from .provider_registry import ProviderConfigError, ProviderRegistry
+from .sanitized_cache import SanitizedCache, SanitizedCacheError
+from .skill_registry import SkillRegistry, SkillRegistryError
+
+
+ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG = ROOT / "config" / "automatic.toml"
+DEFAULT_PROVIDERS_CONFIG = ROOT / "config" / "providers.toml"
+DEFAULT_AUDIT_LEDGER = ROOT / ".ai-workspace" / "audit.jsonl"
+DEFAULT_APPROVAL_KEY = ROOT / ".ai-workspace" / "approval.key"
+DEFAULT_LOCAL_CONFIG = ROOT / "config" / "local_execution.toml"
+DEFAULT_GEMINI_CONFIG = ROOT / "config" / "gemini_cli.toml"
+DEFAULT_CHATGPT_CONFIG = ROOT / "config" / "chatgpt.toml"
+DEFAULT_LOCAL_LLM_CONFIG = ROOT / "config" / "local_llm.toml"
+DEFAULT_CACHE_DIR = ROOT / ".ai-workspace" / "cache"
+DEFAULT_MEMORY_ROOT = ROOT / ".ai-workspace"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="ai-workspace")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    classify = subparsers.add_parser(
+        "classify", help="clasifica una tarea y evalúa sus límites"
+    )
+    _add_policy_arguments(classify)
+
+    plan = subparsers.add_parser(
+        "plan", help="clasifica una tarea y selecciona proveedores compatibles"
+    )
+    _add_policy_arguments(plan)
+    _add_routing_arguments(plan)
+
+    dry_run = subparsers.add_parser(
+        "dry-run", help="prepara una invocación sanitizada sin ejecutarla"
+    )
+    _add_policy_arguments(dry_run)
+    _add_routing_arguments(dry_run)
+    dry_run.add_argument("--task-id", required=True)
+    dry_run.add_argument("--prompt-file", type=Path, required=True)
+    dry_run.add_argument("--approval-file", type=Path)
+    dry_run.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+
+    local_run = subparsers.add_parser(
+        "local-run", help="ejecuta un programa local autorizado y auditado"
+    )
+    _add_policy_arguments(local_run)
+    local_run.add_argument(
+        "--providers-config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+    )
+    local_run.add_argument(
+        "--local-config", type=Path, default=DEFAULT_LOCAL_CONFIG
+    )
+    local_run.add_argument("--program", default="builtin_worker")
+    local_run.add_argument("--task-id", required=True)
+    local_run.add_argument("--prompt-file", type=Path, required=True)
+    local_run.add_argument("--approval-file", type=Path)
+    local_run.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    local_run.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+    local_run.add_argument("--simulate", action="store_true")
+
+    gemini_run = subparsers.add_parser(
+        "gemini-run", help="ejecuta Gemini CLI con autorización y auditoría"
+    )
+    _add_policy_arguments(gemini_run)
+    _add_routing_arguments(gemini_run)
+    gemini_run.add_argument(
+        "--gemini-config", type=Path, default=DEFAULT_GEMINI_CONFIG
+    )
+    gemini_run.add_argument("--gemini-executable", type=Path)
+    gemini_run.add_argument("--task-id", required=True)
+    gemini_run.add_argument("--prompt-file", type=Path, required=True)
+    gemini_run.add_argument("--approval-file", type=Path)
+    gemini_run.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    gemini_run.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+
+    chatgpt_run = subparsers.add_parser(
+        "chatgpt-run", help="ejecuta la API Responses con autorización y auditoría"
+    )
+    _add_policy_arguments(chatgpt_run)
+    _add_routing_arguments(chatgpt_run)
+    chatgpt_run.add_argument(
+        "--chatgpt-config", type=Path, default=DEFAULT_CHATGPT_CONFIG
+    )
+    chatgpt_run.add_argument("--task-id", required=True)
+    chatgpt_run.add_argument("--prompt-file", type=Path, required=True)
+    chatgpt_run.add_argument("--approval-file", type=Path)
+    chatgpt_run.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    chatgpt_run.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+
+    local_llm_run = subparsers.add_parser(
+        "local-llm-run",
+        help="ejecuta un LLM OpenAI-compatible limitado a loopback",
+    )
+    _add_policy_arguments(local_llm_run)
+    _add_routing_arguments(local_llm_run)
+    local_llm_run.add_argument(
+        "--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG
+    )
+    local_llm_run.add_argument("--task-id", required=True)
+    local_llm_run.add_argument("--prompt-file", type=Path, required=True)
+    local_llm_run.add_argument("--approval-file", type=Path)
+    local_llm_run.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    local_llm_run.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+
+    orchestrate = subparsers.add_parser(
+        "orchestrate-run",
+        help="coordina proveedores con reintentos y fallback gobernados",
+    )
+    _add_policy_arguments(orchestrate)
+    _add_routing_arguments(orchestrate)
+    orchestrate.add_argument("--task-id", required=True)
+    orchestrate.add_argument("--prompt-file", type=Path, required=True)
+    orchestrate.add_argument("--approval-file", type=Path, action="append", default=[])
+    orchestrate.add_argument(
+        "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    orchestrate.add_argument(
+        "--interactive-approval",
+        action="store_true",
+        help="solicita confirmación terminal y emite una aprobación HMAC efímera",
+    )
+    orchestrate.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+    orchestrate.add_argument("--allow-fallback", action="store_true")
+    orchestrate.add_argument("--max-attempts-per-provider", type=int, default=1)
+    orchestrate.add_argument("--program", default="builtin_worker")
+    orchestrate.add_argument("--simulate-local", action="store_true")
+    orchestrate.add_argument(
+        "--local-config", type=Path, default=DEFAULT_LOCAL_CONFIG
+    )
+    orchestrate.add_argument(
+        "--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG
+    )
+    orchestrate.add_argument(
+        "--gemini-config", type=Path, default=DEFAULT_GEMINI_CONFIG
+    )
+    orchestrate.add_argument("--gemini-executable", type=Path)
+    orchestrate.add_argument(
+        "--chatgpt-config", type=Path, default=DEFAULT_CHATGPT_CONFIG
+    )
+    cache_mode = orchestrate.add_mutually_exclusive_group()
+    cache_mode.add_argument(
+        "--use-cache",
+        action="store_true",
+        help="activa la caché local sanitizada para esta ejecución",
+    )
+    cache_mode.add_argument(
+        "--no-cache",
+        action="store_false",
+        dest="use_cache",
+        help="desactiva explícitamente la caché local (predeterminado)",
+    )
+    orchestrate.set_defaults(use_cache=False)
+    orchestrate.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+
+    cache = subparsers.add_parser(
+        "cache", help="consulta o limpia la caché local sanitizada"
+    )
+    cache_commands = cache.add_subparsers(dest="cache_command", required=True)
+    for command in ("stats", "clear"):
+        cache_command = cache_commands.add_parser(command)
+        cache_command.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+
+    summary = subparsers.add_parser(
+        "summary", help="guarda resúmenes estructurados y sanitizados"
+    )
+    summary_commands = summary.add_subparsers(
+        dest="summary_command", required=True
+    )
+    summary_save = summary_commands.add_parser("save")
+    summary_save.add_argument("--workspace", required=True)
+    summary_save.add_argument("--input", type=Path, required=True)
+    summary_save.add_argument(
+        "--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT
+    )
+
+    memory = subparsers.add_parser(
+        "memory", help="indexa y busca memoria local sanitizada"
+    )
+    memory_commands = memory.add_subparsers(dest="memory_command", required=True)
+    memory_index = memory_commands.add_parser("index")
+    memory_index.add_argument("--workspace", required=True)
+    memory_index.add_argument("--project-dir", type=Path, required=True)
+    memory_index.add_argument("--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT)
+    memory_search = memory_commands.add_parser("search")
+    memory_search.add_argument("--workspace", required=True)
+    memory_search.add_argument("--query", required=True)
+    memory_search.add_argument("--limit", type=int, default=10)
+    memory_search.add_argument("--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT)
+
+    resume = subparsers.add_parser(
+        "resume", help="muestra un panorama conciso del workspace"
+    )
+    resume.add_argument("--workspace", required=True)
+    resume.add_argument("--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT)
+
+    audit = subparsers.add_parser(
+        "audit", help="registra y verifica metadatos sanitizados de ejecución"
+    )
+    audit_commands = audit.add_subparsers(dest="audit_command", required=True)
+    record = audit_commands.add_parser(
+        "record", help="añade un evento sanitizado a la bitácora"
+    )
+    record.add_argument("--ledger", type=Path, default=DEFAULT_AUDIT_LEDGER)
+    record.add_argument("--task-id", required=True)
+    record.add_argument("--task-sha256", required=True)
+    record.add_argument("--policy-version", default="1.0")
+    record.add_argument("--provider", required=True)
+    record.add_argument("--mode", choices=MODE_VALUES, required=True)
+    record.add_argument("--status", choices=STATUS_VALUES, required=True)
+    record.add_argument(
+        "--approval-status", choices=APPROVAL_VALUES, default="not-required"
+    )
+    record.add_argument("--approval-reference")
+    record.add_argument("--input-tokens", type=int, default=0)
+    record.add_argument("--output-tokens", type=int, default=0)
+    record.add_argument("--cache-read-tokens", type=int, default=0)
+    record.add_argument("--cost-usd", default="0")
+    record.add_argument("--rounds", type=int, default=0)
+    record.add_argument("--agents", type=int, default=1)
+    record.add_argument("--reason-code", action="append", default=[])
+    record.add_argument("--summary-sha256")
+    for command in ("verify", "summary"):
+        audit_command = audit_commands.add_parser(command)
+        audit_command.add_argument(
+            "--ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+        )
+        if command == "summary":
+            audit_command.add_argument("--month", required=True)
+
+    approvals = subparsers.add_parser(
+        "approvals", help="crea y verifica aprobaciones humanas firmadas"
+    )
+    approval_commands = approvals.add_subparsers(
+        dest="approval_command", required=True
+    )
+    keygen = approval_commands.add_parser(
+        "keygen", help="crea una clave local sin mostrarla"
+    )
+    keygen.add_argument("--key-file", type=Path, default=DEFAULT_APPROVAL_KEY)
+    issue = approval_commands.add_parser(
+        "issue", help="emite una aprobación para un contrato exacto"
+    )
+    issue.add_argument("--key-file", type=Path, default=DEFAULT_APPROVAL_KEY)
+    issue.add_argument("--output", type=Path, required=True)
+    issue.add_argument("--approver-reference", required=True)
+    issue.add_argument("--expires-in-minutes", type=int, default=60)
+    _add_approval_scope_arguments(issue)
+    verify = approval_commands.add_parser(
+        "verify", help="verifica firma, vigencia y alcance"
+    )
+    verify.add_argument("--key-file", type=Path, default=DEFAULT_APPROVAL_KEY)
+    verify.add_argument("--record", type=Path, required=True)
+    _add_approval_scope_arguments(verify)
+
+    providers = subparsers.add_parser(
+        "providers", help="lista y valida proveedores de ejecución"
+    )
+    provider_commands = providers.add_subparsers(
+        dest="providers_command", required=True
+    )
+    for command in ("list", "validate"):
+        provider_command = provider_commands.add_parser(command)
+        provider_command.add_argument(
+            "--config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+        )
+
+    skills = subparsers.add_parser("skills", help="descubre y valida Agent Skills")
+    skill_commands = skills.add_subparsers(dest="skills_command", required=True)
+    for command in ("list", "validate", "show"):
+        skill_command = skill_commands.add_parser(command)
+        skill_command.add_argument(
+            "--root", type=Path, default=Path(".agents") / "skills"
+        )
+        if command == "show":
+            skill_command.add_argument("name")
+
+    doctor = subparsers.add_parser(
+        "doctor", help="diagnostica el entorno en modo de solo lectura"
+    )
+    doctor.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    doctor.add_argument(
+        "--providers-config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+    )
+    doctor.add_argument(
+        "--skills-root", type=Path, default=ROOT / ".agents" / "skills"
+    )
+    doctor.add_argument(
+        "--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG
+    )
+    doctor.add_argument(
+        "--gemini-config", type=Path, default=DEFAULT_GEMINI_CONFIG
+    )
+    doctor.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+    doctor.add_argument("--gemini-executable", type=Path)
+    doctor.add_argument("--check-live", action="store_true")
+    return parser
+
+
+def _add_policy_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    parser.add_argument(
+        "--risk", choices=("low", "medium", "high", "critical"), required=True
+    )
+    parser.add_argument(
+        "--scope", choices=("small", "medium", "large"), required=True
+    )
+    parser.add_argument(
+        "--depth", choices=("basic", "standard", "advanced"), required=True
+    )
+    parser.add_argument("--critical", action="store_true")
+    parser.add_argument("--branch", default="develob")
+    parser.add_argument("--external-write", action="store_true")
+    parser.add_argument("--destructive-action", action="store_true")
+    parser.add_argument("--secret-access", action="store_true")
+    parser.add_argument("--estimated-input-tokens", type=int, default=0)
+    parser.add_argument("--estimated-output-tokens", type=int, default=0)
+    parser.add_argument("--estimated-cost-usd", type=float, default=0.0)
+    parser.add_argument("--monthly-cost-to-date-usd", type=float, default=0.0)
+    parser.add_argument("--human-approved", action="store_true")
+
+
+def _add_routing_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--providers-config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+    )
+    parser.add_argument("--capability", action="append", default=[])
+    parser.add_argument(
+        "--local-only",
+        action="store_true",
+        help="prohíbe proveedores remotos para esta planificación",
+    )
+
+
+def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--task-id", required=True)
+    parser.add_argument("--task-sha256", required=True)
+    parser.add_argument("--branch", required=True)
+    parser.add_argument("--provider", required=True)
+    parser.add_argument("--mode", choices=MODE_VALUES, required=True)
+    parser.add_argument("--policy-version", default="1.0")
+    parser.add_argument("--registry-version", default="1.1")
+    parser.add_argument("--capability", action="append", default=[])
+    parser.add_argument("--local-only", action="store_true")
+    parser.add_argument(
+        "--risk", choices=("low", "medium", "high", "critical"), required=True
+    )
+    parser.add_argument(
+        "--scope", choices=("small", "medium", "large"), required=True
+    )
+    parser.add_argument(
+        "--depth", choices=("basic", "standard", "advanced"), required=True
+    )
+    parser.add_argument("--critical", action="store_true")
+    parser.add_argument("--external-write", action="store_true")
+    parser.add_argument("--destructive-action", action="store_true")
+    parser.add_argument("--secret-access", action="store_true")
+    parser.add_argument("--estimated-input-tokens", type=int, default=0)
+    parser.add_argument("--estimated-output-tokens", type=int, default=0)
+    parser.add_argument("--estimated-cost-usd", default="0")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "doctor":
+        return _run_doctor(args)
+    if args.command == "cache":
+        return _run_cache(args)
+    if args.command == "summary":
+        return _run_summary(args)
+    if args.command == "memory":
+        return _run_memory(args)
+    if args.command == "resume":
+        return _run_resume(args)
+    if args.command == "orchestrate-run":
+        return _run_orchestrate(args)
+    if args.command == "local-llm-run":
+        return _run_local_llm(args)
+    if args.command == "chatgpt-run":
+        return _run_chatgpt(args)
+    if args.command == "gemini-run":
+        return _run_gemini(args)
+    if args.command == "local-run":
+        return _run_local(args)
+    if args.command == "approvals":
+        return _run_approvals(args)
+    if args.command == "audit":
+        return _run_audit(args)
+    if args.command == "skills":
+        return _run_skills(args)
+    if args.command == "providers":
+        return _run_providers(args)
+
+    policy = AutomaticPolicy.from_file(args.config)
+    task, usage = _policy_inputs(args)
+    if args.command in {"plan", "dry-run"}:
+        try:
+            registry = ProviderRegistry.from_file(args.providers_config)
+        except (OSError, ProviderConfigError, tomllib.TOMLDecodeError) as error:
+            print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+            return 2
+        planner = ExecutionPlanner(policy, registry)
+        execution_plan = planner.plan(
+            task,
+            usage,
+            requirements=ExecutionRequirements(
+                capabilities=tuple(args.capability),
+                allow_remote=not args.local_only,
+            ),
+            human_approved=args.human_approved if args.command == "plan" else False,
+        )
+        if args.command == "plan":
+            print(json.dumps(execution_plan.to_dict(), indent=2, sort_keys=True))
+            return 0 if execution_plan.execution_allowed else 2
+        try:
+            prompt = _read_prompt(args.prompt_file)
+            request = ExecutionRequest(task_id=args.task_id, prompt=prompt)
+            if execution_plan.decision.approval_required:
+                if args.approval_file is None:
+                    raise ApprovalRecordError(
+                        "a signed approval record is required for this dry run"
+                    )
+                _verify_execution_approval(
+                    args,
+                    execution_plan,
+                    request,
+                    task,
+                    usage,
+                    policy_version=str(policy.config["workspace"]["policy_version"]),
+                )
+                execution_plan = planner.plan(
+                    task,
+                    usage,
+                    requirements=ExecutionRequirements(
+                        capabilities=tuple(args.capability),
+                        allow_remote=not args.local_only,
+                    ),
+                    human_approved=True,
+                )
+            elif args.approval_file is not None:
+                _verify_execution_approval(
+                    args,
+                    execution_plan,
+                    request,
+                    task,
+                    usage,
+                    policy_version=str(policy.config["workspace"]["policy_version"]),
+                )
+            invocation = DryRunExecutionBoundary().prepare(execution_plan, request)
+        except (
+            OSError,
+            UnicodeDecodeError,
+            AdapterBoundaryError,
+            ApprovalRecordError,
+        ) as error:
+            print(
+                json.dumps(
+                    {"error": str(error), "plan": execution_plan.to_dict()},
+                    indent=2,
+                    sort_keys=True,
+                )
+            )
+            return 2
+        print(
+            json.dumps(
+                {
+                    "status": "prepared",
+                    "executed": False,
+                    "plan": execution_plan.to_dict(),
+                    "invocation": invocation.to_dict(),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+
+    decision = policy.evaluate(task, usage, human_approved=args.human_approved)
+    print(json.dumps(decision.to_dict(), indent=2, sort_keys=True))
+    return 0 if decision.execution_allowed else 2
+
+
+class _TransientAuditLedger:
+    """Satisfy inner adapter contracts while the orchestrator owns persistence."""
+
+    def __init__(self) -> None:
+        self.sequence = 0
+
+    def append(self, event: AuditEvent) -> dict[str, int]:
+        del event
+        self.sequence += 1
+        return {"sequence": self.sequence}
+
+
+class _BoundaryOperationalAdapter:
+    def __init__(
+        self,
+        boundary: object,
+        *,
+        provider: str,
+        program: str = "builtin_worker",
+        simulate_local: bool = False,
+        executable: Path | None = None,
+    ) -> None:
+        self.boundary = boundary
+        self.provider = provider
+        self.program = program
+        self.simulate_local = simulate_local
+        self.executable = executable
+
+    def execute(
+        self,
+        provider: object,
+        task: TaskProfile,
+        usage: BudgetUsage,
+        request: ExecutionRequest,
+        *,
+        approval_authority: ApprovalAuthority | None,
+        approval_record: object | None,
+        capabilities: tuple[str, ...],
+        allow_remote: bool,
+        cancel_event: object,
+    ) -> AdapterAttempt:
+        del provider
+        common = {
+            "approval_authority": approval_authority,
+            "approval_record": approval_record,
+            "capabilities": capabilities,
+            "cancel_event": cancel_event,
+        }
+        if self.provider == "local":
+            result = self.boundary.execute(
+                task,
+                usage,
+                request,
+                program_name=self.program,
+                simulate=self.simulate_local,
+                **common,
+            )
+        elif self.provider == "gemini_cli":
+            result = self.boundary.execute(
+                task,
+                usage,
+                request,
+                allow_remote=allow_remote,
+                executable=self.executable,
+                **common,
+            )
+        else:
+            result = self.boundary.execute(
+                task,
+                usage,
+                request,
+                allow_remote=allow_remote,
+                **common,
+            )
+        return adapter_attempt_from_result(result, usage)
+
+
+def _run_orchestrate(args: argparse.Namespace) -> int:
+    try:
+        policy = AutomaticPolicy.from_file(args.config)
+        providers = ProviderRegistry.from_file(args.providers_config)
+        prompt = _read_prompt(args.prompt_file)
+        task, usage = _policy_inputs(args)
+        request = ExecutionRequest(task_id=args.task_id, prompt=prompt)
+        authority = (
+            ApprovalAuthority.from_key_file(args.approval_key_file)
+            if args.approval_file or args.interactive_approval
+            else None
+        )
+        interactive_approval = (
+            InteractiveApproval(authority).request
+            if args.interactive_approval and authority is not None
+            else None
+        )
+        approvals = {}
+        for path in args.approval_file:
+            record = read_approval_record(path)
+            provider_name = record.scope.provider
+            if provider_name in approvals:
+                raise ApprovalRecordError(
+                    f"duplicate approval for provider: {provider_name}"
+                )
+            approvals[provider_name] = record
+
+        transient = _TransientAuditLedger()
+        local_llm_config = LocalLlmConfig.from_file(
+            args.local_llm_config, workspace_root=ROOT
+        )
+        local_llm_config = replace(
+            local_llm_config,
+            limits=replace(local_llm_config.limits, max_retries=0),
+        )
+        chatgpt_config = ChatGptConfig.from_file(
+            args.chatgpt_config, workspace_root=ROOT
+        )
+        chatgpt_config = replace(
+            chatgpt_config,
+            limits=replace(chatgpt_config.limits, max_retries=0),
+        )
+        gemini_config = GeminiCliConfig.from_file(
+            args.gemini_config, workspace_root=ROOT
+        )
+        adapters: dict[str, OperationalAdapter] = {
+            "local": _BoundaryOperationalAdapter(
+                LocalExecutionBoundary(
+                    policy=policy,
+                    providers=providers,
+                    catalog=LocalExecutionCatalog.from_file(
+                        args.local_config, workspace_root=ROOT
+                    ),
+                    audit_ledger=transient,
+                ),
+                provider="local",
+                program=args.program,
+                simulate_local=args.simulate_local,
+            ),
+            "local_llm": _BoundaryOperationalAdapter(
+                LocalLlmExecutionBoundary(
+                    policy=policy,
+                    providers=providers,
+                    config=local_llm_config,
+                    audit_ledger=transient,
+                ),
+                provider="local_llm",
+            ),
+            "gemini_cli": _BoundaryOperationalAdapter(
+                GeminiCliExecutionBoundary(
+                    policy=policy,
+                    providers=providers,
+                    config=gemini_config,
+                    audit_ledger=transient,
+                ),
+                provider="gemini_cli",
+                executable=args.gemini_executable,
+            ),
+            "chatgpt": _BoundaryOperationalAdapter(
+                ChatGptExecutionBoundary(
+                    policy=policy,
+                    providers=providers,
+                    config=chatgpt_config,
+                    audit_ledger=transient,
+                ),
+                provider="chatgpt",
+            ),
+        }
+        result = ExecutionOrchestrator(
+            policy=policy,
+            providers=providers,
+            adapters=adapters,
+            audit_ledger=ExecutionAuditLedger(args.audit_ledger),
+            workspace_root=ROOT,
+            cache=SanitizedCache(args.cache_dir) if args.use_cache else None,
+            model_programs={
+                "local": f"program:{args.program}",
+                "local_llm": f"model:{local_llm_config.model}",
+                "gemini_cli": "program:"
+                + (
+                    str(args.gemini_executable.resolve())
+                    if args.gemini_executable is not None
+                    else "gemini-cli"
+                ),
+                "chatgpt": f"model:{chatgpt_config.model}",
+            },
+        ).execute(
+            task=task,
+            usage=usage,
+            request=request,
+            requirements=ExecutionRequirements(
+                capabilities=tuple(args.capability),
+                allow_remote=not args.local_only,
+            ),
+            rules=OrchestrationRules(
+                allow_fallback=args.allow_fallback,
+                max_attempts_per_provider=args.max_attempts_per_provider,
+            ),
+            approval_authority=authority,
+            approval_records=approvals,
+            interactive_approval_issuer=interactive_approval,
+            use_cache=args.use_cache,
+        )
+    except (
+        AdapterBoundaryError,
+        ApprovalRecordError,
+        AuditLedgerError,
+        ChatGptExecutionError,
+        GeminiCliExecutionError,
+        LocalExecutionError,
+        LocalLlmExecutionError,
+        OSError,
+        ProviderConfigError,
+        SanitizedCacheError,
+        UnicodeDecodeError,
+        ValueError,
+        tomllib.TOMLDecodeError,
+    ) as error:
+        code = getattr(error, "code", "orchestration_error")
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    return 0 if result.succeeded else 2
+
+
+def _run_cache(args: argparse.Namespace) -> int:
+    cache = SanitizedCache(args.cache_dir)
+    try:
+        if args.cache_command == "stats":
+            result: dict[str, object] = cache.stats()
+        else:
+            result = {"removed": cache.clear()}
+    except SanitizedCacheError as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_summary(args: argparse.Namespace) -> int:
+    try:
+        summary = load_summary(args.input)
+        if summary.workspace != args.workspace:
+            raise ContextSummaryError(
+                "input workspace does not match --workspace"
+            )
+        path = save_summary(summary, args.memory_root)
+    except (ContextSummaryError, LocalMemoryError, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(
+        json.dumps(
+            {
+                "saved": True,
+                "workspace": summary.workspace,
+                "task_id": summary.task_id,
+                "path": str(path),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _run_memory(args: argparse.Namespace) -> int:
+    try:
+        memory = LocalMemory(args.memory_root, args.workspace)
+        if args.memory_command == "index":
+            files = memory.index_markdown(args.project_dir)
+            payload = {
+                "workspace": args.workspace,
+                "indexed": len(files),
+                "files": files,
+            }
+        else:
+            matches = memory.search(args.query, limit=args.limit)
+            payload = {
+                "workspace": args.workspace,
+                "matches": matches,
+            }
+    except (LocalMemoryError, ContextSummaryError, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_resume(args: argparse.Namespace) -> int:
+    try:
+        payload = LocalMemory(args.memory_root, args.workspace).resume()
+    except (LocalMemoryError, ContextSummaryError, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _policy_inputs(args: argparse.Namespace) -> tuple[TaskProfile, BudgetUsage]:
+    task = TaskProfile(
+        risk=args.risk,
+        scope=args.scope,
+        depth=args.depth,
+        critical=args.critical,
+        branch=args.branch,
+        external_write=args.external_write,
+        destructive_action=args.destructive_action,
+        secret_access=args.secret_access,
+    )
+    usage = BudgetUsage(
+        estimated_input_tokens=args.estimated_input_tokens,
+        estimated_output_tokens=args.estimated_output_tokens,
+        estimated_cost_usd=args.estimated_cost_usd,
+        monthly_cost_to_date_usd=args.monthly_cost_to_date_usd,
+    )
+    return task, usage
+
+
+def _read_prompt(path: Path, *, max_bytes: int = 1_000_000) -> str:
+    if not path.is_file():
+        raise OSError(f"prompt file does not exist: {path}")
+    if path.stat().st_size > max_bytes:
+        raise AdapterBoundaryError(
+            f"prompt file exceeds the {max_bytes}-byte dry-run limit"
+        )
+    return path.read_text(encoding="utf-8")
+
+
+def _run_providers(args: argparse.Namespace) -> int:
+    try:
+        registry = ProviderRegistry.from_file(args.config)
+    except (OSError, ProviderConfigError, tomllib.TOMLDecodeError) as error:
+        print(
+            json.dumps(
+                {"valid": False, "error": str(error)}, indent=2, sort_keys=True
+            )
+        )
+        return 2
+    if args.providers_command == "validate":
+        payload: object = {
+            "valid": True,
+            "registry_version": registry.version,
+            "providers": len(registry.catalog(include_disabled=True)),
+        }
+    else:
+        payload = [provider.to_dict() for provider in registry.catalog()]
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_doctor(args: argparse.Namespace) -> int:
+    report: DoctorReport = run_doctor(
+        workspace_root=ROOT,
+        policy_config=args.config,
+        providers_config=args.providers_config,
+        skills_root=args.skills_root,
+        local_llm_config=args.local_llm_config,
+        gemini_config=args.gemini_config,
+        audit_ledger=args.audit_ledger,
+        check_live=args.check_live,
+        gemini_executable=args.gemini_executable,
+    )
+    print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    return report.exit_code
+
+
+def _run_skills(args: argparse.Namespace) -> int:
+    registry = SkillRegistry([args.root])
+    if args.skills_command == "validate":
+        issues = registry.validate()
+        errors = tuple(issue for issue in issues if issue.severity == "error")
+        print(
+            json.dumps(
+                {
+                    "valid": not errors,
+                    "issues": [issue.to_dict() for issue in issues],
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0 if not errors else 2
+    try:
+        if args.skills_command == "list":
+            payload = [metadata.to_dict() for metadata in registry.catalog()]
+        else:
+            payload = registry.load(args.name).to_dict()
+    except (KeyError, SkillRegistryError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_audit(args: argparse.Namespace) -> int:
+    ledger = ExecutionAuditLedger(args.ledger)
+    try:
+        if args.audit_command == "verify":
+            verification = ledger.verify()
+            print(json.dumps(verification.to_dict(), indent=2, sort_keys=True))
+            return 0 if verification.valid else 2
+        if args.audit_command == "summary":
+            payload = ledger.summary(args.month)
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+
+        event = AuditEvent(
+            task_id=args.task_id,
+            task_sha256=args.task_sha256,
+            policy_version=args.policy_version,
+            provider=args.provider,
+            mode=args.mode,
+            status=args.status,
+            approval_status=args.approval_status,
+            approval_reference=args.approval_reference,
+            usage=AuditUsage(
+                input_tokens=args.input_tokens,
+                output_tokens=args.output_tokens,
+                cache_read_tokens=args.cache_read_tokens,
+                cost_usd=Decimal(args.cost_usd),
+                rounds=args.rounds,
+                agents=args.agents,
+            ),
+            reason_codes=tuple(args.reason_code),
+            summary_sha256=args.summary_sha256,
+        )
+        record = ledger.append(event)
+    except (AuditLedgerError, InvalidOperation, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(
+        json.dumps(
+            {
+                "recorded": True,
+                "sequence": record["sequence"],
+                "record_hash": record["record_hash"],
+                "ledger": str(args.ledger),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _run_local(args: argparse.Namespace) -> int:
+    try:
+        policy = AutomaticPolicy.from_file(args.config)
+        providers = ProviderRegistry.from_file(args.providers_config)
+        catalog = LocalExecutionCatalog.from_file(
+            args.local_config, workspace_root=ROOT
+        )
+        prompt = _read_prompt(args.prompt_file)
+        task, usage = _policy_inputs(args)
+        approval_record = (
+            read_approval_record(args.approval_file)
+            if args.approval_file is not None
+            else None
+        )
+        approval_authority = (
+            ApprovalAuthority.from_key_file(args.approval_key_file)
+            if args.approval_file is not None
+            else None
+        )
+        result = LocalExecutionBoundary(
+            policy=policy,
+            providers=providers,
+            catalog=catalog,
+            audit_ledger=ExecutionAuditLedger(args.audit_ledger),
+        ).execute(
+            task=task,
+            usage=usage,
+            request=ExecutionRequest(task_id=args.task_id, prompt=prompt),
+            program_name=args.program,
+            approval_authority=approval_authority,
+            approval_record=approval_record,
+            simulate=args.simulate,
+        )
+    except (
+        AdapterBoundaryError,
+        ApprovalRecordError,
+        AuditLedgerError,
+        LocalExecutionError,
+        OSError,
+        ProviderConfigError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+    ) as error:
+        code = error.code if isinstance(error, LocalExecutionError) else "local_error"
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    return 0 if result.succeeded else 2
+
+
+def _run_gemini(args: argparse.Namespace) -> int:
+    try:
+        policy = AutomaticPolicy.from_file(args.config)
+        providers = ProviderRegistry.from_file(args.providers_config)
+        config = GeminiCliConfig.from_file(
+            args.gemini_config, workspace_root=ROOT
+        )
+        prompt = _read_prompt(
+            args.prompt_file, max_bytes=config.limits.max_input_bytes
+        )
+        task, usage = _policy_inputs(args)
+        approval_record = (
+            read_approval_record(args.approval_file)
+            if args.approval_file is not None
+            else None
+        )
+        approval_authority = (
+            ApprovalAuthority.from_key_file(args.approval_key_file)
+            if args.approval_file is not None
+            else None
+        )
+        result = GeminiCliExecutionBoundary(
+            policy=policy,
+            providers=providers,
+            config=config,
+            audit_ledger=ExecutionAuditLedger(args.audit_ledger),
+        ).execute(
+            task=task,
+            usage=usage,
+            request=ExecutionRequest(task_id=args.task_id, prompt=prompt),
+            approval_authority=approval_authority,
+            approval_record=approval_record,
+            capabilities=tuple(args.capability),
+            allow_remote=not args.local_only,
+            executable=args.gemini_executable,
+        )
+    except GeminiCliExecutionError as error:
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": error.code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    except (
+        AdapterBoundaryError,
+        ApprovalRecordError,
+        AuditLedgerError,
+        OSError,
+        ProviderConfigError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+    ):
+        print(
+            json.dumps(
+                {
+                    "error": "Gemini CLI execution could not be prepared",
+                    "error_code": "gemini_execution_error",
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    return 0 if result.succeeded else 2
+
+
+def _run_chatgpt(args: argparse.Namespace) -> int:
+    try:
+        policy = AutomaticPolicy.from_file(args.config)
+        providers = ProviderRegistry.from_file(args.providers_config)
+        config = ChatGptConfig.from_file(
+            args.chatgpt_config, workspace_root=ROOT
+        )
+        prompt = _read_prompt(
+            args.prompt_file, max_bytes=config.limits.max_input_bytes
+        )
+        task, usage = _policy_inputs(args)
+        approval_record = (
+            read_approval_record(args.approval_file)
+            if args.approval_file is not None
+            else None
+        )
+        approval_authority = (
+            ApprovalAuthority.from_key_file(args.approval_key_file)
+            if args.approval_file is not None
+            else None
+        )
+        result = ChatGptExecutionBoundary(
+            policy=policy,
+            providers=providers,
+            config=config,
+            audit_ledger=ExecutionAuditLedger(args.audit_ledger),
+        ).execute(
+            task=task,
+            usage=usage,
+            request=ExecutionRequest(task_id=args.task_id, prompt=prompt),
+            approval_authority=approval_authority,
+            approval_record=approval_record,
+            capabilities=tuple(args.capability),
+            allow_remote=not args.local_only,
+        )
+    except ChatGptExecutionError as error:
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": error.code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    except (
+        AdapterBoundaryError,
+        ApprovalRecordError,
+        AuditLedgerError,
+        OSError,
+        ProviderConfigError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+    ):
+        print(
+            json.dumps(
+                {
+                    "error": "ChatGPT execution could not be prepared",
+                    "error_code": "chatgpt_execution_error",
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    return 0 if result.succeeded else 2
+
+
+def _run_local_llm(args: argparse.Namespace) -> int:
+    try:
+        policy = AutomaticPolicy.from_file(args.config)
+        providers = ProviderRegistry.from_file(args.providers_config)
+        config = LocalLlmConfig.from_file(
+            args.local_llm_config, workspace_root=ROOT
+        )
+        prompt = _read_prompt(
+            args.prompt_file, max_bytes=config.limits.max_input_bytes
+        )
+        task, usage = _policy_inputs(args)
+        approval_record = (
+            read_approval_record(args.approval_file)
+            if args.approval_file is not None
+            else None
+        )
+        approval_authority = (
+            ApprovalAuthority.from_key_file(args.approval_key_file)
+            if args.approval_file is not None
+            else None
+        )
+        result = LocalLlmExecutionBoundary(
+            policy=policy,
+            providers=providers,
+            config=config,
+            audit_ledger=ExecutionAuditLedger(args.audit_ledger),
+        ).execute(
+            task=task,
+            usage=usage,
+            request=ExecutionRequest(task_id=args.task_id, prompt=prompt),
+            approval_authority=approval_authority,
+            approval_record=approval_record,
+            capabilities=tuple(args.capability),
+            allow_remote=False,
+        )
+    except LocalLlmExecutionError as error:
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": error.code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    except (
+        AdapterBoundaryError,
+        ApprovalRecordError,
+        AuditLedgerError,
+        OSError,
+        ProviderConfigError,
+        UnicodeDecodeError,
+        tomllib.TOMLDecodeError,
+    ):
+        print(
+            json.dumps(
+                {
+                    "error": "local LLM execution could not be prepared",
+                    "error_code": "local_llm_execution_error",
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+    return 0 if result.succeeded else 2
+
+
+def _run_approvals(args: argparse.Namespace) -> int:
+    try:
+        if args.approval_command == "keygen":
+            path = create_approval_key(args.key_file)
+            payload: object = {"created": True, "key_file": str(path)}
+        else:
+            authority = ApprovalAuthority.from_key_file(args.key_file)
+            scope = _approval_scope_from_args(args)
+            if args.approval_command == "issue":
+                record = authority.issue(
+                    scope,
+                    args.approver_reference,
+                    expires_in_minutes=args.expires_in_minutes,
+                )
+                path = write_approval_record(args.output, record)
+                payload = {
+                    "issued": True,
+                    "approval_id": record.approval_id,
+                    "expires_at": record.expires_at,
+                    "record": str(path),
+                }
+            else:
+                record = read_approval_record(args.record)
+                verification = authority.verify(record, scope)
+                payload = verification.to_dict()
+                print(json.dumps(payload, indent=2, sort_keys=True))
+                return 0 if verification.valid else 2
+    except (ApprovalRecordError, InvalidOperation, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _approval_scope_from_args(args: argparse.Namespace) -> ApprovalScope:
+    return ApprovalScope(
+        task_id=args.task_id,
+        task_sha256=args.task_sha256,
+        branch=args.branch,
+        provider=args.provider,
+        mode=args.mode,
+        policy_version=args.policy_version,
+        registry_version=args.registry_version,
+        capabilities=tuple(sorted(set(args.capability))),
+        allow_remote=not args.local_only,
+        risk=args.risk,
+        scope=args.scope,
+        depth=args.depth,
+        critical=args.critical,
+        external_write=args.external_write,
+        destructive_action=args.destructive_action,
+        secret_access=args.secret_access,
+        estimated_input_tokens=args.estimated_input_tokens,
+        estimated_output_tokens=args.estimated_output_tokens,
+        estimated_cost_usd=Decimal(args.estimated_cost_usd),
+    )
+
+
+def _verify_execution_approval(
+    args: argparse.Namespace,
+    execution_plan: ExecutionPlan,
+    request: ExecutionRequest,
+    task: TaskProfile,
+    usage: BudgetUsage,
+    *,
+    policy_version: str,
+) -> None:
+    provider = execution_plan.primary_provider
+    if provider is None:
+        raise ApprovalRecordError("cannot approve a plan without a provider")
+    authority = ApprovalAuthority.from_key_file(args.approval_key_file)
+    record = read_approval_record(args.approval_file)
+    expected = ApprovalScope(
+        task_id=request.task_id,
+        task_sha256=request.prompt_sha256,
+        branch=task.branch,
+        provider=provider.name,
+        mode=execution_plan.decision.mode,
+        policy_version=policy_version,
+        registry_version=execution_plan.registry_version,
+        capabilities=tuple(sorted(execution_plan.required_capabilities)),
+        allow_remote=execution_plan.allow_remote,
+        risk=task.risk,
+        scope=task.scope,
+        depth=task.depth,
+        critical=task.critical,
+        external_write=task.external_write,
+        destructive_action=task.destructive_action,
+        secret_access=task.secret_access,
+        estimated_input_tokens=usage.estimated_input_tokens,
+        estimated_output_tokens=usage.estimated_output_tokens,
+        estimated_cost_usd=Decimal(str(usage.estimated_cost_usd)),
+    )
+    verification = authority.verify(record, expected)
+    if not verification.valid:
+        raise ApprovalRecordError(
+            "approval record is invalid: " + ", ".join(verification.reasons)
+        )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

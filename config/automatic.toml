@@ -1,0 +1,86 @@
+[workspace]
+policy_version = "1.0"
+monthly_cost_limit_usd = 100.0
+monthly_warning_ratio = 0.75
+hard_stop_ratio = 1.0
+allowed_branch_patterns = [
+  "develob",
+  "feature/*",
+  "fix/*",
+  "chore/*",
+  "docs/*",
+  "test/*",
+  "refactor/*",
+  "release/*",
+  "hotfix/*",
+]
+protected_branches = ["main"]
+
+[classification]
+balanced_min_score = 5
+quality_min_score = 11
+critical_forces_quality = true
+
+[weights.risk]
+low = 0
+medium = 3
+high = 6
+critical = 9
+
+[weights.scope]
+small = 0
+medium = 2
+large = 4
+
+[weights.depth]
+basic = 0
+standard = 2
+advanced = 4
+
+[weights]
+critical_bonus = 6
+
+[modes.fast]
+max_input_tokens = 8000
+max_output_tokens = 4000
+max_total_tokens = 12000
+max_cost_usd = 0.25
+max_rounds = 3
+max_parallel_agents = 1
+summary_trigger_ratio = 0.65
+cache_ttl_seconds = 3600
+
+[modes.balanced]
+max_input_tokens = 24000
+max_output_tokens = 8000
+max_total_tokens = 32000
+max_cost_usd = 2.00
+max_rounds = 8
+max_parallel_agents = 3
+summary_trigger_ratio = 0.75
+cache_ttl_seconds = 14400
+
+[modes.quality]
+max_input_tokens = 64000
+max_output_tokens = 16000
+max_total_tokens = 80000
+max_cost_usd = 10.00
+max_rounds = 15
+max_parallel_agents = 5
+summary_trigger_ratio = 0.80
+cache_ttl_seconds = 86400
+
+[approval]
+risks = ["high", "critical"]
+critical_always = true
+large_advanced = true
+external_writes = true
+destructive_actions = true
+secret_access = true
+
+[security]
+treat_external_content_as_untrusted = true
+redact_secrets_from_logs = true
+store_raw_prompts = false
+require_least_privilege = true
+deny_on_unknown_classification = true
