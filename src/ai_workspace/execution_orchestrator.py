@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from decimal import Decimal
 from hashlib import sha256
+import json
 from pathlib import Path
 import threading
 from typing import Callable, Mapping, Protocol
@@ -21,6 +22,7 @@ from .local_execution import current_git_branch
 from .policy import AutomaticPolicy, BudgetUsage, TaskProfile
 from .provider_adapters import ExecutionRequest
 from .provider_registry import ProviderDescriptor, ProviderRegistry
+from .sanitized_cache import CacheKeyContext, CacheUsage, SanitizedCache
 
 
 RECOVERABLE_REASON_CODES = frozenset(
@@ -209,6 +211,8 @@ class ExecutionOrchestrator:
         workspace_root: str | Path,
         usage_estimator: UsageEstimator | None = None,
         branch_reader: BranchReader = current_git_branch,
+        cache: SanitizedCache | None = None,
+        model_programs: Mapping[str, str] | None = None,
     ) -> None:
         self.policy = policy
         self.providers = providers
@@ -217,6 +221,8 @@ class ExecutionOrchestrator:
         self.workspace_root = Path(workspace_root)
         self.usage_estimator = usage_estimator
         self.branch_reader = branch_reader
+        self.cache = cache
+        self.model_programs = dict(model_programs or {})
 
     def execute(
         self,
@@ -230,6 +236,7 @@ class ExecutionOrchestrator:
         approval_records: Mapping[str, ApprovalRecord] | None = None,
         interactive_approval_issuer: InteractiveApprovalIssuer | None = None,
         cancel_event: threading.Event | None = None,
+        use_cache: bool = False,
     ) -> OrchestrationResult:
         requirements = requirements or ExecutionRequirements()
         rules = rules or OrchestrationRules()
@@ -401,6 +408,58 @@ class ExecutionOrchestrator:
                         "adapter_unavailable",
                         tuple(attempts),
                     )
+                cache_key = None
+                cache_read = False
+                if use_cache and self.cache is not None:
+                    cache_read = True
+                    cache_key = self._cache_key(
+                        plan, provider, task, request, requirements
+                    )
+                    cached = self.cache.read(cache_key)
+                    if cached is not None:
+                        outcome = AdapterAttempt(
+                            status="succeeded",
+                            reason_code="cache_hit",
+                            usage=AttemptUsage(
+                                cache_read_tokens=cached.usage.total_tokens,
+                            ),
+                            evidence_sha256=cached.evidence_sha256,
+                        )
+                        accumulated = _add_usage(accumulated, outcome.usage)
+                        audit_sequence = self._append_attempt_event(
+                            plan,
+                            request,
+                            provider,
+                            outcome,
+                            approval_status,
+                            approval_reference,
+                            "cache",
+                            None,
+                            extra_reasons=("cache_read",),
+                        )
+                        attempts.append(
+                            OrchestrationAttempt(
+                                provider=provider.name,
+                                ordinal=ordinal,
+                                provider_attempt=provider_attempt,
+                                kind="cache",
+                                status=outcome.status,
+                                reason_code=outcome.reason_code,
+                                retryable=False,
+                                usage=outcome.usage,
+                                evidence_sha256=outcome.evidence_sha256,
+                                audit_sequence=audit_sequence,
+                            )
+                        )
+                        return OrchestrationResult(
+                            status="succeeded",
+                            reason_code="cache_hit",
+                            mode=plan.decision.mode,
+                            provider=provider.name,
+                            attempts=tuple(attempts),
+                            usage=accumulated,
+                            evidence_sha256=cached.evidence_sha256,
+                        )
                 try:
                     outcome = adapter.execute(
                         provider,
@@ -450,6 +509,9 @@ class ExecutionOrchestrator:
                     approval_reference,
                     kind,
                     transition,
+                    extra_reasons=("cache_read", "cache_miss")
+                    if cache_read
+                    else (),
                 )
                 attempts.append(
                     OrchestrationAttempt(
@@ -468,6 +530,19 @@ class ExecutionOrchestrator:
                 last_provider = provider
                 last_reason = outcome.reason_code
                 if outcome.status == "succeeded":
+                    if cache_key is not None and self.cache is not None:
+                        self.cache.write(
+                            cache_key,
+                            evidence_sha256=outcome.evidence_sha256 or "",
+                            output_sha256=outcome.evidence_sha256 or "",
+                            usage=CacheUsage(
+                                input_tokens=outcome.usage.input_tokens,
+                                output_tokens=outcome.usage.output_tokens,
+                                cache_read_tokens=outcome.usage.cache_read_tokens,
+                                cost_usd=outcome.usage.cost_usd,
+                            ),
+                            ttl_seconds=plan.decision.limits.cache_ttl_seconds,
+                        )
                     return OrchestrationResult(
                         status="succeeded",
                         reason_code=outcome.reason_code,
@@ -519,6 +594,34 @@ class ExecutionOrchestrator:
             attempts=tuple(attempts),
             usage=accumulated,
         )
+
+    def _cache_key(
+        self,
+        plan: ExecutionPlan,
+        provider: ProviderDescriptor,
+        task: TaskProfile,
+        request: ExecutionRequest,
+        requirements: ExecutionRequirements,
+    ) -> str:
+        capabilities = tuple(sorted(plan.required_capabilities))
+        return CacheKeyContext(
+            policy_version=str(self.policy.config["workspace"]["policy_version"]),
+            policy_sha256=_config_sha256(self.policy.config),
+            registry_version=plan.registry_version,
+            catalog_sha256=_config_sha256(self.providers.config),
+            provider=provider.name,
+            model_program=self.model_programs.get(provider.name, provider.adapter),
+            mode=plan.decision.mode,
+            capabilities=capabilities,
+            allow_remote=requirements.allow_remote,
+            private_context="private-context" in capabilities,
+            local_only=not requirements.allow_remote,
+            external_write=task.external_write,
+            destructive_action=task.destructive_action,
+            secret_access=task.secret_access,
+            branch=task.branch,
+            prompt_sha256=request.prompt_sha256,
+        ).key()
 
     def _estimate(
         self,
@@ -655,8 +758,9 @@ class ExecutionOrchestrator:
         approval_reference: str | None,
         kind: str,
         transition: str | None,
+        extra_reasons: tuple[str, ...] = (),
     ) -> int:
-        reasons = [outcome.reason_code, f"{kind}_attempt"]
+        reasons = [outcome.reason_code, f"{kind}_attempt", *extra_reasons]
         if transition is not None:
             reasons.append(transition)
         record = self.audit_ledger.append(
@@ -809,6 +913,13 @@ def _decimal_text(value: Decimal) -> str:
     if "." in normalized:
         normalized = normalized.rstrip("0").rstrip(".")
     return normalized or "0"
+
+
+def _config_sha256(value: Mapping[str, object]) -> str:
+    payload = json.dumps(
+        value, ensure_ascii=True, separators=(",", ":"), sort_keys=True
+    ).encode("utf-8")
+    return sha256(payload).hexdigest()
 
 
 def _is_sha256(value: object) -> bool:
