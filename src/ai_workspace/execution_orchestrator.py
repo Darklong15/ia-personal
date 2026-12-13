@@ -193,6 +193,7 @@ class OrchestrationResult:
 
 UsageEstimator = Callable[[ProviderDescriptor, int, AttemptUsage], BudgetUsage]
 BranchReader = Callable[[Path], str]
+InteractiveApprovalIssuer = Callable[[ApprovalScope, str], ApprovalRecord | None]
 
 
 class ExecutionOrchestrator:
@@ -227,6 +228,7 @@ class ExecutionOrchestrator:
         rules: OrchestrationRules | None = None,
         approval_authority: ApprovalAuthority | None = None,
         approval_records: Mapping[str, ApprovalRecord] | None = None,
+        interactive_approval_issuer: InteractiveApprovalIssuer | None = None,
         cancel_event: threading.Event | None = None,
     ) -> OrchestrationResult:
         requirements = requirements or ExecutionRequirements()
@@ -334,7 +336,13 @@ class ExecutionOrchestrator:
                         requirements,
                         approval_authority,
                         approvals.get(provider.name),
+                        interactive_approval_issuer,
                         require_signed=is_fallback or plan.decision.approval_required,
+                        approval_reason=(
+                            "fallback_approval_required"
+                            if is_fallback
+                            else "approval_required"
+                        ),
                     )
                 )
                 if approval_reason is not None:
@@ -569,13 +577,15 @@ class ExecutionOrchestrator:
         requirements: ExecutionRequirements,
         authority: ApprovalAuthority | None,
         record: ApprovalRecord | None,
+        interactive_approval_issuer: InteractiveApprovalIssuer | None,
         *,
         require_signed: bool,
+        approval_reason: str,
     ) -> tuple[ApprovalRecord | None, str, str | None, str | None]:
         if not require_signed and record is None:
             return None, "not-required", None, None
-        if authority is None or record is None:
-            return None, "required", None, "fallback_approval_required" if require_signed else "approval_required"
+        if authority is None:
+            return None, "required", None, approval_reason
         scope = ApprovalScope(
             task_id=request.task_id,
             task_sha256=request.prompt_sha256,
@@ -599,6 +609,10 @@ class ExecutionOrchestrator:
             estimated_output_tokens=usage.estimated_output_tokens,
             estimated_cost_usd=Decimal(str(usage.estimated_cost_usd)),
         )
+        if record is None and interactive_approval_issuer is not None:
+            record = interactive_approval_issuer(scope, approval_reason)
+        if record is None:
+            return None, "required", None, approval_reason
         verification = authority.verify(record, scope)
         if not verification.valid:
             return None, "denied", record.approval_id, "approval_invalid"

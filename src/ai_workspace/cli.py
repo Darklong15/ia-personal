@@ -40,6 +40,7 @@ from .execution_orchestrator import (
     OrchestrationRules,
     adapter_attempt_from_result,
 )
+from .interactive_approval import InteractiveApproval
 from .gemini_cli_execution import (
     GeminiCliConfig,
     GeminiCliExecutionBoundary,
@@ -192,6 +193,11 @@ def build_parser() -> argparse.ArgumentParser:
     orchestrate.add_argument("--approval-file", type=Path, action="append", default=[])
     orchestrate.add_argument(
         "--approval-key-file", type=Path, default=DEFAULT_APPROVAL_KEY
+    )
+    orchestrate.add_argument(
+        "--interactive-approval",
+        action="store_true",
+        help="solicita confirmación terminal y emite una aprobación HMAC efímera",
     )
     orchestrate.add_argument(
         "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
@@ -580,7 +586,12 @@ def _run_orchestrate(args: argparse.Namespace) -> int:
         request = ExecutionRequest(task_id=args.task_id, prompt=prompt)
         authority = (
             ApprovalAuthority.from_key_file(args.approval_key_file)
-            if args.approval_file
+            if args.approval_file or args.interactive_approval
+            else None
+        )
+        interactive_approval = (
+            InteractiveApproval(authority).request
+            if args.interactive_approval and authority is not None
             else None
         )
         approvals = {}
@@ -673,6 +684,7 @@ def _run_orchestrate(args: argparse.Namespace) -> int:
             ),
             approval_authority=authority,
             approval_records=approvals,
+            interactive_approval_issuer=interactive_approval,
         )
     except (
         AdapterBoundaryError,
