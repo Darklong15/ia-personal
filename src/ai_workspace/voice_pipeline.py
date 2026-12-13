@@ -37,6 +37,10 @@ class VoiceDependencyError(RuntimeError):
     """Raised when an optional voice dependency is unavailable."""
 
 
+class VoicePipelineError(RuntimeError):
+    """Raised when a voice engine cannot process audio safely."""
+
+
 @dataclass(frozen=True, slots=True)
 class VoiceConfig:
     version: str
@@ -138,7 +142,10 @@ class FasterWhisperEngine:
         self._model = WhisperModel(model, device=device)
 
     def transcribe(self, audio_bytes: bytes, *, language: str) -> str:
-        segments, _ = self._model.transcribe(BytesIO(audio_bytes), language=language)
+        audio_input = _decode_wav_to_16k_mono_float32(audio_bytes)
+        if audio_input is None:
+            audio_input = BytesIO(audio_bytes)
+        segments, _ = self._model.transcribe(audio_input, language=language)
         return "".join(segment.text for segment in segments).strip()
 
 
@@ -420,3 +427,67 @@ class VoicePipeline:
 
 def _hash_bytes(value: bytes) -> str:
     return sha256(value).hexdigest()
+
+
+def _decode_wav_to_16k_mono_float32(audio_bytes: bytes):
+    """Decode in-memory PCM WAV audio, or return ``None`` for another format."""
+    if not (
+        isinstance(audio_bytes, bytes)
+        and len(audio_bytes) >= 12
+        and audio_bytes[:4] == b"RIFF"
+        and audio_bytes[8:12] == b"WAVE"
+    ):
+        return None
+
+    try:
+        import numpy as np
+    except ImportError as error:
+        raise VoiceDependencyError(
+            "numpy is unavailable; install the voice extra"
+        ) from error
+
+    try:
+        with wave.open(BytesIO(audio_bytes), "rb") as wav_file:
+            channels = wav_file.getnchannels()
+            sample_width = wav_file.getsampwidth()
+            sample_rate = wav_file.getframerate()
+            compression = wav_file.getcomptype()
+            frame_count = wav_file.getnframes()
+            raw_samples = wav_file.readframes(frame_count)
+
+        if compression != "NONE" or sample_width not in (1, 2, 4):
+            raise ValueError("unsupported WAV encoding")
+        if channels < 1 or sample_rate < 1 or frame_count < 1:
+            raise ValueError("invalid WAV stream")
+        expected_bytes = frame_count * sample_width * channels
+        if len(raw_samples) != expected_bytes:
+            raise ValueError("incomplete WAV frame")
+
+        if sample_width == 1:
+            samples = np.frombuffer(raw_samples, dtype=np.uint8).astype(np.float32)
+            samples = (samples - 128.0) / 128.0
+        elif sample_width == 2:
+            samples = np.frombuffer(raw_samples, dtype="<i2").astype(np.float32)
+            samples /= 32768.0
+        else:
+            samples = np.frombuffer(raw_samples, dtype="<i4").astype(np.float32)
+            samples /= 2147483648.0
+
+        samples = samples.reshape(-1, channels)
+        mono = samples.mean(axis=1, dtype=np.float32)
+        if sample_rate == 16_000:
+            return mono
+
+        target_length = max(1, round(len(mono) * 16_000 / sample_rate))
+        source_positions = np.linspace(0.0, len(mono) - 1, num=len(mono))
+        target_positions = np.linspace(0.0, len(mono) - 1, num=target_length)
+        return np.interp(target_positions, source_positions, mono).astype(np.float32)
+    except (
+        EOFError,
+        OSError,
+        OverflowError,
+        TypeError,
+        ValueError,
+        wave.Error,
+    ) as error:
+        raise VoicePipelineError("WAV audio could not be decoded") from error

@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 from hashlib import sha256
+from io import BytesIO
+import importlib.util
 import json
+import math
+import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import wave
 
 from ai_workspace.execution_audit import ExecutionAuditLedger
 from ai_workspace.voice_pipeline import (
@@ -18,12 +24,31 @@ from ai_workspace.voice_pipeline import (
     VoiceConfigurationError,
     VoiceDependencyError,
     VoicePipeline,
+    VoicePipelineError,
     VoiceValidationError,
+    _decode_wav_to_16k_mono_float32,
 )
 
 
 ROOT = Path(__file__).resolve().parents[1]
 VOICE_CONFIG = ROOT / "config" / "voice.toml"
+NUMPY_AVAILABLE = importlib.util.find_spec("numpy") is not None
+
+
+def make_wav(*, sample_rate: int = 22_050, channels: int = 1) -> bytes:
+    frame_count = sample_rate // 10
+    frames = bytearray()
+    for index in range(frame_count):
+        sample = int(16_000 * math.sin(2 * math.pi * 440 * index / sample_rate))
+        values = (sample,) if channels == 1 else (sample, -sample)
+        frames.extend(struct.pack("<" + "h" * channels, *values))
+    output = BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(channels)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(frames)
+    return output.getvalue()
 
 
 class FakeSttEngine:
@@ -158,6 +183,68 @@ class VoicePipelineTests(unittest.TestCase):
         with patch.dict(sys.modules, {"piper": None}):
             with self.assertRaises(VoiceDependencyError):
                 PiperTtsEngine("missing-model.onnx")
+
+
+@unittest.skipUnless(NUMPY_AVAILABLE, "numpy is not installed")
+class FasterWhisperEngineTests(unittest.TestCase):
+    def test_wav_decoder_normalizes_mixes_and_resamples_without_files(self) -> None:
+        previous_directory = Path.cwd()
+        with tempfile.TemporaryDirectory() as directory:
+            work_directory = Path(directory)
+            before = set(work_directory.iterdir())
+            try:
+                os.chdir(work_directory)
+                mono = _decode_wav_to_16k_mono_float32(make_wav(channels=1))
+                stereo = _decode_wav_to_16k_mono_float32(make_wav(channels=2))
+            finally:
+                os.chdir(previous_directory)
+            after = set(work_directory.iterdir())
+
+        self.assertEqual(before, after)
+        self.assertEqual("float32", mono.dtype.name)
+        self.assertEqual(1_600, len(mono))
+        self.assertLessEqual(float(abs(mono).max()), 1.0)
+        self.assertEqual((1_600,), stereo.shape)
+        self.assertLess(float(abs(stereo).max()), 0.0001)
+
+    def test_transcribe_passes_decoded_wav_and_falls_back_for_other_formats(self) -> None:
+        class FakeModel:
+            def __init__(self) -> None:
+                self.inputs = []
+
+            def transcribe(self, audio_input, *, language: str):
+                self.inputs.append((audio_input, language))
+                return ([type("Segment", (), {"text": " texto "})()], None)
+
+        engine = FasterWhisperEngine.__new__(FasterWhisperEngine)
+        engine._model = FakeModel()
+
+        self.assertEqual("texto", engine.transcribe(make_wav(), language="es"))
+        self.assertEqual("texto", engine.transcribe(b"not-a-wav", language="es"))
+
+        wav_input, wav_language = engine._model.inputs[0]
+        fallback_input, fallback_language = engine._model.inputs[1]
+        self.assertEqual("float32", wav_input.dtype.name)
+        self.assertEqual((1_600,), wav_input.shape)
+        self.assertEqual("es", wav_language)
+        self.assertIsInstance(fallback_input, BytesIO)
+        self.assertEqual(b"not-a-wav", fallback_input.getvalue())
+        self.assertEqual("es", fallback_language)
+
+    def test_corrupt_wav_raises_sanitized_pipeline_error(self) -> None:
+        engine = FasterWhisperEngine.__new__(FasterWhisperEngine)
+        engine._model = object()
+        private_payload = b"private-audio-content"
+
+        with self.assertRaisesRegex(
+            VoicePipelineError, "^WAV audio could not be decoded$"
+        ) as raised:
+            engine.transcribe(
+                b"RIFF\x00\x00\x00\x00WAVE" + private_payload,
+                language="es",
+            )
+
+        self.assertNotIn(private_payload.decode("ascii"), str(raised.exception))
 
 
 if __name__ == "__main__":
