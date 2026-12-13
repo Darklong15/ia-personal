@@ -3,9 +3,9 @@
 </p>
 
 <p align="center">
-  <img alt="release v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-0F766E?style=flat-square">
+  <img alt="release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-0F766E?style=flat-square">
   <img alt="Python 3.11, 3.12 and 3.13" src="https://img.shields.io/badge/Python-3.11%20%7C%203.12%20%7C%203.13-2563EB?style=flat-square&logo=python&logoColor=white">
-  <img alt="169 tests passing" src="https://img.shields.io/badge/tests-169%20passing-10B981?style=flat-square">
+  <img alt="197 tests passing" src="https://img.shields.io/badge/tests-197%20passing-10B981?style=flat-square">
   <img alt="zero external dependencies" src="https://img.shields.io/badge/dependencies-0%20external%20%2F%20stdlib-334155?style=flat-square">
   <img alt="HMAC-SHA-256 fail-closed security" src="https://img.shields.io/badge/security-HMAC--SHA--256%20%C2%B7%20fail--closed-0F766E?style=flat-square">
   <a href="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml"><img alt="policy-ci status" src="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml/badge.svg?branch=develob"></a>
@@ -47,7 +47,7 @@ la privacidad de los contextos locales y permite integrar herramientas remotas
 > no prompts completos, respuestas privadas ni secretos. Los contextos
 > `private-context` y `local-only` nunca se envían a proveedores remotos.
 
-### Qué ofrece `v0.1.0`
+### Qué ofrece `v0.2.0`
 
 - CLI unificada para clasificación, planificación, ejecución, diagnóstico,
   resúmenes, memoria, aprobaciones, auditoría y validación.
@@ -56,8 +56,13 @@ la privacidad de los contextos locales y permite integrar herramientas remotas
 - Ejecución local controlada con lista blanca, `shell=False`, `stdin`, entorno
   sanitizado, timeout, cancelación y límites de entrada/salida.
 - Memoria local reconstruible desde Markdown mediante SQLite + FTS5.
+- Nodo central con API interna Fail-Safe, consultas de contexto de solo lectura
+  y aprobaciones HMAC remotas con protección anti-replay.
+- Pipeline de voz local Push-to-Talk, sin persistencia de audio ni
+  transcripciones y con intents de solo lectura.
 - Núcleo construido sólo con la biblioteca estándar de Python: **cero
-  dependencias externas**.
+  dependencias externas obligatorias**; API y voz se instalan mediante extras
+  opcionales independientes.
 
 <a id="architecture"></a>
 
@@ -185,6 +190,23 @@ python -m ai_workspace.cli resume \
   --workspace demo
 ```
 
+### Nodo central y voz local
+
+Instala sólo el extra que necesites (`.[api]`, `.[voice]` o `.[api,voice]`).
+Valida siempre la API antes de iniciarla y mantén el token fuera de Git:
+
+```bash
+python -m ai_workspace.cli api-serve --dry-run
+python -m ai_workspace.cli api-serve
+python -m ai_workspace.cli voice-status
+python -m ai_workspace.cli voice-simulate
+```
+
+La API escucha en `127.0.0.1` salvo que se configure una interfaz privada
+Tailscale/WireGuard válida. El Push-to-Talk procesa audio y transcripciones sólo
+en memoria. Consulta [`docs/operations.md`](docs/operations.md) antes de exponer
+el nodo por un túnel privado.
+
 ### Validación del repositorio
 
 ```bash
@@ -211,6 +233,11 @@ La ejecución sensible sigue cinco controles ordenados:
    directorio acotado, entorno sanitizado y límites estrictos.
 5. **Auditoría:** evento inicial obligatorio y resultado final en una bitácora
    encadenada sin datos confidenciales.
+
+La API de `v0.2.0` añade tokens de dispositivo, rate limiting, kill switch y un
+registro SQLite atómico de nonces para impedir la repetición de aprobaciones. El
+servidor rechaza `main`, acciones destructivas y cualquier enlace que no sea
+loopback o una interfaz privada Tailscale/WireGuard validada.
 
 Las banderas de CLI no pueden reemplazar una aprobación firmada cuando la
 frontera exige una. Consulta la política y el modelo de amenazas en
@@ -242,13 +269,14 @@ de Git.
   `gemini_cli` y `chatgpt`.
 - **Fase 2 — Cerebro estable (`v0.1.0`):** cerrada con orquestación por roles,
   aprobación interactiva HMAC, memoria SQLite + FTS5, `resume` y `doctor`.
-- **Fase 3 — Nodo central y voz local:** API interna con regla fail-safe en
-  `127.0.0.1`, túnel privado Tailscale/WireGuard y voz local.
+- **Fase 3 — Nodo central y voz local (`v0.2.0`):** cerrada con API interna
+  Fail-Safe en `127.0.0.1` o túnel privado Tailscale/WireGuard, aprobaciones HMAC
+  remotas anti-replay y pipeline de voz local Push-to-Talk sin persistencia.
 - **Fase 4+ — Hardware y distribución:** cliente físico push-to-talk,
   empaquetado modular por extras y panel local ligero.
 
-Los elementos de las fases 3 y 4 son planificación futura; no forman parte de
-las garantías de `v0.1.0`.
+Los elementos de la Fase 4 son planificación futura; no forman parte de las
+garantías de `v0.2.0`.
 
 <a id="contributing"></a>
 
