@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
+from importlib.util import find_spec
 import json
 from pathlib import Path
 import tomllib
@@ -76,6 +77,13 @@ from .provider_adapters import (
 from .provider_registry import ProviderConfigError, ProviderRegistry
 from .sanitized_cache import SanitizedCache, SanitizedCacheError
 from .skill_registry import SkillRegistry, SkillRegistryError
+from .voice_pipeline import (
+    InMemoryVoiceAuditRecorder,
+    VoiceConfig,
+    VoiceConfigurationError,
+    VoicePipeline,
+    VoiceValidationError,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -90,6 +98,7 @@ DEFAULT_LOCAL_LLM_CONFIG = ROOT / "config" / "local_llm.toml"
 DEFAULT_CACHE_DIR = ROOT / ".ai-workspace" / "cache"
 DEFAULT_MEMORY_ROOT = ROOT / ".ai-workspace"
 DEFAULT_API_CONFIG = ROOT / "config" / "api_server.toml"
+DEFAULT_VOICE_CONFIG = ROOT / "config" / "voice.toml"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -405,6 +414,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="evalúa configuración y enlace efectivo sin abrir sockets",
     )
+
+    voice_status = subparsers.add_parser(
+        "voice-status", help="valida la configuración de voz local opcional"
+    )
+    voice_status.add_argument("--config", type=Path, default=DEFAULT_VOICE_CONFIG)
+
+    voice_simulate = subparsers.add_parser(
+        "voice-simulate", help="simula STT y TTS en memoria sin dependencias"
+    )
+    voice_simulate.add_argument("--config", type=Path, default=DEFAULT_VOICE_CONFIG)
     return parser
 
 
@@ -473,6 +492,10 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "voice-status":
+        return _run_voice_status(args)
+    if args.command == "voice-simulate":
+        return _run_voice_simulate(args)
     if args.command == "api-serve":
         return _run_api_serve(args)
     if args.command == "doctor":
@@ -1000,6 +1023,82 @@ def _run_api_serve(args: argparse.Namespace) -> int:
             )
         )
         return 2
+
+
+def _run_voice_status(args: argparse.Namespace) -> int:
+    dependencies = {
+        "faster_whisper": find_spec("faster_whisper") is not None,
+        "piper": find_spec("piper") is not None,
+    }
+    try:
+        config = VoiceConfig.from_file(args.config)
+    except (OSError, VoiceConfigurationError, tomllib.TOMLDecodeError) as error:
+        print(
+            json.dumps(
+                {
+                    "valid": False,
+                    "error": str(error),
+                    "dependencies": dependencies,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+    payload = config.sanitized()
+    payload.update({"valid": True, "dependencies": dependencies})
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_voice_simulate(args: argparse.Namespace) -> int:
+    class SimulatedSttEngine:
+        backend = "simulated_stt"
+
+        def transcribe(self, audio_bytes: bytes, *, language: str) -> str:
+            return "ciclo local determinista"
+
+    class SimulatedTtsEngine:
+        backend = "simulated_tts"
+
+        def synthesize(self, text: str) -> bytes:
+            return b"SIMULATED-WAV:" + text.encode("utf-8")
+
+    try:
+        config = VoiceConfig.from_file(args.config)
+        audit = InMemoryVoiceAuditRecorder()
+        pipeline = VoicePipeline(
+            config,
+            SimulatedSttEngine(),
+            SimulatedTtsEngine(),
+            audit,
+        )
+        stt = pipeline.transcribe_bytes(
+            b"SIMULATED-PCM-VOICE", duration_ms=750
+        )
+        tts = pipeline.synthesize_text(stt.transcript)
+    except (
+        OSError,
+        VoiceConfigurationError,
+        VoiceValidationError,
+        tomllib.TOMLDecodeError,
+    ) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(
+        json.dumps(
+            {
+                "simulated": True,
+                "storage": "memory_only",
+                "stt": stt.sanitized(),
+                "tts": tts.sanitized(),
+                "audit_events": [event.to_dict() for event in audit.events],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
 
 
 def _run_skills(args: argparse.Namespace) -> int:
