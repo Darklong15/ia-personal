@@ -10,3 +10,8 @@ token_file = ".ai-workspace/api.token"
 [rate_limit]
 requests = 60
 window_seconds = 60
+
+[limits]
+max_remote_approval_ttl_seconds = 300
+max_search_limit = 20
+max_query_length = 200
