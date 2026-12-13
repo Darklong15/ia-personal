@@ -24,6 +24,38 @@ from ai_workspace.local_llm_execution import LocalLlmHttpResponse
 
 
 class CliTests(unittest.TestCase):
+    def test_context_memory_commands_dispatch_dedicated_handlers(self) -> None:
+        cases = (
+            (
+                [
+                    "summary", "save", "--workspace", "personal",
+                    "--input", "summary.json",
+                ],
+                "_run_summary",
+            ),
+            (
+                [
+                    "memory", "index", "--workspace", "personal",
+                    "--project-dir", ".",
+                ],
+                "_run_memory",
+            ),
+            (
+                [
+                    "memory", "search", "--workspace", "personal",
+                    "--query", "needle",
+                ],
+                "_run_memory",
+            ),
+            (["resume", "--workspace", "personal"], "_run_resume"),
+        )
+        for arguments, handler in cases:
+            with self.subTest(command=arguments[:2]), patch(
+                f"ai_workspace.cli.{handler}", return_value=0
+            ) as run:
+                self.assertEqual(0, main(arguments))
+                run.assert_called_once()
+
     def test_orchestrate_run_dispatches_dedicated_command(self) -> None:
         with patch("ai_workspace.cli._run_orchestrate", return_value=0) as run:
             exit_code = main(

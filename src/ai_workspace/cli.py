@@ -56,6 +56,8 @@ from .local_llm_execution import (
     LocalLlmExecutionBoundary,
     LocalLlmExecutionError,
 )
+from .context_summaries import ContextSummaryError, load_summary, save_summary
+from .local_memory import LocalMemory, LocalMemoryError
 from .policy import AutomaticPolicy, BudgetUsage, MODE_VALUES, TaskProfile
 from .provider_adapters import (
     AdapterBoundaryError,
@@ -77,6 +79,7 @@ DEFAULT_GEMINI_CONFIG = ROOT / "config" / "gemini_cli.toml"
 DEFAULT_CHATGPT_CONFIG = ROOT / "config" / "chatgpt.toml"
 DEFAULT_LOCAL_LLM_CONFIG = ROOT / "config" / "local_llm.toml"
 DEFAULT_CACHE_DIR = ROOT / ".ai-workspace" / "cache"
+DEFAULT_MEMORY_ROOT = ROOT / ".ai-workspace"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -243,6 +246,39 @@ def build_parser() -> argparse.ArgumentParser:
     for command in ("stats", "clear"):
         cache_command = cache_commands.add_parser(command)
         cache_command.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
+
+    summary = subparsers.add_parser(
+        "summary", help="guarda resúmenes estructurados y sanitizados"
+    )
+    summary_commands = summary.add_subparsers(
+        dest="summary_command", required=True
+    )
+    summary_save = summary_commands.add_parser("save")
+    summary_save.add_argument("--workspace", required=True)
+    summary_save.add_argument("--input", type=Path, required=True)
+    summary_save.add_argument(
+        "--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT
+    )
+
+    memory = subparsers.add_parser(
+        "memory", help="indexa y busca memoria local sanitizada"
+    )
+    memory_commands = memory.add_subparsers(dest="memory_command", required=True)
+    memory_index = memory_commands.add_parser("index")
+    memory_index.add_argument("--workspace", required=True)
+    memory_index.add_argument("--project-dir", type=Path, required=True)
+    memory_index.add_argument("--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT)
+    memory_search = memory_commands.add_parser("search")
+    memory_search.add_argument("--workspace", required=True)
+    memory_search.add_argument("--query", required=True)
+    memory_search.add_argument("--limit", type=int, default=10)
+    memory_search.add_argument("--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT)
+
+    resume = subparsers.add_parser(
+        "resume", help="muestra un panorama conciso del workspace"
+    )
+    resume.add_argument("--workspace", required=True)
+    resume.add_argument("--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT)
 
     audit = subparsers.add_parser(
         "audit", help="registra y verifica metadatos sanitizados de ejecución"
@@ -418,6 +454,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_doctor(args)
     if args.command == "cache":
         return _run_cache(args)
+    if args.command == "summary":
+        return _run_summary(args)
+    if args.command == "memory":
+        return _run_memory(args)
+    if args.command == "resume":
+        return _run_resume(args)
     if args.command == "orchestrate-run":
         return _run_orchestrate(args)
     if args.command == "local-llm-run":
@@ -765,6 +807,65 @@ def _run_cache(args: argparse.Namespace) -> int:
         print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
         return 2
     print(json.dumps(result, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_summary(args: argparse.Namespace) -> int:
+    try:
+        summary = load_summary(args.input)
+        if summary.workspace != args.workspace:
+            raise ContextSummaryError(
+                "input workspace does not match --workspace"
+            )
+        path = save_summary(summary, args.memory_root)
+    except (ContextSummaryError, LocalMemoryError, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(
+        json.dumps(
+            {
+                "saved": True,
+                "workspace": summary.workspace,
+                "task_id": summary.task_id,
+                "path": str(path),
+            },
+            indent=2,
+            sort_keys=True,
+        )
+    )
+    return 0
+
+
+def _run_memory(args: argparse.Namespace) -> int:
+    try:
+        memory = LocalMemory(args.memory_root, args.workspace)
+        if args.memory_command == "index":
+            files = memory.index_markdown(args.project_dir)
+            payload = {
+                "workspace": args.workspace,
+                "indexed": len(files),
+                "files": files,
+            }
+        else:
+            matches = memory.search(args.query, limit=args.limit)
+            payload = {
+                "workspace": args.workspace,
+                "matches": matches,
+            }
+    except (LocalMemoryError, ContextSummaryError, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_resume(args: argparse.Namespace) -> int:
+    try:
+        payload = LocalMemory(args.memory_root, args.workspace).resume()
+    except (LocalMemoryError, ContextSummaryError, OSError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
 
 
