@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1500" height="760" viewBox="0 0 1500 760" role="img" aria-labelledby="title desc">
+  <title id="title">Flujo de arquitectura de ia-personal v0.1.0</title>
+  <desc id="desc">Flujo desde la CLI, clasificación y seguridad hasta el orquestador, cuatro adaptadores, auditoría encadenada y memoria local.</desc>
+  <defs>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M28 0H0V28" fill="none" stroke="#334155" stroke-width="1" opacity="0.28"/>
+    </pattern>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0 0 10 5 0 10Z" fill="#38BDF8"/>
+    </marker>
+  </defs>
+
+  <rect width="1400" height="760" rx="20" fill="#0F172A"/>
+  <rect width="1400" height="760" rx="20" fill="url(#grid)"/>
+
+  <g font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
+    <text x="70" y="64" fill="#F8FAFC" font-size="30" font-weight="700">Governed execution flow</text>
+    <text x="70" y="94" fill="#94A3B8" font-size="16">ia-personal v0.1.0 · every route crosses the same fail-closed boundary</text>
+
+    <g stroke="#38BDF8" stroke-width="3" fill="none" marker-end="url(#arrow)">
+      <path d="M205 205H280"/>
+      <path d="M540 205H615"/>
+      <path d="M955 205H1030"/>
+      <path d="M1160 265V332"/>
+      <path d="M1160 490V548"/>
+      <path d="M1050 624H860"/>
+      <path d="M1270 624H1300V704H860"/>
+    </g>
+
+    <g>
+      <rect x="70" y="150" width="135" height="110" rx="16" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
+      <text x="137" y="198" fill="#F8FAFC" font-size="24" font-weight="700" text-anchor="middle">CLI</text>
+      <text x="137" y="226" fill="#94A3B8" font-size="14" text-anchor="middle">single entry point</text>
+    </g>
+
+    <g>
+      <rect x="280" y="135" width="260" height="140" rx="16" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
+      <text x="410" y="179" fill="#F8FAFC" font-size="21" font-weight="700" text-anchor="middle">Classifier &amp; Modes</text>
+      <text x="410" y="215" fill="#BAE6FD" font-size="16" text-anchor="middle">fast · balanced · quality</text>
+      <text x="410" y="244" fill="#94A3B8" font-size="14" text-anchor="middle">risk · scope · depth · criticality</text>
+    </g>
+
+    <g>
+      <rect x="615" y="120" width="340" height="170" rx="18" fill="#132E2A" stroke="#10B981" stroke-width="3"/>
+      <path d="M785 141 819 153v27c0 24-14 43-34 54-20-11-34-30-34-54v-27Z" fill="none" stroke="#10B981" stroke-width="2"/>
+      <text x="785" y="252" fill="#F8FAFC" font-size="22" font-weight="700" text-anchor="middle">Security Gate</text>
+      <text x="785" y="276" fill="#A7F3D0" font-size="14" text-anchor="middle">Branch + Policy + Budget + HMAC-SHA-256</text>
+    </g>
+
+    <g>
+      <rect x="1030" y="135" width="260" height="130" rx="16" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
+      <text x="1160" y="181" fill="#F8FAFC" font-size="21" font-weight="700" text-anchor="middle">Orchestrator</text>
+      <text x="1160" y="213" fill="#BAE6FD" font-size="16" text-anchor="middle">+ Sanitized Cache</text>
+      <text x="1160" y="239" fill="#94A3B8" font-size="14" text-anchor="middle">routing · fallback · limits</text>
+    </g>
+
+    <g>
+      <rect x="820" y="332" width="680" height="158" rx="18" fill="#111C31" stroke="#64748B" stroke-width="2"/>
+      <text x="1160" y="367" fill="#F8FAFC" font-size="20" font-weight="700" text-anchor="middle">4 Provider Adapters</text>
+
+      <g font-size="17" font-weight="650" text-anchor="middle">
+        <rect x="850" y="390" width="135" height="66" rx="12" fill="#1E293B" stroke="#10B981"/>
+        <text x="917" y="430" fill="#A7F3D0">local</text>
+        <rect x="1008" y="390" width="135" height="66" rx="12" fill="#1E293B" stroke="#10B981"/>
+        <text x="1075" y="430" fill="#A7F3D0">local_llm</text>
+        <rect x="1166" y="390" width="135" height="66" rx="12" fill="#1E293B" stroke="#38BDF8"/>
+        <text x="1233" y="430" fill="#BAE6FD">gemini_cli</text>
+        <rect x="1324" y="390" width="145" height="66" rx="12" fill="#1E293B" stroke="#38BDF8"/>
+        <text x="1396" y="430" fill="#BAE6FD">chatgpt</text>
+      </g>
+    </g>
+
+    <g>
+      <rect x="520" y="548" width="340" height="152" rx="18" fill="#1E293B" stroke="#10B981" stroke-width="2"/>
+      <text x="690" y="598" fill="#F8FAFC" font-size="21" font-weight="700" text-anchor="middle">Chained Audit Ledger v2</text>
+      <text x="690" y="630" fill="#A7F3D0" font-size="15" text-anchor="middle">sanitized metadata · chained hashes</text>
+      <text x="690" y="657" fill="#94A3B8" font-size="14" text-anchor="middle">no prompts, responses, or secrets persisted</text>
+    </g>
+
+    <g>
+      <rect x="1050" y="548" width="320" height="152" rx="18" fill="#1E293B" stroke="#38BDF8" stroke-width="2"/>
+      <text x="1210" y="598" fill="#F8FAFC" font-size="21" font-weight="700" text-anchor="middle">Local SQLite FTS5 Memory</text>
+      <text x="1210" y="630" fill="#BAE6FD" font-size="15" text-anchor="middle">offline · workspace-scoped</text>
+      <text x="1210" y="657" fill="#94A3B8" font-size="14" text-anchor="middle">rebuildable from Markdown</text>
+    </g>
+
+    <g transform="translate(70 350)">
+      <rect width="650" height="140" rx="16" fill="#172033" stroke="#334155" stroke-width="2"/>
+      <circle cx="37" cy="38" r="11" fill="#10B981"/>
+      <text x="62" y="44" fill="#F8FAFC" font-size="17" font-weight="700">Fail-closed by default</text>
+      <text x="30" y="79" fill="#CBD5E1" font-size="14">Denied routes stop before any adapter runs.</text>
+      <text x="30" y="108" fill="#CBD5E1" font-size="14">Remote providers remain unavailable to private-context and local-only tasks.</text>
+    </g>
+  </g>
+</svg>

@@ -1,81 +1,107 @@
-# `ia-personal`
+<p align="center">
+  <img src="docs/assets/hero-banner.svg" alt="ia-personal — Local-First, Governed Multi-Model AI Workspace" width="100%">
+</p>
 
-> **Asistente personal modular en Python (3.11+) con enfoque _local-first_, gobernanza estricta, aprobaciones firmadas con HMAC-SHA-256 y control de costos.**
+<p align="center">
+  <img alt="release v0.1.0" src="https://img.shields.io/badge/release-v0.1.0-0F766E?style=flat-square">
+  <img alt="Python 3.11, 3.12 and 3.13" src="https://img.shields.io/badge/Python-3.11%20%7C%203.12%20%7C%203.13-2563EB?style=flat-square&logo=python&logoColor=white">
+  <img alt="169 tests passing" src="https://img.shields.io/badge/tests-169%20passing-10B981?style=flat-square">
+  <img alt="zero external dependencies" src="https://img.shields.io/badge/dependencies-0%20external%20%2F%20stdlib-334155?style=flat-square">
+  <img alt="HMAC-SHA-256 fail-closed security" src="https://img.shields.io/badge/security-HMAC--SHA--256%20%C2%B7%20fail--closed-0F766E?style=flat-square">
+  <a href="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml"><img alt="policy-ci status" src="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml/badge.svg?branch=develob"></a>
+</p>
 
-`ia-personal` no es un chatbot genérico: es un espacio de trabajo inteligente (_AI Workspace_) diseñado para organizar, investigar, documentar y asistir en el desarrollo de proyectos personales, académicos y técnicos sin sacrificar privacidad ni perder el control sobre qué se ejecuta, dónde se ejecuta y cuánto cuesta.
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="#commands">Commands</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#operations">Operations</a> ·
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
 
----
+<a id="overview"></a>
 
-## Por qué existe este proyecto
+## Visión general
 
-La mayoría de los agentes autónomos ejecutan comandos directamente en la terminal, filtran contexto sensible hacia APIs externas o consumen cuota sin límites claros. `ia-personal` resuelve eso separando estrictamente la **decisión** de la **ejecución real**:
+`ia-personal` es un espacio de trabajo de IA modular en Python 3.11+ para
+organizar, investigar, documentar y asistir proyectos sin ceder el control sobre
+qué se ejecuta, dónde se ejecuta ni cuánto cuesta. Su diseño **local-first**
+separa la decisión de la ejecución real mediante clasificación de riesgo,
+políticas verificables, adaptadores aislados y auditoría sanitizada.
 
-- **Seguridad verificable:** Toda ejecución cruza una frontera de adaptadores con lista blanca explícita, `subprocess.Popen(..., shell=False)`, entrada por `stdin`, entorno sanitizado y aprobaciones humanas firmadas con **HMAC-SHA-256**.
-- **Privacidad _local-first_:** Las tareas marcadas como `private-context` o `local-only` tienen prohibido salir a APIs remotas (`allow_remote=false`) y permanecen en ejecución local.
-- **Bitácora encadenada v2 sin fugas:** Registra ciclo de vida, duración, métricas y hashes encadenados. Nunca guarda prompts completos, respuestas privadas ni secretos.
-- **Control real de Git:** Todo desarrollo entra por ramas `feature/*`, `fix/*` o `docs/*` hacia `develob`. La rama `main` permanece protegida y bloqueada ante ejecución automática.
-- **Control de presupuesto y modos:** Clasifica automáticamente cada tarea para evitar gastar cuota de modelos complejos en trabajo rutinario.
+No es un chatbot genérico. Es un núcleo gobernado y multiproveedor que conserva
+la privacidad de los contextos locales y permite integrar herramientas remotas
+únicamente cuando la política y el presupuesto lo autorizan.
 
----
+> [!IMPORTANT]
+> La frontera de ejecución es **fail-closed**: `main` está protegida, toda ruta
+> sensible se revalida antes de llegar a un adaptador y las aprobaciones humanas
+> requeridas deben estar firmadas con **HMAC-SHA-256**, tener alcance exacto y
+> seguir vigentes.
 
-## Sistema de modos de ejecución
+> [!NOTE]
+> La bitácora encadenada v2 y la caché sanitizada conservan metadatos operativos,
+> no prompts completos, respuestas privadas ni secretos. Los contextos
+> `private-context` y `local-only` nunca se envían a proveedores remotos.
 
-El modo predeterminado es `auto`, que evalúa riesgo, alcance, profundidad y criticidad para elegir el nivel adecuado (aunque el usuario también puede elegirlo manualmente sin evadir los candados de seguridad):
+### Qué ofrece `v0.1.0`
 
-| Modo           | Cuándo se usa                                                        | Enfoque operativo                                                             |
-| :------------- | :------------------------------------------------------------------- | :---------------------------------------------------------------------------- |
-| **`fast`**     | Correcciones, mensajes, consultas rápidas, resúmenes cortos          | Contexto acotado, mínima latencia y preferencia por ejecución local           |
-| **`balanced`** | Tareas técnicas moderadas, documentación, cambios pequeños de código | Equilibrio entre costo, velocidad y pruebas automatizadas                     |
-| **`quality`**  | Arquitectura, auditorías de seguridad, cambios críticos o complejos  | Planeación detallada, verificación estricta y aprobación humana HMAC          |
-| **`auto`**     | Predeterminado                                                       | Clasificación automática con explicación breve de modo, presupuesto y riesgos |
+- CLI unificada para clasificación, planificación, ejecución, diagnóstico,
+  resúmenes, memoria, aprobaciones, auditoría y validación.
+- Orquestación multiproveedor con fallback explícito, límites duros y caché
+  sanitizada opt-in.
+- Ejecución local controlada con lista blanca, `shell=False`, `stdin`, entorno
+  sanitizado, timeout, cancelación y límites de entrada/salida.
+- Memoria local reconstruible desde Markdown mediante SQLite + FTS5.
+- Núcleo construido sólo con la biblioteca estándar de Python: **cero
+  dependencias externas**.
 
----
+<a id="architecture"></a>
 
-## Estado actual vs. Hoja de ruta
+## Arquitectura
 
-> La versión `0.1.0` consolida las fases 1 y 2. La documentación distingue
-> explícitamente lo implementado de lo planificado.
+<p align="center">
+  <img src="docs/assets/architecture-flow.svg" alt="Flujo gobernado desde la CLI hasta los adaptadores, la bitácora y la memoria local" width="100%">
+</p>
 
-### Implementado en `develob`
+Cada solicitud atraviesa la misma secuencia: clasificación, verificación de
+rama/política/presupuesto, aprobación criptográfica cuando corresponda,
+orquestación, adaptador y auditoría. El fallo del registro inicial bloquea la
+ejecución.
 
-- CLI unificada (`python -m ai_workspace.cli`) con clasificación, planificación,
-  ejecución y orquestación multiproveedor, caché, resúmenes, memoria, auditoría,
-  aprobaciones, validación de registros y diagnóstico.
-- Motor de políticas (bloqueo de `main`, control de presupuestos, `allow_remote` y aislamiento `private-context` / `local-only`).
-- Registros de aprobación humana firmados con **HMAC-SHA-256** (alcance exacto y vigencia).
-- Bitácora encadenada v2 sanitizada (cero fugas de prompts o secretos).
-- Adaptador de ejecución local controlado (`local-run`, `shell=False`, `cwd` acotado, entorno sanitizado, `timeout`, cancelación y límites de E/S).
-- Adaptador de ejecución segura para Gemini CLI (`gemini-run`, detección de binario, validación de versión, entrada por `stdin` y pruebas con proceso falso).
-- Adaptador HTTPS compatible con OpenAI Responses (`chatgpt-run`, credencial
-  efímera, aprobación HMAC, timeout total, reintentos acotados y pruebas con
-  transporte falso).
-- Backend LLM local compatible con OpenAI Chat Completions (`local-llm-run`),
-  limitado estrictamente a loopback, sin proxies, redirecciones ni credenciales,
-  apto para `private-context` / `local-only` y con costo registrado en `$0.00`.
-- Orquestador multiproveedor con fallback explícito, límites duros, caché
-  sanitizada y aprobación HMAC por destino.
-- Memoria local SQLite/FTS5 reconstruible desde Markdown, resúmenes sanitizados
-  y diagnóstico operativo mediante `doctor`.
-- Plantillas genéricas de memoria y seguimiento por espacio de trabajo en `docs/templates/`.
-- Integración continua en GitHub Actions (`Python 3.11`, `3.12` y `3.13`) con `unittest` y `scripts/check_repository.py`.
+### Modos de ejecución
 
-### Fases del proyecto
+El modo `auto` evalúa riesgo, alcance, profundidad y criticidad para seleccionar
+uno de los tres modos operativos; elegir un modo manualmente no evita ningún
+control de seguridad.
 
-- **Fase 1 — Adaptadores completos:** Cerrada con ejecución local, Gemini CLI,
-  ChatGPT y backend LLM local para Ollama/Jan.
-- **Fase 2 — Cerebro estable (`v0.1.0`):** Cerrada con orquestador por roles,
-  aprobación interactiva HMAC en CLI, memoria local con **SQLite + FTS5**
-  (`resume`) y diagnóstico (`doctor`).
-- **Fase 3 — Nodo Central y Voz Local:** API interna (FastAPI) accesible únicamente por túnel privado (**Tailscale / WireGuard**) con regla _Fail-Safe_ (`127.0.0.1`) y voz local (`faster-whisper` + `Piper TTS`).
-- **Fase 4 y posteriores — Hardware y Distribución:** Compañero físico 2 en 1 (_Push-to-Talk_ sobre ESP32 / app puente Android), empaquetado modular por _extras_ en `pyproject.toml` y panel de escritorio ligero (Tauri).
+| Modo | Uso recomendado | Prioridad operativa |
+| :--- | :-------------- | :------------------ |
+| `fast` | Consultas, correcciones y resúmenes breves | Contexto acotado, baja latencia y preferencia local |
+| `balanced` | Documentación y tareas técnicas moderadas | Equilibrio entre costo, velocidad y verificación |
+| `quality` | Arquitectura, auditorías y cambios críticos | Planeación profunda, controles estrictos y aprobación humana |
 
----
+### Proveedores validados
 
-## Instalación rápida (entorno de desarrollo)
+| Proveedor | Ruta | Garantía principal |
+| :-------- | :--- | :----------------- |
+| `local` | Proceso local controlado | Lista blanca, `shell=False`, entorno sanitizado y límites de E/S |
+| `local_llm` | Ollama, Jan o servidor compatible en loopback | Sin proxy, redirecciones ni credenciales; costo registrado en `$0.00` |
+| `gemini_cli` | Gemini CLI mediante adaptador | Binario y versión validados; prompt enviado por `stdin` |
+| `chatgpt` | API HTTPS compatible con OpenAI Responses | Credencial efímera, timeout total, reintentos acotados y aprobación HMAC |
 
-Requisitos: **Python 3.11+** y **Git**. El núcleo no instala dependencias de
-terceros; Ollama y Gemini CLI son integraciones opcionales y se instalan por
-separado únicamente cuando se necesitan.
+Consulta el diseño completo, las capas y la frontera de seguridad en
+[`ARCHITECTURE.md`](ARCHITECTURE.md).
+
+<a id="quickstart"></a>
+
+## Quickstart
+
+Requisitos: **Python 3.11+** y **Git**. Ollama y Gemini CLI son integraciones
+opcionales y se instalan por separado sólo cuando se necesitan.
 
 ```bash
 git clone https://github.com/Darklong15/ia-personal.git
@@ -86,26 +112,80 @@ python -m venv .venv
 
 Activa el entorno virtual:
 
-- **Windows (PowerShell):**
-  ```powershell
-  .\.venv\Scripts\Activate.ps1
-  ```
-- **Linux / macOS:**
-  ```bash
-  source .venv/bin/activate
-  ```
-
-Instala el paquete en modo editable:
-
-```bash
-pip install -e .
+```powershell
+# Windows (PowerShell)
+.\.venv\Scripts\Activate.ps1
 ```
 
----
+```bash
+# Linux / macOS
+source .venv/bin/activate
+```
 
-## Validación y pruebas
+Instala el paquete en modo editable, sin resolver dependencias externas, y
+comprueba el entorno:
 
-Todas las pruebas automáticas operan con procesos falsos y modos deterministas, sin depender de credenciales ni servicios de pago:
+```bash
+python -m pip install --no-deps -e .
+python -m ai_workspace.cli doctor
+python -m ai_workspace.cli doctor --check-live
+```
+
+`doctor --check-live` consulta integraciones locales opcionales; usa `doctor`
+sin esa bandera para un diagnóstico completamente pasivo.
+
+<a id="commands"></a>
+
+## Comandos principales
+
+Todos los ejemplos usan la entrada pública `python -m ai_workspace.cli`.
+
+### Diagnóstico
+
+```bash
+python -m ai_workspace.cli doctor
+python -m ai_workspace.cli doctor --check-live
+```
+
+### Orquestación con aprobación interactiva y caché sanitizada
+
+Guarda la tarea en un archivo de texto y ejecuta una ruta gobernada:
+
+```bash
+python -m ai_workspace.cli orchestrate-run \
+  --risk medium \
+  --scope small \
+  --depth standard \
+  --branch develob \
+  --task-id docs-review-001 \
+  --prompt-file task.txt \
+  --interactive-approval \
+  --use-cache
+```
+
+La aprobación interactiva no sustituye la política: sólo emite una autorización
+HMAC efímera después de confirmar el alcance mostrado en terminal.
+
+### Resúmenes y memoria local
+
+```bash
+python -m ai_workspace.cli summary save \
+  --workspace demo \
+  --input summary.md
+
+python -m ai_workspace.cli memory index \
+  --workspace demo \
+  --project-dir ./notes
+
+python -m ai_workspace.cli memory search \
+  --workspace demo \
+  --query "next milestone"
+
+python -m ai_workspace.cli resume \
+  --workspace demo
+```
+
+### Validación del repositorio
 
 ```bash
 python -m unittest discover -s tests -v
@@ -114,25 +194,71 @@ python -m ai_workspace.cli skills validate
 python -m ai_workspace.cli providers validate
 ```
 
----
+La suite usa procesos falsos y modos deterministas; no requiere credenciales ni
+servicios de pago.
 
-## Documentación del proyecto
+<a id="security"></a>
 
-- [`ARCHITECTURE.md`](ARCHITECTURE.md) — Diagrama del sistema, capas del núcleo, frontera de seguridad y hoja de ruta.
-- [`DECISIONS.md`](DECISIONS.md) — Índice de ADRs técnicos (`docs/adr/`) y decisiones estratégicas (`ADR-001` a `ADR-008`).
-- [`docs/templates/`](docs/templates/) — Plantillas genéricas (`PROJECT_CONTEXT.md`, `TASKS.md`, `LESSONS.md`).
-- [`docs/chatgpt-execution.md`](docs/chatgpt-execution.md) — Frontera segura,
-  configuración y límites de `chatgpt-run`.
-- [`docs/local-llm-execution.md`](docs/local-llm-execution.md) — Configuración
-  loopback-only para Ollama, Jan y servidores locales equivalentes.
-- [`docs/operations.md`](docs/operations.md) — Instalación, actualización segura
-  y recuperación de datos locales para una release estable.
-- [`SECURITY.md`](SECURITY.md) — Política de seguridad, aislamiento de contextos y manejo de secretos.
-- [`CONTRIBUTING.md`](CONTRIBUTING.md) — Flujo de ramas, _Conventional Commits_ y requisitos de Pull Request.
-- [`CHANGELOG.md`](CHANGELOG.md) — Historial de versiones y cambios.
+## Seguridad
 
----
+La ejecución sensible sigue cinco controles ordenados:
 
-## Aislamiento público / privado
+1. **Rama:** rechazo inmediato sobre `main`.
+2. **Política:** revalidación de alcance, `allow_remote`, presupuesto y
+   aislamiento `private-context` / `local-only`.
+3. **Aprobación:** firma HMAC-SHA-256, coincidencia exacta de alcance y TTL.
+4. **Adaptador:** argumentos explícitos, `shell=False`, entrada por `stdin`,
+   directorio acotado, entorno sanitizado y límites estrictos.
+5. **Auditoría:** evento inicial obligatorio y resultado final en una bitácora
+   encadenada sin datos confidenciales.
 
-Este repositorio contiene únicamente el motor genérico, políticas base, pruebas y plantillas. Cualquier configuración real de proyectos personales, académicos o empresariales, así como archivos `.env` y credenciales, debe mantenerse siempre fuera del repositorio.
+Las banderas de CLI no pueden reemplazar una aprobación firmada cuando la
+frontera exige una. Consulta la política y el modelo de amenazas en
+[`SECURITY.md`](SECURITY.md).
+
+<a id="operations"></a>
+
+## Operaciones y documentación
+
+| Documento | Contenido |
+| :-------- | :-------- |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | Capas, flujo de seguridad y evolución técnica |
+| [`DECISIONS.md`](DECISIONS.md) | Índice de ADRs y decisiones estratégicas |
+| [`SECURITY.md`](SECURITY.md) | Política de seguridad, privacidad y manejo de secretos |
+| [`docs/operations.md`](docs/operations.md) | Instalación, actualización y recuperación local |
+| [`CHANGELOG.md`](CHANGELOG.md) | Historial de versiones |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Flujo Git, commits y requisitos de Pull Request |
+
+Este repositorio público contiene únicamente el motor genérico, políticas,
+validadores, pruebas y plantillas. Los archivos `.env`, credenciales, rutas
+locales y datos personales, académicos o empresariales deben permanecer fuera
+de Git.
+
+<a id="roadmap"></a>
+
+## Roadmap
+
+- **Fase 1 — Adaptadores completos:** cerrada con `local`, `local_llm`,
+  `gemini_cli` y `chatgpt`.
+- **Fase 2 — Cerebro estable (`v0.1.0`):** cerrada con orquestación por roles,
+  aprobación interactiva HMAC, memoria SQLite + FTS5, `resume` y `doctor`.
+- **Fase 3 — Nodo central y voz local:** API interna con regla fail-safe en
+  `127.0.0.1`, túnel privado Tailscale/WireGuard y voz local.
+- **Fase 4+ — Hardware y distribución:** cliente físico push-to-talk,
+  empaquetado modular por extras y panel local ligero.
+
+Los elementos de las fases 3 y 4 son planificación futura; no forman parte de
+las garantías de `v0.1.0`.
+
+<a id="contributing"></a>
+
+## Contributing
+
+El trabajo entra por ramas `feature/*`, `fix/*`, `docs/*`, `chore/*`, `test/*`
+o `refactor/*` hacia `develob`. `main` permanece protegida y sólo recibe
+promociones de release controladas o hotfixes autorizados.
+
+Antes de proponer cambios, lee [`CONTRIBUTING.md`](CONTRIBUTING.md), ejecuta las
+cuatro validaciones y usa **Conventional Commits**. Las decisiones de diseño se
+registran en [`DECISIONS.md`](DECISIONS.md); ningún Pull Request se fusiona de
+forma automática.
