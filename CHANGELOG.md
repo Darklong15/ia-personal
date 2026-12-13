@@ -34,4 +34,6 @@ primera versión.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.
 - Límites de tokens, costos, caché y escalamiento con aprobación humana.
+- Resúmenes estructurados sanitizados y memoria local aislada por workspace con
+  SQLite/FTS5, búsqueda offline y reanudación concisa desde la CLI.
 - Flujo de ramas, plantillas de colaboración y controles del repositorio.
