@@ -28,6 +28,8 @@ primera versión.
   con soporte privado/local-only y costo `$0.00`.
 - Orquestador operativo multiproveedor con fallback explícito, aprobaciones HMAC
   por destino, recálculo presupuestario, cancelación y auditoría v2 sanitizada.
+- Subcomando `doctor` de solo lectura para validar entorno, proveedores, Git,
+  credenciales booleanas y la integridad de la bitácora v2 sin exponer secretos.
 - Habilidades iniciales para clasificación automática y desarrollo gobernado.
 - Política automática con modos `fast`, `balanced` y `quality`.
 - Clasificación por riesgo, alcance, profundidad y criticidad.

@@ -23,6 +23,7 @@ from .chatgpt_execution import (
     ChatGptExecutionBoundary,
     ChatGptExecutionError,
 )
+from .doctor import DoctorReport, run_doctor
 from .execution_audit import (
     APPROVAL_VALUES,
     STATUS_VALUES,
@@ -293,6 +294,28 @@ def build_parser() -> argparse.ArgumentParser:
         )
         if command == "show":
             skill_command.add_argument("name")
+
+    doctor = subparsers.add_parser(
+        "doctor", help="diagnostica el entorno en modo de solo lectura"
+    )
+    doctor.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    doctor.add_argument(
+        "--providers-config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
+    )
+    doctor.add_argument(
+        "--skills-root", type=Path, default=ROOT / ".agents" / "skills"
+    )
+    doctor.add_argument(
+        "--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG
+    )
+    doctor.add_argument(
+        "--gemini-config", type=Path, default=DEFAULT_GEMINI_CONFIG
+    )
+    doctor.add_argument(
+        "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
+    )
+    doctor.add_argument("--gemini-executable", type=Path)
+    doctor.add_argument("--check-live", action="store_true")
     return parser
 
 
@@ -361,6 +384,8 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "doctor":
+        return _run_doctor(args)
     if args.command == "orchestrate-run":
         return _run_orchestrate(args)
     if args.command == "local-llm-run":
@@ -726,6 +751,22 @@ def _run_providers(args: argparse.Namespace) -> int:
         payload = [provider.to_dict() for provider in registry.catalog()]
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
+
+
+def _run_doctor(args: argparse.Namespace) -> int:
+    report: DoctorReport = run_doctor(
+        workspace_root=ROOT,
+        policy_config=args.config,
+        providers_config=args.providers_config,
+        skills_root=args.skills_root,
+        local_llm_config=args.local_llm_config,
+        gemini_config=args.gemini_config,
+        audit_ledger=args.audit_ledger,
+        check_live=args.check_live,
+        gemini_executable=args.gemini_executable,
+    )
+    print(json.dumps(report.to_dict(), indent=2, sort_keys=True))
+    return report.exit_code
 
 
 def _run_skills(args: argparse.Namespace) -> int:
