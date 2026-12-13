@@ -33,6 +33,7 @@ REQUIRED_PATHS = (
     "docs/gemini-cli-execution.md",
     "docs/local-execution.md",
     "docs/local-llm-execution.md",
+    "docs/operations.md",
     "docs/provider-adapters.md",
 )
 TEXT_SUFFIXES = {
