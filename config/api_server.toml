@@ -1,0 +1,17 @@
+[server]
+host = "127.0.0.1"
+port = 8765
+allow_private_tunnel = false
+wireguard_interface = ""
+enable_docs = false
+token_env = "AI_WORKSPACE_API_TOKEN"
+token_file = ".ai-workspace/api.token"
+
+[rate_limit]
+requests = 60
+window_seconds = 60
+
+[limits]
+max_remote_approval_ttl_seconds = 300
+max_search_limit = 20
+max_query_length = 200

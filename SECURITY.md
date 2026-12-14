@@ -35,6 +35,9 @@ prueba de regresión y una estrategia de rotación para cualquier secreto expues
   intento, timeout total y reintentos acotados;
 - backend LLM local limitado a `127.0.0.1`, `localhost` o `::1`, sin proxies,
   redirecciones ni credenciales, con revalidación HMAC y costo `$0.00`;
+- API interna Fail-Safe en loopback o interfaces privadas Tailscale/WireGuard,
+  con token de dispositivo, rate limiting, kill switch y aprobaciones anti-replay;
+- pipeline Push-to-Talk local sin persistencia de audio ni transcripciones;
 - automatizaciones y flujos de GitHub.
 
 No se aceptan credenciales reales en pruebas. Usa valores claramente ficticios y
@@ -60,3 +63,25 @@ por una conexión directa de loopback. Rechaza IPs LAN/públicas, URLs con
 credenciales, redirecciones y proxies ambientales. No envía cabecera de
 autorización; prompts, respuestas y errores crudos permanecen fuera de la CLI y
 de la bitácora v2.
+
+## Operación segura de API y voz
+
+Ejecuta `python -m ai_workspace.cli api-serve --dry-run` antes de
+`python -m ai_workspace.cli api-serve`. La API sólo puede escuchar en
+`127.0.0.1` o en una interfaz privada Tailscale/WireGuard verificada; debe fallar
+de forma cerrada ante `0.0.0.0`, IPs LAN/públicas o una configuración de túnel
+inválida. Mantén el rate limiting activo y usa el kill switch ante cualquier
+incidencia.
+
+El token de dispositivo reside en `.ai-workspace/api.token`, fuera de Git y con
+permisos mínimos del sistema operativo. No lo incluyas en comandos compartidos,
+logs ni diagnósticos. Si se expone, detén el servicio y rótalo. Las aprobaciones
+remotas tienen TTL máximo de 300 segundos, bloquean `main` y acciones
+destructivas, y registran cada nonce de forma atómica; una repetición se rechaza
+con `409 nonce_replayed`.
+
+Usa `python -m ai_workspace.cli voice-status` para comprobar dependencias y
+`python -m ai_workspace.cli voice-simulate` para validar el flujo sin conservar
+contenido. El audio y las transcripciones se procesan sólo en memoria y nunca
+deben escribirse en archivos, bitácoras, cachés o telemetría. Los intents de voz
+expuestos por la API permanecen limitados a operaciones de solo lectura.

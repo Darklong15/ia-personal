@@ -30,6 +30,47 @@ también es opcional: se instala por separado y su ejecutable debe ser detectabl
 por el adaptador. Ninguna de estas integraciones es necesaria para usar el
 núcleo ni debe añadir credenciales al repositorio.
 
+## Nodo central y voz local
+
+La API y la voz son extras opcionales; el núcleo conserva cero dependencias
+externas obligatorias. Instala sólo la capacidad necesaria:
+
+```bash
+python -m pip install -e ".[api]"
+python -m pip install -e ".[voice]"
+python -m pip install -e ".[api,voice]"
+```
+
+Antes de iniciar el nodo central, ejecuta la validación sin abrir sockets:
+
+```bash
+python -m ai_workspace.cli api-serve --dry-run
+python -m ai_workspace.cli api-serve
+```
+
+La regla Fail-Safe permite enlazar la API a `127.0.0.1` o a una interfaz
+privada verificada de Tailscale/WireGuard. No la enlaces a `0.0.0.0`, una IP LAN
+o una IP pública, ni publiques el puerto mediante redirecciones. Si se requiere
+acceso remoto, configura primero el túnel privado y repite `api-serve --dry-run`.
+
+El token de dispositivo se conserva en `.ai-workspace/api.token`, con permisos
+limitados al usuario del proceso. Ese archivo es local: nunca debe añadirse a
+Git, copiarse a la documentación ni mostrarse en salidas compartidas. Ante una
+posible exposición, detén la API, rota el token y revoca el anterior antes de
+reanudar el servicio. Usa el kill switch para detener nuevas solicitudes durante
+una incidencia.
+
+Comprueba el pipeline de voz antes de usar Push-to-Talk:
+
+```bash
+python -m ai_workspace.cli voice-status
+python -m ai_workspace.cli voice-simulate
+```
+
+Audio y transcripciones existen sólo en memoria durante el procesamiento: no
+actives volcados, registros crudos ni archivos temporales que los persistan. Los
+comandos de voz aceptados por la API se limitan a intents de solo lectura.
+
 ## Actualización segura
 
 El directorio `.ai-workspace/` contiene estado local y debe permanecer intacto
