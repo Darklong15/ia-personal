@@ -18,6 +18,10 @@ voice = [
     "faster-whisper>=1.1,<2",
     "piper-tts>=1.2,<2",
 ]
+voice-gpu = [
+    "qwen-tts>=0.1.1",
+    "soundfile>=0.13.0",
+]
 
 [project.scripts]
 ai-workspace = "ai_workspace.cli:main"

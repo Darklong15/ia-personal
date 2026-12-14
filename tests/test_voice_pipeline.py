@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+from dataclasses import replace
 from hashlib import sha256
-from io import BytesIO
+from io import BytesIO, StringIO
 import importlib.util
 import json
 import math
@@ -15,10 +17,12 @@ from unittest.mock import patch
 import wave
 
 from ai_workspace.execution_audit import ExecutionAuditLedger
+from ai_workspace.cli import main
 from ai_workspace.voice_pipeline import (
     FasterWhisperEngine,
     InMemoryVoiceAuditRecorder,
     PiperTtsEngine,
+    Qwen3TtsEngine,
     V2VoiceAuditRecorder,
     VoiceConfig,
     VoiceConfigurationError,
@@ -26,6 +30,7 @@ from ai_workspace.voice_pipeline import (
     VoicePipeline,
     VoicePipelineError,
     VoiceValidationError,
+    build_tts_engine,
     _decode_wav_to_16k_mono_float32,
 )
 
@@ -81,6 +86,16 @@ class VoiceConfigTests(unittest.TestCase):
         self.assertFalse(config.persist_transcript)
         self.assertEqual(5_000_000, config.max_audio_bytes)
         self.assertEqual(60_000, config.max_audio_duration_ms)
+        self.assertEqual("piper", config.tts_backend)
+        self.assertIsNotNone(config.qwen_tts)
+        self.assertEqual(
+            "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", config.qwen_tts.model
+        )
+        self.assertEqual("cuda:0", config.qwen_tts.device)
+        self.assertEqual("bfloat16", config.qwen_tts.dtype)
+        self.assertEqual("sdpa", config.qwen_tts.attn_implementation)
+        self.assertEqual("Spanish", config.qwen_tts.language)
+        self.assertEqual("jarvis_clasico", config.qwen_tts.profile)
 
     def test_config_fails_closed_for_unsafe_privacy_values(self) -> None:
         original = VOICE_CONFIG.read_text(encoding="utf-8")
@@ -245,6 +260,114 @@ class FasterWhisperEngineTests(unittest.TestCase):
             )
 
         self.assertNotIn(private_payload.decode("ascii"), str(raised.exception))
+
+
+class Qwen3TtsEngineTests(unittest.TestCase):
+    class FakeModel:
+        def __init__(self, *, fails: bool = False) -> None:
+            self.calls = []
+            self.fails = fails
+
+        def generate_voice_design(self, **kwargs):
+            self.calls.append(kwargs)
+            if self.fails:
+                raise RuntimeError("backend detail must remain private")
+            return ([-1.0, -0.25, 0.0, 0.25, 1.0], 24_000)
+
+    def test_synthesis_is_cached_mapped_and_entirely_in_memory(self) -> None:
+        fake_model = self.FakeModel()
+        loads = []
+
+        def fake_loader(model_name: str, **kwargs):
+            loads.append((model_name, kwargs))
+            return fake_model
+
+        engine = Qwen3TtsEngine(
+            "offline-model",
+            language="es",
+            instruct="perfil de prueba",
+            model_loader=fake_loader,
+        )
+        previous_directory = Path.cwd()
+        with tempfile.TemporaryDirectory() as directory:
+            work_directory = Path(directory)
+            before = set(work_directory.iterdir())
+            try:
+                os.chdir(work_directory)
+                first = engine.synthesize("mensaje uno")
+                second = engine.synthesize("mensaje dos")
+            finally:
+                os.chdir(previous_directory)
+            after = set(work_directory.iterdir())
+
+        self.assertEqual(before, after)
+        self.assertEqual(1, len(loads))
+        self.assertEqual("bfloat16", loads[0][1]["dtype"])
+        self.assertEqual(2, len(fake_model.calls))
+        self.assertEqual("Spanish", fake_model.calls[0]["language"])
+        for audio in (first, second):
+            self.assertEqual(b"RIFF", audio[:4])
+            self.assertEqual(b"WAVE", audio[8:12])
+            with wave.open(BytesIO(audio), "rb") as wav_file:
+                self.assertEqual(1, wav_file.getnchannels())
+                self.assertEqual(2, wav_file.getsampwidth())
+                self.assertEqual(24_000, wav_file.getframerate())
+
+    def test_injected_model_and_factory_need_no_optional_dependencies(self) -> None:
+        config = VoiceConfig.from_file(VOICE_CONFIG)
+        qwen_config = replace(config, tts_backend="qwen_tts")
+        fake_model = self.FakeModel()
+
+        engine = build_tts_engine(qwen_config, qwen_model=fake_model)
+
+        self.assertIsInstance(engine, Qwen3TtsEngine)
+        self.assertEqual(b"RIFF", engine.synthesize("mensaje")[:4])
+
+    def test_empty_missing_backend_and_model_failures_are_sanitized(self) -> None:
+        with self.assertRaisesRegex(
+            VoicePipelineError, "^Qwen3-TTS text must not be empty$"
+        ):
+            Qwen3TtsEngine(self.FakeModel()).synthesize("  ")
+
+        with patch.dict(sys.modules, {"torch": None, "qwen_tts": None}):
+            with self.assertRaisesRegex(
+                VoicePipelineError, "^Qwen3-TTS backend is unavailable$"
+            ):
+                Qwen3TtsEngine("unavailable-model").synthesize("mensaje")
+
+        private_text = "contenido privado irrepetible"
+        with self.assertRaisesRegex(
+            VoicePipelineError, "^Qwen3-TTS synthesis failed$"
+        ) as raised:
+            Qwen3TtsEngine(self.FakeModel(fails=True)).synthesize(private_text)
+        self.assertNotIn(private_text, str(raised.exception))
+        self.assertNotIn("backend detail", str(raised.exception))
+
+
+class VoiceStatusTests(unittest.TestCase):
+    def test_status_reports_backend_profile_and_passive_availability(self) -> None:
+        stream = StringIO()
+        with (
+            patch(
+                "ai_workspace.cli._optional_module_available",
+                side_effect=lambda name: name == "qwen_tts",
+            ),
+            patch("ai_workspace.cli._passive_cuda_available", return_value=False),
+            patch.object(
+                Qwen3TtsEngine,
+                "_load_model",
+                side_effect=AssertionError("status must not load the model"),
+            ),
+            redirect_stdout(stream),
+        ):
+            status = main(["voice-status", "--config", str(VOICE_CONFIG)])
+
+        payload = json.loads(stream.getvalue())
+        self.assertEqual(0, status)
+        self.assertEqual("piper", payload["tts_backend"])
+        self.assertEqual("jarvis_clasico", payload["tts_profile"])
+        self.assertIs(payload["availability"]["qwen_tts"], True)
+        self.assertIs(payload["availability"]["cuda"], False)
 
 
 if __name__ == "__main__":

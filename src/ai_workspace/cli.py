@@ -1027,8 +1027,12 @@ def _run_api_serve(args: argparse.Namespace) -> int:
 
 def _run_voice_status(args: argparse.Namespace) -> int:
     dependencies = {
-        "faster_whisper": find_spec("faster_whisper") is not None,
-        "piper": find_spec("piper") is not None,
+        "faster_whisper": _optional_module_available("faster_whisper"),
+        "piper": _optional_module_available("piper"),
+    }
+    availability = {
+        "qwen_tts": _optional_module_available("qwen_tts"),
+        "cuda": _passive_cuda_available(),
     }
     try:
         config = VoiceConfig.from_file(args.config)
@@ -1039,6 +1043,7 @@ def _run_voice_status(args: argparse.Namespace) -> int:
                     "valid": False,
                     "error": str(error),
                     "dependencies": dependencies,
+                    "availability": availability,
                 },
                 indent=2,
                 sort_keys=True,
@@ -1046,9 +1051,33 @@ def _run_voice_status(args: argparse.Namespace) -> int:
         )
         return 2
     payload = config.sanitized()
-    payload.update({"valid": True, "dependencies": dependencies})
+    payload.update(
+        {
+            "valid": True,
+            "dependencies": dependencies,
+            "availability": availability,
+        }
+    )
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
+
+
+def _optional_module_available(name: str) -> bool:
+    try:
+        return find_spec(name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+def _passive_cuda_available() -> bool:
+    if not _optional_module_available("torch"):
+        return False
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except (AttributeError, ImportError, RuntimeError):
+        return False
 
 
 def _run_voice_simulate(args: argparse.Namespace) -> int:

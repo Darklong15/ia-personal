@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
+import math
 from pathlib import Path
 import re
 import tomllib
-from typing import Protocol
+from typing import Callable, Protocol
 import wave
 
 from .execution_audit import AuditEvent, AuditExecution, AuditUsage, ExecutionAuditLedger
@@ -42,6 +43,25 @@ class VoicePipelineError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class QwenTtsConfig:
+    model: str
+    device: str
+    dtype: str
+    attn_implementation: str
+    language: str
+    profile: str
+    instruct: str
+
+    def __post_init__(self) -> None:
+        for name in self.__dataclass_fields__:
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise VoiceConfigurationError(
+                    f"voice.qwen_tts.{name} must be a non-empty string"
+                )
+
+
+@dataclass(frozen=True, slots=True)
 class VoiceConfig:
     version: str
     mode: str
@@ -56,17 +76,25 @@ class VoiceConfig:
     max_tts_chars: int
     persist_audio: bool
     persist_transcript: bool
+    qwen_tts: QwenTtsConfig | None = None
 
     def __post_init__(self) -> None:
         expected = {
             "version": "1.0",
             "mode": "push_to_talk",
             "stt_backend": "faster_whisper",
-            "tts_backend": "piper",
         }
         for name, value in expected.items():
             if getattr(self, name) != value:
                 raise VoiceConfigurationError(f"{name} must be {value!r}")
+        if self.tts_backend not in {"piper", "qwen_tts"}:
+            raise VoiceConfigurationError(
+                "tts_backend must be 'piper' or 'qwen_tts'"
+            )
+        if self.tts_backend == "qwen_tts" and self.qwen_tts is None:
+            raise VoiceConfigurationError(
+                "voice.qwen_tts is required for the qwen_tts backend"
+            )
         for name in ("language", "stt_model", "stt_device", "tts_device"):
             if not isinstance(getattr(self, name), str) or not getattr(self, name):
                 raise VoiceConfigurationError(f"{name} must be a non-empty string")
@@ -87,11 +115,34 @@ class VoiceConfig:
     def from_file(cls, path: str | Path) -> "VoiceConfig":
         with Path(path).open("rb") as stream:
             data = tomllib.load(stream)
+        voice_section = data.pop("voice", None)
+        qwen_tts = None
+        if voice_section is not None:
+            if not isinstance(voice_section, dict) or set(voice_section) != {
+                "qwen_tts"
+            }:
+                raise VoiceConfigurationError(
+                    "voice configuration section does not match schema"
+                )
+            qwen_data = voice_section["qwen_tts"]
+            if not isinstance(qwen_data, dict) or set(qwen_data) != set(
+                QwenTtsConfig.__dataclass_fields__
+            ):
+                raise VoiceConfigurationError(
+                    "voice.qwen_tts configuration does not match schema"
+                )
+            try:
+                qwen_tts = QwenTtsConfig(**qwen_data)
+            except TypeError as error:
+                raise VoiceConfigurationError(
+                    "voice.qwen_tts configuration has invalid fields"
+                ) from error
         expected_fields = set(cls.__dataclass_fields__)
+        expected_fields.remove("qwen_tts")
         if set(data) != expected_fields:
             raise VoiceConfigurationError("voice configuration fields do not match schema")
         try:
-            return cls(**data)
+            return cls(**data, qwen_tts=qwen_tts)
         except TypeError as error:
             raise VoiceConfigurationError("voice configuration has invalid fields") from error
 
@@ -105,6 +156,7 @@ class VoiceConfig:
             "stt_device": self.stt_device,
             "tts_backend": self.tts_backend,
             "tts_device": self.tts_device,
+            "tts_profile": self.qwen_tts.profile if self.qwen_tts else None,
             "limits": {
                 "max_audio_bytes": self.max_audio_bytes,
                 "max_audio_duration_ms": self.max_audio_duration_ms,
@@ -166,6 +218,152 @@ class PiperTtsEngine:
         with wave.open(output, "wb") as wav_file:
             self._voice.synthesize_wav(text, wav_file)
         return output.getvalue()
+
+
+class Qwen3TtsEngine:
+    """Optional Qwen3-TTS adapter that keeps model work behind synthesis."""
+
+    backend = "qwen_tts"
+    _LANGUAGES = {
+        "es": "Spanish",
+        "spanish": "Spanish",
+        "en": "English",
+        "english": "English",
+    }
+
+    def __init__(
+        self,
+        model: str | object = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign",
+        *,
+        device: str = "cuda:0",
+        dtype: str = "bfloat16",
+        attn_implementation: str = "sdpa",
+        language: str = "Spanish",
+        instruct: str = "",
+        profile: str = "",
+        model_instance: object | None = None,
+        model_loader: Callable[..., object] | None = None,
+    ) -> None:
+        if isinstance(model, str):
+            self.model_name = model
+            self._model = model_instance
+        else:
+            if model_instance is not None:
+                raise ValueError("provide only one injected model")
+            self.model_name = "injected"
+            self._model = model
+        self.device = device
+        self.dtype = dtype
+        self.attn_implementation = attn_implementation
+        self.language = language
+        self.instruct = instruct
+        self.profile = profile
+        self._model_loader = model_loader
+
+    def synthesize(
+        self,
+        text: str,
+        *,
+        language: str | None = None,
+        instruct: str | None = None,
+    ) -> bytes:
+        if not isinstance(text, str) or not text.strip():
+            raise VoicePipelineError("Qwen3-TTS text must not be empty")
+        try:
+            model = self._load_model()
+            generated = model.generate_voice_design(
+                text=text,
+                language=self._resolve_language(language or self.language),
+                instruct=self.instruct if instruct is None else instruct,
+            )
+            samples, sample_rate = self._unpack_audio(generated)
+            return _float_samples_to_pcm16_wav(samples, sample_rate)
+        except VoicePipelineError:
+            raise
+        except Exception:
+            raise VoicePipelineError("Qwen3-TTS synthesis failed") from None
+
+    def _load_model(self) -> object:
+        if self._model is not None:
+            return self._model
+        if self._model_loader is not None:
+            try:
+                self._model = self._model_loader(
+                    self.model_name,
+                    device_map=self.device,
+                    dtype=self.dtype,
+                    attn_implementation=self.attn_implementation,
+                )
+            except Exception:
+                raise VoicePipelineError(
+                    "Qwen3-TTS model could not be loaded"
+                ) from None
+            return self._model
+        try:
+            import torch
+            from qwen_tts import Qwen3TTSModel
+        except (ImportError, ModuleNotFoundError):
+            raise VoicePipelineError("Qwen3-TTS backend is unavailable") from None
+
+        resolved_dtype = getattr(torch, self.dtype, None)
+        if resolved_dtype is None:
+            raise VoicePipelineError("Qwen3-TTS dtype is unsupported")
+        try:
+            self._model = Qwen3TTSModel.from_pretrained(
+                self.model_name,
+                device_map=self.device,
+                dtype=resolved_dtype,
+                attn_implementation=self.attn_implementation,
+            )
+        except Exception:
+            raise VoicePipelineError("Qwen3-TTS model could not be loaded") from None
+        return self._model
+
+    @classmethod
+    def _resolve_language(cls, language: str) -> str:
+        normalized = language.strip()
+        return cls._LANGUAGES.get(normalized.casefold(), normalized)
+
+    @staticmethod
+    def _unpack_audio(generated: object) -> tuple[object, int]:
+        if not isinstance(generated, tuple) or len(generated) != 2:
+            raise VoicePipelineError("Qwen3-TTS returned invalid audio")
+        samples, sample_rate = generated
+        if type(sample_rate) is not int or sample_rate < 1:
+            raise VoicePipelineError("Qwen3-TTS returned invalid audio")
+        if isinstance(samples, (list, tuple)) and len(samples) == 1:
+            first = samples[0]
+            if not isinstance(first, (int, float)):
+                samples = first
+        return samples, sample_rate
+
+
+def build_tts_engine(
+    config: VoiceConfig,
+    *,
+    piper_model_path: str | Path | None = None,
+    qwen_model: object | None = None,
+    qwen_model_loader: Callable[..., object] | None = None,
+) -> TtsEngine:
+    """Resolve the configured TTS adapter without importing optional backends."""
+    if config.tts_backend == "piper":
+        if piper_model_path is None:
+            raise VoicePipelineError("Piper model path is required")
+        return PiperTtsEngine(piper_model_path)
+    if config.tts_backend == "qwen_tts" and config.qwen_tts is not None:
+        qwen = config.qwen_tts
+        return Qwen3TtsEngine(
+            qwen.model,
+            device=qwen.device,
+            dtype=qwen.dtype,
+            attn_implementation=qwen.attn_implementation,
+            language=qwen.language,
+            instruct=qwen.instruct,
+            profile=qwen.profile,
+            model_instance=qwen_model,
+            model_loader=qwen_model_loader,
+        )
+    raise VoicePipelineError("configured TTS backend is unavailable")
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,6 +625,44 @@ class VoicePipeline:
 
 def _hash_bytes(value: bytes) -> str:
     return sha256(value).hexdigest()
+
+
+def _float_samples_to_pcm16_wav(samples: object, sample_rate: int) -> bytes:
+    if hasattr(samples, "detach"):
+        samples = samples.detach()
+    if hasattr(samples, "cpu"):
+        samples = samples.cpu()
+    if hasattr(samples, "tolist"):
+        samples = samples.tolist()
+    if not isinstance(samples, (list, tuple)):
+        try:
+            samples = list(samples)
+        except TypeError:
+            raise VoicePipelineError("Qwen3-TTS returned invalid audio") from None
+    if len(samples) == 1 and isinstance(samples[0], (list, tuple)):
+        samples = samples[0]
+    if not samples:
+        raise VoicePipelineError("Qwen3-TTS returned invalid audio")
+
+    pcm = bytearray()
+    try:
+        for sample in samples:
+            value = float(sample)
+            if not math.isfinite(value):
+                raise ValueError
+            value = max(-1.0, min(1.0, value))
+            integer = -32_768 if value == -1.0 else round(value * 32_767)
+            pcm.extend(int(integer).to_bytes(2, "little", signed=True))
+    except (OverflowError, TypeError, ValueError):
+        raise VoicePipelineError("Qwen3-TTS returned invalid audio") from None
+
+    output = BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(bytes(pcm))
+    return output.getvalue()
 
 
 def _decode_wav_to_16k_mono_float32(audio_bytes: bytes):

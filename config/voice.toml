@@ -11,3 +11,12 @@ max_audio_duration_ms = 60_000
 max_tts_chars = 1000
 persist_audio = false
 persist_transcript = false
+
+[voice.qwen_tts]
+model = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+device = "cuda:0"
+dtype = "bfloat16"
+attn_implementation = "sdpa"
+language = "Spanish"
+profile = "jarvis_clasico"
+instruct = "Voz masculina de 35 años, timbre barítono claro y sofisticado, tono sereno, analítico y de absoluta confianza, ritmo ágil pero controlado, dicción muy limpia y pausas naturales, como un asistente inteligente de alta ingeniería."
