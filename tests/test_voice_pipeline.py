@@ -20,6 +20,7 @@ from ai_workspace.execution_audit import ExecutionAuditLedger
 from ai_workspace.cli import main
 from ai_workspace.voice_pipeline import (
     FasterWhisperEngine,
+    IDENTIDAD_V14,
     InMemoryVoiceAuditRecorder,
     PiperTtsEngine,
     Qwen3TtsEngine,
@@ -32,6 +33,7 @@ from ai_workspace.voice_pipeline import (
     VoiceValidationError,
     build_tts_engine,
     _decode_wav_to_16k_mono_float32,
+    process_v14_dsp,
 )
 
 
@@ -89,13 +91,21 @@ class VoiceConfigTests(unittest.TestCase):
         self.assertEqual("piper", config.tts_backend)
         self.assertIsNotNone(config.qwen_tts)
         self.assertEqual(
-            "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", config.qwen_tts.model
+            "v14_fusion_equilibrada", config.qwen_tts.profile
         )
         self.assertEqual("cuda:0", config.qwen_tts.device)
         self.assertEqual("bfloat16", config.qwen_tts.dtype)
         self.assertEqual("sdpa", config.qwen_tts.attn_implementation)
         self.assertEqual("Spanish", config.qwen_tts.language)
-        self.assertEqual("jarvis_clasico", config.qwen_tts.profile)
+        self.assertEqual("voice_clone", config.qwen_tts.selected.mode)
+        self.assertEqual(IDENTIDAD_V14, config.qwen_tts.selected.instruct)
+        self.assertEqual(
+            "voice_design", config.qwen_tts.profiles["jarvis_clasico"].mode
+        )
+        self.assertIsNotNone(config.dsp)
+        self.assertTrue(config.dsp.enabled)
+        self.assertEqual("1.0.0", config.dsp.version)
+        self.assertEqual(-2.0, config.dsp.peak_ceiling_dbfs)
 
     def test_config_fails_closed_for_unsafe_privacy_values(self) -> None:
         original = VOICE_CONFIG.read_text(encoding="utf-8")
@@ -103,6 +113,8 @@ class VoiceConfigTests(unittest.TestCase):
             ("persist_audio = false", "persist_audio = true"),
             ("persist_transcript = false", "persist_transcript = true"),
             ('mode = "push_to_talk"', 'mode = "continuous"'),
+            ('mode = "voice_clone"', 'mode = "invalid_mode"'),
+            ('version = "1.0.0"', 'version = "1.0.1"'),
         )
         for old, new in cases:
             with self.subTest(setting=new), tempfile.TemporaryDirectory() as directory:
@@ -315,13 +327,108 @@ class Qwen3TtsEngineTests(unittest.TestCase):
 
     def test_injected_model_and_factory_need_no_optional_dependencies(self) -> None:
         config = VoiceConfig.from_file(VOICE_CONFIG)
-        qwen_config = replace(config, tts_backend="qwen_tts")
+        qwen_config = replace(
+            config,
+            tts_backend="qwen_tts",
+            qwen_tts=replace(config.qwen_tts, profile="jarvis_clasico"),
+            dsp=replace(config.dsp, enabled=False),
+        )
         fake_model = self.FakeModel()
 
         engine = build_tts_engine(qwen_config, qwen_model=fake_model)
 
         self.assertIsInstance(engine, Qwen3TtsEngine)
         self.assertEqual(b"RIFF", engine.synthesize("mensaje")[:4])
+
+    def test_public_style_override_keeps_voice_design_compatible(self) -> None:
+        fake_model = self.FakeModel()
+        engine = Qwen3TtsEngine(
+            fake_model,
+            instruct="default style",
+            mode="voice_design",
+        )
+
+        engine.synthesize("mensaje", style="per-call style")
+
+        self.assertEqual("per-call style", fake_model.calls[0]["instruct"])
+
+    def test_voice_clone_prompt_is_verified_and_cached(self) -> None:
+        class FakeCloneModel:
+            def __init__(self) -> None:
+                self.prompt_calls = []
+                self.generate_calls = []
+
+            def create_voice_clone_prompt(self, **kwargs):
+                self.prompt_calls.append(kwargs)
+                return "cached-clone-prompt"
+
+            def generate_voice_clone(self, **kwargs):
+                self.generate_calls.append(kwargs)
+                return ([0.0, 0.1, -0.1], 24_000)
+
+        reference_audio = make_wav()
+        with tempfile.TemporaryDirectory() as directory:
+            reference_path = Path(directory) / "reference.wav"
+            reference_path.write_bytes(reference_audio)
+            model = FakeCloneModel()
+            engine = Qwen3TtsEngine(
+                model,
+                mode="voice_clone",
+                ref_audio_path=reference_path,
+                ref_audio_sha256=sha256(reference_audio).hexdigest(),
+                ref_text="texto de referencia de prueba",
+            )
+
+            first = engine.synthesize("mensaje uno")
+            second = engine.synthesize("mensaje dos")
+
+        self.assertEqual(1, len(model.prompt_calls))
+        self.assertIs(model.prompt_calls[0]["x_vector_only_mode"], False)
+        self.assertEqual(2, len(model.generate_calls))
+        self.assertEqual(
+            "cached-clone-prompt",
+            model.generate_calls[0]["voice_clone_prompt"],
+        )
+        self.assertEqual(b"RIFF", first[:4])
+        self.assertEqual(b"RIFF", second[:4])
+
+        with self.assertRaisesRegex(
+            VoicePipelineError,
+            "^Qwen3-TTS style overrides require voice_design mode$",
+        ):
+            engine.synthesize("mensaje", style="unsupported clone override")
+
+    def test_voice_clone_fails_closed_for_missing_or_changed_reference(self) -> None:
+        class FakeCloneModel:
+            def create_voice_clone_prompt(self, **kwargs):
+                raise AssertionError("must fail before model receives reference")
+
+            def generate_voice_clone(self, **kwargs):
+                raise AssertionError("must fail before synthesis")
+
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "missing.wav"
+            engine = Qwen3TtsEngine(
+                FakeCloneModel(), mode="voice_clone", ref_audio_path=missing
+            )
+            with self.assertRaisesRegex(
+                VoicePipelineError, "^Qwen3-TTS reference audio is unavailable$"
+            ):
+                engine.synthesize("mensaje")
+
+            reference = Path(directory) / "reference.wav"
+            reference.write_bytes(make_wav())
+            engine = Qwen3TtsEngine(
+                FakeCloneModel(),
+                mode="voice_clone",
+                ref_audio_path=reference,
+                ref_audio_sha256="0" * 64,
+            )
+            with self.assertRaisesRegex(
+                VoicePipelineError,
+                "^Qwen3-TTS reference audio integrity check failed$",
+            ):
+                engine.synthesize("mensaje")
 
     def test_empty_missing_backend_and_model_failures_are_sanitized(self) -> None:
         with self.assertRaisesRegex(
@@ -342,6 +449,43 @@ class Qwen3TtsEngineTests(unittest.TestCase):
             Qwen3TtsEngine(self.FakeModel(fails=True)).synthesize(private_text)
         self.assertNotIn(private_text, str(raised.exception))
         self.assertNotIn("backend detail", str(raised.exception))
+
+
+class VoiceDspTests(unittest.TestCase):
+    @unittest.skipUnless(NUMPY_AVAILABLE, "numpy is not installed")
+    def test_v14_dsp_is_in_memory_mono_pcm16_and_preserves_sample_rate(self) -> None:
+        config = VoiceConfig.from_file(VOICE_CONFIG).dsp
+        source = make_wav(sample_rate=22_050, channels=2)
+        previous_directory = Path.cwd()
+        with tempfile.TemporaryDirectory() as directory:
+            work_directory = Path(directory)
+            before = set(work_directory.iterdir())
+            try:
+                os.chdir(work_directory)
+                output = process_v14_dsp(source, config)
+            finally:
+                os.chdir(previous_directory)
+            after = set(work_directory.iterdir())
+
+        self.assertEqual(before, after)
+        with wave.open(BytesIO(output), "rb") as wav_file:
+            self.assertEqual(1, wav_file.getnchannels())
+            self.assertEqual(2, wav_file.getsampwidth())
+            self.assertEqual(22_050, wav_file.getframerate())
+            frames = wav_file.readframes(wav_file.getnframes())
+        samples = struct.unpack("<" + "h" * (len(frames) // 2), frames)
+        ceiling = round(32_767 * math.pow(10.0, -2.0 / 20.0))
+        self.assertLessEqual(max(abs(sample) for sample in samples), ceiling + 1)
+
+    def test_v14_dsp_rejects_invalid_input_and_missing_numpy_cleanly(self) -> None:
+        config = VoiceConfig.from_file(VOICE_CONFIG).dsp
+        with self.assertRaisesRegex(
+            VoicePipelineError, "^DSP input must be a valid PCM16 WAV$"
+        ):
+            process_v14_dsp(b"not-a-wav", config)
+        with patch.dict(sys.modules, {"numpy": None}):
+            with self.assertRaises(VoiceDependencyError):
+                process_v14_dsp(make_wav(), config)
 
 
 class VoiceStatusTests(unittest.TestCase):
@@ -365,9 +509,23 @@ class VoiceStatusTests(unittest.TestCase):
         payload = json.loads(stream.getvalue())
         self.assertEqual(0, status)
         self.assertEqual("piper", payload["tts_backend"])
-        self.assertEqual("jarvis_clasico", payload["tts_profile"])
+        self.assertEqual("v14_fusion_equilibrada", payload["tts_profile"])
+        self.assertEqual("voice_clone", payload["tts_mode"])
+        self.assertEqual("1.0.0", payload["dsp_version"])
         self.assertIs(payload["availability"]["qwen_tts"], True)
+        self.assertIs(payload["availability"]["dsp_numpy"], False)
         self.assertIs(payload["availability"]["cuda"], False)
+
+    def test_voice_simulate_remains_memory_only(self) -> None:
+        stream = StringIO()
+        with redirect_stdout(stream):
+            status = main(["voice-simulate", "--config", str(VOICE_CONFIG)])
+
+        payload = json.loads(stream.getvalue())
+        self.assertEqual(0, status)
+        self.assertTrue(payload["simulated"])
+        self.assertEqual("memory_only", payload["storage"])
+        self.assertEqual(2, len(payload["audit_events"]))
 
 
 if __name__ == "__main__":

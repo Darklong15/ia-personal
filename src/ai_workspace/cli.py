@@ -1032,6 +1032,7 @@ def _run_voice_status(args: argparse.Namespace) -> int:
     }
     availability = {
         "qwen_tts": _optional_module_available("qwen_tts"),
+        "dsp_numpy": _optional_module_available("numpy"),
         "cuda": _passive_cuda_available(),
     }
     try:

@@ -24,6 +24,43 @@ VOICE_EVENT_TYPES = (
 _SECRET_PATTERN = re.compile(
     r"(?i)\b(?:api[_-]?key|token|password|secret)\b\s*[:=]\s*\S+"
 )
+IDENTIDAD_V14 = (
+    "An exceptionally pleasant and sophisticated "
+    "young adult male voice around 23 years old. "
+    "A clean, natural medium-light tenor with "
+    "smooth, gently rounded and luminous resonance. "
+    "Speaking authentic neutral Latin American "
+    "Mexican Spanish with relaxed natural pronunciation, "
+    "strictly no Castilian accent. "
+    "A balanced combination of an advanced futuristic "
+    "AI assistant and a warm, intelligent personal "
+    "companion. "
+    "Intelligent, precise, elegant, friendly, "
+    "approachable and quietly confident. "
+    "A subtle natural smile in the voice, "
+    "with genuine curiosity and positive energy. "
+    "Precise and effortless articulation, "
+    "soft consonants, rounded vowels and "
+    "clean comfortable s-sounds. "
+    "Smooth conversational pacing around "
+    "145 words per minute. "
+    "Natural melodic variation, engaging intonation "
+    "and subtle emphasis on important words. "
+    "A youthful and sophisticated futuristic presence "
+    "without sounding artificial or robotic. "
+    "Communicate intelligence through clarity, "
+    "precision and confidence rather than deep pitch. "
+    "Maintain a comfortable and consistent vocal "
+    "identity suitable for extended conversations. "
+    "Energetic without being exhausting. "
+    "Elegant without being excessively formal. "
+    "Friendly without sounding childish. "
+    "Confident without sounding intimidating. "
+    "Avoid deep bass, heavy baritone, mature vocal "
+    "texture, vocal fry, nasal harshness, excessive "
+    "breathiness, metallic effects, theatrical acting "
+    "and commercial announcer delivery."
+)
 
 
 class VoiceConfigurationError(ValueError):
@@ -43,22 +80,103 @@ class VoicePipelineError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
-class QwenTtsConfig:
+class QwenVoiceProfile:
     model: str
+    mode: str
+    instruct: str
+    ref_audio_path: str
+    ref_audio_sha256: str
+    ref_text_path: str
+    ref_text: str
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.model, str) or not self.model.strip():
+            raise VoiceConfigurationError("voice profile model must be non-empty")
+        if self.mode not in {"voice_design", "voice_clone"}:
+            raise VoiceConfigurationError(
+                "voice profile mode must be 'voice_design' or 'voice_clone'"
+            )
+        for name in (
+            "instruct",
+            "ref_audio_path",
+            "ref_audio_sha256",
+            "ref_text_path",
+            "ref_text",
+        ):
+            if not isinstance(getattr(self, name), str):
+                raise VoiceConfigurationError(f"voice profile {name} must be a string")
+        if self.ref_audio_sha256 and not re.fullmatch(
+            r"[0-9a-fA-F]{64}", self.ref_audio_sha256
+        ):
+            raise VoiceConfigurationError("ref_audio_sha256 must be a SHA-256 hex digest")
+        if self.mode == "voice_design" and not self.instruct.strip():
+            raise VoiceConfigurationError("voice_design requires instruct")
+        if self.mode == "voice_clone" and not self.ref_audio_path.strip():
+            raise VoiceConfigurationError("voice_clone requires ref_audio_path")
+
+
+@dataclass(frozen=True, slots=True)
+class QwenTtsConfig:
     device: str
     dtype: str
     attn_implementation: str
     language: str
     profile: str
-    instruct: str
+    profiles: dict[str, QwenVoiceProfile]
 
     def __post_init__(self) -> None:
-        for name in self.__dataclass_fields__:
+        for name in ("device", "dtype", "attn_implementation", "language", "profile"):
             value = getattr(self, name)
             if not isinstance(value, str) or not value.strip():
                 raise VoiceConfigurationError(
                     f"voice.qwen_tts.{name} must be a non-empty string"
                 )
+        if not isinstance(self.profiles, dict) or not self.profiles:
+            raise VoiceConfigurationError("voice.qwen_tts.profiles must not be empty")
+        if self.profile not in self.profiles:
+            raise VoiceConfigurationError("configured voice profile is undefined")
+
+    @property
+    def selected(self) -> QwenVoiceProfile:
+        return self.profiles[self.profile]
+
+
+@dataclass(frozen=True, slots=True)
+class VoiceDspConfig:
+    enabled: bool
+    version: str
+    dc_offset_removal: bool
+    reflective_padding_ms: float
+    eq_frequencies_hz: tuple[int, ...]
+    eq_gains_db: tuple[float, ...]
+    threshold_dbfs: float
+    ratio: float
+    attack_ms: float
+    release_ms: float
+    target_rms_dbfs: float
+    maximum_gain_db: float
+    peak_ceiling_dbfs: float
+
+    def __post_init__(self) -> None:
+        exact = {
+            "version": "1.0.0",
+            "dc_offset_removal": True,
+            "reflective_padding_ms": 100.0,
+            "eq_frequencies_hz": (0, 75, 130, 260, 500, 1500, 3200, 6500, 9500, 12000),
+            "eq_gains_db": (-26.5, -8.5, -2.0, -0.5, -0.5, 1.25, 1.6, -1.25, 0.25, 0.25),
+            "threshold_dbfs": -20.0,
+            "ratio": 1.5,
+            "attack_ms": 20.0,
+            "release_ms": 150.0,
+            "target_rms_dbfs": -19.0,
+            "maximum_gain_db": 6.0,
+            "peak_ceiling_dbfs": -2.0,
+        }
+        if type(self.enabled) is not bool:
+            raise VoiceConfigurationError("voice.dsp.enabled must be boolean")
+        for name, value in exact.items():
+            if getattr(self, name) != value:
+                raise VoiceConfigurationError(f"voice.dsp.{name} must match V14 v1.0.0")
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +195,7 @@ class VoiceConfig:
     persist_audio: bool
     persist_transcript: bool
     qwen_tts: QwenTtsConfig | None = None
+    dsp: VoiceDspConfig | None = None
 
     def __post_init__(self) -> None:
         expected = {
@@ -117,9 +236,11 @@ class VoiceConfig:
             data = tomllib.load(stream)
         voice_section = data.pop("voice", None)
         qwen_tts = None
+        dsp = None
         if voice_section is not None:
             if not isinstance(voice_section, dict) or set(voice_section) != {
-                "qwen_tts"
+                "qwen_tts",
+                "dsp",
             }:
                 raise VoiceConfigurationError(
                     "voice configuration section does not match schema"
@@ -132,17 +253,46 @@ class VoiceConfig:
                     "voice.qwen_tts configuration does not match schema"
                 )
             try:
-                qwen_tts = QwenTtsConfig(**qwen_data)
+                profiles_data = qwen_data["profiles"]
+                if not isinstance(profiles_data, dict):
+                    raise TypeError
+                profiles = {
+                    name: QwenVoiceProfile(**profile_data)
+                    for name, profile_data in profiles_data.items()
+                }
+                qwen_tts = QwenTtsConfig(**(qwen_data | {"profiles": profiles}))
             except TypeError as error:
                 raise VoiceConfigurationError(
                     "voice.qwen_tts configuration has invalid fields"
                 ) from error
+            dsp_data = voice_section["dsp"]
+            if not isinstance(dsp_data, dict) or set(dsp_data) != set(
+                VoiceDspConfig.__dataclass_fields__
+            ):
+                raise VoiceConfigurationError(
+                    "voice.dsp configuration does not match schema"
+                )
+            try:
+                dsp = VoiceDspConfig(
+                    **(
+                        dsp_data
+                        | {
+                            "eq_frequencies_hz": tuple(dsp_data["eq_frequencies_hz"]),
+                            "eq_gains_db": tuple(dsp_data["eq_gains_db"]),
+                        }
+                    )
+                )
+            except (KeyError, TypeError) as error:
+                raise VoiceConfigurationError(
+                    "voice.dsp configuration has invalid fields"
+                ) from error
         expected_fields = set(cls.__dataclass_fields__)
         expected_fields.remove("qwen_tts")
+        expected_fields.remove("dsp")
         if set(data) != expected_fields:
             raise VoiceConfigurationError("voice configuration fields do not match schema")
         try:
-            return cls(**data, qwen_tts=qwen_tts)
+            return cls(**data, qwen_tts=qwen_tts, dsp=dsp)
         except TypeError as error:
             raise VoiceConfigurationError("voice configuration has invalid fields") from error
 
@@ -157,6 +307,9 @@ class VoiceConfig:
             "tts_backend": self.tts_backend,
             "tts_device": self.tts_device,
             "tts_profile": self.qwen_tts.profile if self.qwen_tts else None,
+            "tts_mode": self.qwen_tts.selected.mode if self.qwen_tts else None,
+            "dsp_enabled": self.dsp.enabled if self.dsp else False,
+            "dsp_version": self.dsp.version if self.dsp else None,
             "limits": {
                 "max_audio_bytes": self.max_audio_bytes,
                 "max_audio_duration_ms": self.max_audio_duration_ms,
@@ -241,6 +394,12 @@ class Qwen3TtsEngine:
         language: str = "Spanish",
         instruct: str = "",
         profile: str = "",
+        mode: str = "voice_design",
+        ref_audio_path: str | Path = "",
+        ref_audio_sha256: str = "",
+        ref_text_path: str | Path = "",
+        ref_text: str = "",
+        dsp: VoiceDspConfig | None = None,
         model_instance: object | None = None,
         model_loader: Callable[..., object] | None = None,
     ) -> None:
@@ -258,7 +417,16 @@ class Qwen3TtsEngine:
         self.language = language
         self.instruct = instruct
         self.profile = profile
+        if mode not in {"voice_design", "voice_clone"}:
+            raise VoiceConfigurationError("unsupported Qwen3-TTS mode")
+        self.mode = mode
+        self.ref_audio_path = Path(ref_audio_path) if ref_audio_path else None
+        self.ref_audio_sha256 = ref_audio_sha256.lower()
+        self.ref_text_path = Path(ref_text_path) if ref_text_path else None
+        self.ref_text = ref_text
+        self.dsp = dsp
         self._model_loader = model_loader
+        self._clone_prompt: object | None = None
 
     def synthesize(
         self,
@@ -266,22 +434,76 @@ class Qwen3TtsEngine:
         *,
         language: str | None = None,
         instruct: str | None = None,
+        style: str | None = None,
     ) -> bytes:
         if not isinstance(text, str) or not text.strip():
             raise VoicePipelineError("Qwen3-TTS text must not be empty")
         try:
             model = self._load_model()
-            generated = model.generate_voice_design(
-                text=text,
-                language=self._resolve_language(language or self.language),
-                instruct=self.instruct if instruct is None else instruct,
-            )
+            resolved_language = self._resolve_language(language or self.language)
+            resolved_style = self.instruct if instruct is None else instruct
+            if style is not None:
+                resolved_style = style
+            if self.mode == "voice_clone":
+                if instruct is not None or style is not None:
+                    raise VoicePipelineError(
+                        "Qwen3-TTS style overrides require voice_design mode"
+                    )
+                generated = model.generate_voice_clone(
+                    text=text,
+                    language=resolved_language,
+                    voice_clone_prompt=self._get_clone_prompt(model),
+                )
+            else:
+                generated = model.generate_voice_design(
+                    text=text,
+                    language=resolved_language,
+                    instruct=resolved_style,
+                )
             samples, sample_rate = self._unpack_audio(generated)
-            return _float_samples_to_pcm16_wav(samples, sample_rate)
+            audio = _float_samples_to_pcm16_wav(samples, sample_rate)
+            if self.dsp is not None and self.dsp.enabled:
+                audio = process_v14_dsp(audio, self.dsp)
+            return audio
         except VoicePipelineError:
             raise
         except Exception:
             raise VoicePipelineError("Qwen3-TTS synthesis failed") from None
+
+    def _get_clone_prompt(self, model: object) -> object:
+        if self._clone_prompt is not None:
+            return self._clone_prompt
+        if self.ref_audio_path is None or not self.ref_audio_path.is_file():
+            raise VoicePipelineError("Qwen3-TTS reference audio is unavailable")
+        try:
+            audio_hash = sha256(self.ref_audio_path.read_bytes()).hexdigest()
+        except OSError:
+            raise VoicePipelineError(
+                "Qwen3-TTS reference audio is unavailable"
+            ) from None
+        if self.ref_audio_sha256 and audio_hash != self.ref_audio_sha256:
+            raise VoicePipelineError("Qwen3-TTS reference audio integrity check failed")
+        reference_text = self.ref_text
+        if self.ref_text_path is not None:
+            if reference_text:
+                raise VoicePipelineError("Qwen3-TTS reference text is ambiguous")
+            try:
+                reference_text = self.ref_text_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                raise VoicePipelineError(
+                    "Qwen3-TTS reference text is unavailable"
+                ) from None
+        try:
+            self._clone_prompt = model.create_voice_clone_prompt(
+                ref_audio=str(self.ref_audio_path),
+                ref_text=reference_text or None,
+                x_vector_only_mode=not bool(reference_text),
+            )
+        except Exception:
+            raise VoicePipelineError(
+                "Qwen3-TTS clone prompt could not be created"
+            ) from None
+        return self._clone_prompt
 
     def _load_model(self) -> object:
         if self._model is not None:
@@ -352,14 +574,21 @@ def build_tts_engine(
         return PiperTtsEngine(piper_model_path)
     if config.tts_backend == "qwen_tts" and config.qwen_tts is not None:
         qwen = config.qwen_tts
+        selected = qwen.selected
         return Qwen3TtsEngine(
-            qwen.model,
+            selected.model,
             device=qwen.device,
             dtype=qwen.dtype,
             attn_implementation=qwen.attn_implementation,
             language=qwen.language,
-            instruct=qwen.instruct,
+            instruct=selected.instruct,
             profile=qwen.profile,
+            mode=selected.mode,
+            ref_audio_path=selected.ref_audio_path,
+            ref_audio_sha256=selected.ref_audio_sha256,
+            ref_text_path=selected.ref_text_path,
+            ref_text=selected.ref_text,
+            dsp=config.dsp,
             model_instance=qwen_model,
             model_loader=qwen_model_loader,
         )
@@ -662,6 +891,93 @@ def _float_samples_to_pcm16_wav(samples: object, sample_rate: int) -> bytes:
         wav_file.setsampwidth(2)
         wav_file.setframerate(sample_rate)
         wav_file.writeframes(bytes(pcm))
+    return output.getvalue()
+
+
+def process_v14_dsp(audio_bytes: bytes, config: VoiceDspConfig) -> bytes:
+    """Apply the fixed V14 DSP v1.0.0 chain entirely in memory."""
+    if not isinstance(audio_bytes, bytes) or not audio_bytes:
+        raise VoicePipelineError("DSP input must be a non-empty PCM16 WAV")
+    try:
+        with wave.open(BytesIO(audio_bytes), "rb") as wav_file:
+            channels = wav_file.getnchannels()
+            sample_width = wav_file.getsampwidth()
+            sample_rate = wav_file.getframerate()
+            compression = wav_file.getcomptype()
+            frame_count = wav_file.getnframes()
+            raw_samples = wav_file.readframes(frame_count)
+        if (
+            compression != "NONE"
+            or sample_width != 2
+            or channels < 1
+            or sample_rate < 1
+            or frame_count < 1
+            or len(raw_samples) != frame_count * channels * sample_width
+        ):
+            raise ValueError
+    except (EOFError, OSError, TypeError, ValueError, wave.Error):
+        raise VoicePipelineError("DSP input must be a valid PCM16 WAV") from None
+
+    try:
+        import numpy as np
+    except ImportError as error:
+        raise VoiceDependencyError(
+            "numpy is unavailable; install a voice extra"
+        ) from error
+
+    samples = np.frombuffer(raw_samples, dtype="<i2").astype(np.float64)
+    samples = samples.reshape(-1, channels).mean(axis=1) / 32768.0
+    samples -= float(samples.mean())
+    padding = max(1, round(sample_rate * config.reflective_padding_ms / 1000.0))
+    padded = np.pad(samples, (padding, padding), mode="reflect")
+
+    spectrum = np.fft.rfft(padded)
+    bins = np.fft.rfftfreq(len(padded), d=1.0 / sample_rate)
+    gains_db = np.interp(
+        bins,
+        np.asarray(config.eq_frequencies_hz, dtype=np.float64),
+        np.asarray(config.eq_gains_db, dtype=np.float64),
+    )
+    padded = np.fft.irfft(spectrum * np.power(10.0, gains_db / 20.0), len(padded))
+
+    attack = math.exp(-1.0 / (sample_rate * config.attack_ms / 1000.0))
+    release = math.exp(-1.0 / (sample_rate * config.release_ms / 1000.0))
+    envelope = 0.0
+    compressed = np.empty_like(padded)
+    for index, sample in enumerate(padded):
+        level = abs(float(sample))
+        coefficient = attack if level > envelope else release
+        envelope = coefficient * envelope + (1.0 - coefficient) * level
+        envelope_db = 20.0 * math.log10(max(envelope, 1e-12))
+        gain_db = 0.0
+        if envelope_db > config.threshold_dbfs:
+            compressed_db = config.threshold_dbfs + (
+                envelope_db - config.threshold_dbfs
+            ) / config.ratio
+            gain_db = compressed_db - envelope_db
+        compressed[index] = sample * math.pow(10.0, gain_db / 20.0)
+
+    processed = compressed[padding:-padding]
+    rms = float(np.sqrt(np.mean(np.square(processed))))
+    if rms > 0.0:
+        current_rms_dbfs = 20.0 * math.log10(rms)
+        rms_gain_db = min(
+            config.target_rms_dbfs - current_rms_dbfs,
+            config.maximum_gain_db,
+        )
+        processed *= math.pow(10.0, rms_gain_db / 20.0)
+    peak = float(np.max(np.abs(processed)))
+    ceiling = math.pow(10.0, config.peak_ceiling_dbfs / 20.0)
+    if peak > ceiling:
+        processed *= ceiling / peak
+
+    pcm = np.rint(np.clip(processed, -1.0, 1.0) * 32767.0).astype("<i2")
+    output = BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate)
+        wav_file.writeframes(pcm.tobytes())
     return output.getvalue()
 
 

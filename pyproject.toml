@@ -16,9 +16,11 @@ api = [
 ]
 voice = [
     "faster-whisper>=1.1,<2",
+    "numpy>=1.26,<3",
     "piper-tts>=1.2,<2",
 ]
 voice-gpu = [
+    "numpy>=1.26,<3",
     "qwen-tts>=0.1.1",
     "soundfile>=0.13.0",
 ]
