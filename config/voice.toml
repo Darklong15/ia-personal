@@ -22,7 +22,7 @@ profile = "v14_fusion_equilibrada"
 [voice.qwen_tts.profiles.jarvis_clasico]
 model = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 mode = "voice_design"
-instruct = "Voz masculina de 35 a�os, timbre bar�tono claro y sofisticado, tono sereno, anal�tico y de absoluta confianza, ritmo �gil pero controlado, dicci�n muy limpia y pausas naturales, como un asistente inteligente de alta ingenier�a."
+instruct = "Voz masculina de 35 años, timbre barítono claro y sofisticado, tono sereno, analítico y de absoluta confianza, ritmo ágil pero controlado, dicción muy limpia y pausas naturales, como un asistente inteligente de alta ingeniería."
 ref_audio_path = ""
 ref_audio_sha256 = ""
 ref_text_path = ""
