@@ -101,6 +101,7 @@ from .skill_registry import (
     SkillRegistryError,
     SkillValidationIssue,
 )
+from .face_simulator import FaceSimulatorConfig, FaceSimulatorError, FaceSimulatorServer
 from .voice_emotion import (
     EMOTION_CATALOG,
     EMOTION_CONTRACT_VERSION,
@@ -195,6 +196,9 @@ __all__ = [
     "SkillRegistry",
     "SkillRegistryError",
     "SkillValidationIssue",
+    "FaceSimulatorConfig",
+    "FaceSimulatorError",
+    "FaceSimulatorServer",
     "EMOTION_CATALOG",
     "EMOTION_CONTRACT_VERSION",
     "EMOTION_PRESETS",

@@ -77,6 +77,13 @@ from .provider_adapters import (
 from .provider_registry import ProviderConfigError, ProviderRegistry
 from .sanitized_cache import SanitizedCache, SanitizedCacheError
 from .skill_registry import SkillRegistry, SkillRegistryError
+from .face_simulator import (
+    DEFAULT_FACE_HOST,
+    DEFAULT_FACE_PORT,
+    FaceSimulatorConfig,
+    FaceSimulatorError,
+    FaceSimulatorServer,
+)
 from .voice_emotion import (
     EMOTION_CATALOG,
     EMOTION_CONTRACT_VERSION,
@@ -440,6 +447,16 @@ def build_parser() -> argparse.ArgumentParser:
         "voice-simulate", help="simula STT y TTS en memoria sin dependencias"
     )
     voice_simulate.add_argument("--config", type=Path, default=DEFAULT_VOICE_CONFIG)
+
+    face_simulate = subparsers.add_parser(
+        "face-simulate", help="simula ojos digitales en una pantalla local de 240 x 240"
+    )
+    face_simulate.add_argument("--host", default=DEFAULT_FACE_HOST)
+    face_simulate.add_argument("--port", default=DEFAULT_FACE_PORT)
+    face_simulate.add_argument("--state", default="idle")
+    face_simulate.add_argument("--emotion", default="neutral")
+    face_simulate.add_argument("--dry-run", action="store_true")
+    face_simulate.add_argument("--no-browser", action="store_true")
     return parser
 
 
@@ -508,6 +525,8 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "face-simulate":
+        return _run_face_simulate(args)
     if args.command == "voice-status":
         return _run_voice_status(args)
     if args.command == "voice-expression":
@@ -1085,6 +1104,47 @@ def _run_voice_status(args: argparse.Namespace) -> int:
         }
     )
     print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _open_face_browser(url: str) -> None:
+    import webbrowser
+
+    try:
+        webbrowser.open(url)
+    except (OSError, webbrowser.Error):
+        # The CLI already printed the URL for manual use.
+        pass
+
+
+def _run_face_simulate(args: argparse.Namespace) -> int:
+    try:
+        try:
+            port = int(args.port)
+        except ValueError:
+            raise FaceSimulatorError("port must be an integer") from None
+        config = FaceSimulatorConfig(
+            host=args.host,
+            port=port,
+            expression=create_expression_state(
+                operational_state=args.state, emotion=args.emotion
+            ),
+        )
+        if args.dry_run:
+            print(json.dumps(config.to_dict(), indent=2, sort_keys=True))
+            return 0
+        with FaceSimulatorServer(config) as server:
+            print(json.dumps({"url": server.url}), flush=True)
+            if not args.no_browser:
+                from threading import Thread
+
+                Thread(target=_open_face_browser, args=(server.url,), daemon=True).start()
+            server.serve_forever()
+    except (FaceSimulatorError, VoiceEmotionContractError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    except KeyboardInterrupt:
+        pass
     return 0
 
 
