@@ -458,6 +458,16 @@ def build_parser() -> argparse.ArgumentParser:
     face_simulate.add_argument("--emotion", default="neutral")
     face_simulate.add_argument("--preset", default="cyber_cyan", help="estilo visual inicial")
     face_simulate.add_argument("--shape", help="forma de ojos que sustituye la del preset")
+    face_simulate.add_argument("--eyewear", help="lentes que sustituyen los del preset")
+    face_simulate.add_argument("--headwear", help="accesorio superior que sustituye el del preset")
+    face_simulate.add_argument(
+        "--blush", dest="show_blush", action=argparse.BooleanOptionalAction,
+        help="activa o desactiva el rubor del preset",
+    )
+    face_simulate.add_argument(
+        "--mouth", dest="show_mouth", action=argparse.BooleanOptionalAction,
+        help="activa o desactiva la boca del preset",
+    )
     face_simulate.add_argument(
         "--packs-dir", type=Path, default=DEFAULT_PACKS_DIR,
         help="directorio local de Character Packs (predeterminado: %(default)s)",
@@ -1133,8 +1143,13 @@ def _run_face_simulate(args: argparse.Namespace) -> int:
         style = FACE_STYLE_PRESETS.get(args.preset)
         if style is None:
             raise FaceStyleError("preset is invalid")
-        if args.shape is not None and args.shape != style.shape:
-            style = replace(style, preset="custom", shape=args.shape)
+        overrides = {
+            field: value
+            for field in ("shape", "eyewear", "headwear", "show_blush", "show_mouth")
+            if (value := getattr(args, field)) is not None and value != getattr(style, field)
+        }
+        if overrides:
+            style = replace(style, preset="custom", **overrides)
         config = FaceSimulatorConfig(
             style=style,
             packs_dir=args.packs_dir,

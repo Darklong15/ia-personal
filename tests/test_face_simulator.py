@@ -4,6 +4,8 @@ from http.client import HTTPConnection
 from io import StringIO
 import json
 from pathlib import Path
+from shutil import which
+import subprocess
 from tempfile import TemporaryDirectory
 import threading
 import unittest
@@ -12,7 +14,9 @@ from unittest.mock import patch
 from ai_workspace import (
     EMOTION_CATALOG,
     EYE_SHAPES,
+    EYEWEAR_STYLES,
     FACE_STYLE_PRESETS,
+    HEADWEAR_STYLES,
     OPERATIONAL_STATES,
     ExpressionStateContract,
     FaceSimulatorConfig,
@@ -119,6 +123,16 @@ class FaceSimulatorHttpTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertIn(f'"{label}"', html)
 
+    @unittest.skipUnless(which("node"), "Node.js unavailable")
+    def test_generated_canvas_script_passes_node_check(self) -> None:
+        html = self.request("GET", "/")[2].decode("utf-8")
+        script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+        checked = subprocess.run(
+            ["node", "--check", "-"], input=script.encode("utf-8"),
+            capture_output=True, timeout=10, check=False,
+        )
+        self.assertEqual(0, checked.returncode, checked.stderr.decode("utf-8"))
+
     def post_style(self, payload):
         return self.request(
             "POST", STYLE_PATH, json.dumps(payload), {"Content-Type": "application/json"}
@@ -131,6 +145,7 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         self.assertEqual({
             "style": FACE_STYLE_PRESETS["cyber_cyan"].to_dict(),
             "presets": list(FACE_STYLE_PRESETS), "shapes": list(EYE_SHAPES), "packs": [],
+            "eyewear_styles": list(EYEWEAR_STYLES), "headwear_styles": list(HEADWEAR_STYLES),
         }, json.loads(body))
         status, _, body = self.post_style({"preset": "shonen_aura"})
         self.assertEqual(200, status)
@@ -144,12 +159,31 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         self.assertEqual(1.0, style["glow"])
         self.assertEqual(expression, self.request("GET", EXPRESSION_PATH)[2])
 
+    def test_style_api_updates_accessories_and_can_reset_them_with_a_preset(self) -> None:
+        status, _, body = self.post_style({"preset": "lofi_dev"})
+        self.assertEqual(200, status)
+        self.assertEqual(FACE_STYLE_PRESETS["lofi_dev"].to_dict(), json.loads(body)["style"])
+        changes = {
+            "eyewear": "sunglasses", "headwear": "crown", "accessory_color": "#E8BD43",
+            "show_blush": True, "show_mouth": True,
+        }
+        status, _, body = self.post_style(changes)
+        self.assertEqual(200, status)
+        expected = FACE_STYLE_PRESETS["lofi_dev"].to_dict() | changes | {"preset": "custom"}
+        self.assertEqual(expected, json.loads(body)["style"])
+        self.assertEqual(expected, json.loads(self.request("GET", STYLE_PATH)[2])["style"])
+        status, _, body = self.post_style({"preset": "comic_clean"})
+        self.assertEqual(200, status)
+        self.assertEqual(FACE_STYLE_PRESETS["comic_clean"].to_dict(), json.loads(body)["style"])
+
     def test_style_api_rejects_invalid_and_cross_origin_posts(self) -> None:
         original = self.request("GET", STYLE_PATH)[2]
         for changes in (
             {"unexpected": "private input"}, {"shape": "private input"},
             {"pack_id": "../private"}, {"glow": True}, {"glow": float("nan")},
             {"preset": "private input"}, {"background_color": "a" * 1024},
+            {"eyewear": "private input"}, {"headwear": "private input"},
+            {"accessory_color": "#123"}, {"show_blush": 1}, {"show_mouth": "true"},
         ):
             with self.subTest(changes=list(changes)):
                 status, _, body = self.post_style(changes)
@@ -349,6 +383,20 @@ class FaceSimulatorCliTests(unittest.TestCase):
             self.assertNotIn("packs_dir", output)
             self.assertNotIn(json.dumps(folder), stream.getvalue())
 
+    def test_accessory_flags_only_override_the_explicit_fields(self) -> None:
+        for name, flags, expected in (
+            ("lofi_dev", ["--eyewear", "sunglasses", "--mouth"], {
+                "eyewear": "sunglasses", "show_mouth": True,
+            }),
+            ("chibi_fun", ["--headwear", "bow"], {"headwear": "bow"}),
+            ("chibi_fun", ["--no-blush", "--no-mouth"], {"show_blush": False, "show_mouth": False}),
+            ("comic_clean", ["--blush"], {"show_blush": True}),
+        ):
+            with self.subTest(name=name, flags=flags), redirect_stdout(StringIO()) as stream:
+                self.assertEqual(0, main(["face-simulate", "--dry-run", "--preset", name, *flags]))
+                style = FACE_STYLE_PRESETS[name].to_dict() | expected | {"preset": "custom"}
+                self.assertEqual(style, json.loads(stream.getvalue())["style"])
+
     def test_dry_run_errors_are_sanitized(self) -> None:
         for args, message in (
             (["--host", "untrusted.invalid"], "host must be 127.0.0.1 or ::1"),
@@ -356,6 +404,8 @@ class FaceSimulatorCliTests(unittest.TestCase):
             (["--state", "untrusted"], "operational_state is invalid"),
             (["--preset", "untrusted"], "preset is invalid"),
             (["--shape", "untrusted"], "shape is invalid"),
+            (["--eyewear", "untrusted"], "eyewear is invalid"),
+            (["--headwear", "untrusted"], "headwear is invalid"),
         ):
             with self.subTest(args=args), redirect_stdout(StringIO()) as stream:
                 self.assertEqual(2, main(["face-simulate", "--dry-run", *args]))

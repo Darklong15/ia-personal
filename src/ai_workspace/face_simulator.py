@@ -14,7 +14,9 @@ from urllib.parse import quote, unquote
 from .face_style import (
     DEFAULT_PACKS_DIR,
     EYE_SHAPES,
+    EYEWEAR_STYLES,
     FACE_STYLE_PRESETS,
+    HEADWEAR_STYLES,
     STYLE_RANGES,
     CharacterPackRegistry,
     FaceStyleConfig,
@@ -228,6 +230,8 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             "style": style.to_dict(),
             "presets": list(FACE_STYLE_PRESETS),
             "shapes": EYE_SHAPES,
+            "eyewear_styles": EYEWEAR_STYLES,
+            "headwear_styles": HEADWEAR_STYLES,
             "packs": [pack.to_dict() for pack in packs],
         })
 
@@ -386,6 +390,11 @@ select { color: inherit; background: #1a272d; border: 1px solid #43606b;
 <label>Ojo derecho <input id="right_color" type="color"></label>
 <label>Alerta <input id="alert_color" type="color"></label>
 <label>Fondo <input id="background_color" type="color"></label>
+<label>Lentes <select id="eyewear"></select></label>
+<label>Accesorio superior <select id="headwear"></select></label>
+<label>Color de accesorio <input id="accessory_color" type="color"></label>
+<label>Rubor <input id="show_blush" type="checkbox"></label>
+<label>Boca <input id="show_mouth" type="checkbox"></label>
 <label class="wide">Character Pack <select id="pack_id"></select></label>
 </div>
 <div id="style-sliders"></div>
@@ -433,6 +442,8 @@ const ease = value => {
 };
 const states = catalogs.operational_state;
 let contract, started, duration, from, target;
+let emotionSince = -Infinity, shadesSince = -Infinity;
+const lowerShades = data => data.emotion === "wink" || data.operational_state === "completed";
 const frameInterval = 1000 / 60;
 let nextFrame = 0;
 let blinkAt = performance.now() + 2100;
@@ -468,6 +479,8 @@ function apply(data) {
   target = next;
   started = now;
   duration = data.transition_ms;
+  if (contract && data.emotion !== contract.emotion) emotionSince = now;
+  if (contract && lowerShades(data) !== lowerShades(contract)) shadesSince = now;
   contract = data;
   $("contract").textContent = json;
   for (const [field, values] of Object.entries(catalogs)) {
@@ -549,8 +562,10 @@ const styleSliders = __STYLE_RANGES__;
 const styleLabels = {
   glow: "Brillo", eye_scale: "Tamaño", eye_spacing: "Separación", corner_radius: "Redondez"
 };
-const colorFields = ["left_color", "right_color", "alert_color", "background_color"];
-const styleFields = ["shape", ...colorFields, ...Object.keys(styleSliders)];
+const styleFields = [
+  "shape", "eyewear", "headwear", "left_color", "right_color", "alert_color",
+  "background_color", "accessory_color", "show_blush", "show_mouth", ...Object.keys(styleSliders)
+];
 let styleWrites = Promise.resolve();
 
 function option(value, name = value) {
@@ -585,7 +600,9 @@ function applyStyle(data, refreshPack) {
     button.onclick = () => updateStyle({preset});
     return button;
   }));
-  $("shape").replaceChildren(...data.shapes.map(shape => option(shape)));
+  $("shape").replaceChildren(...data.shapes.map(value => option(value)));
+  $("eyewear").replaceChildren(...data.eyewear_styles.map(value => option(value)));
+  $("headwear").replaceChildren(...data.headwear_styles.map(value => option(value)));
   $("pack_id").replaceChildren(
     option("", "Seleccionar pack"), ...availablePacks.map(pack => option(pack.pack_id, pack.name))
   );
@@ -602,7 +619,8 @@ function applyStyle(data, refreshPack) {
   for (const field of styleFields) {
     const input = $(field);
     input.disabled = false;
-    input.value = style[field];
+    if (input.type === "checkbox") input.checked = style[field];
+    else input.value = style[field];
     if (field in styleSliders) $(field + "-value").value = input.value;
   }
   const id = style.render_mode === "pack" ? style.pack_id : null;
@@ -637,9 +655,12 @@ function updateStyle(change) {
 
 for (const field of styleFields) {
   $(field).disabled = true;
-  $(field).onchange = event => updateStyle({
-    [field]: field in styleSliders ? Number(event.target.value) : event.target.value
-  });
+  $(field).onchange = ({target: input}) => {
+    let value = input.value;
+    if (input.type === "checkbox") value = input.checked;
+    if (field in styleSliders) value = Number(value);
+    updateStyle({[field]: value});
+  };
 }
 $("pack_id").disabled = true;
 $("pack_id").onchange = event => updateStyle({render_mode: "pack", pack_id: event.target.value});
@@ -712,9 +733,105 @@ function roundedEye(w, h, radius, top, bottom) {
   ctx.closePath();
 }
 
+const fullTurn = 2 * Math.PI;
+
+function ellipse(x, y, rx, ry, color) {
+  ctx.beginPath();
+  ctx.ellipse(x, y, rx, ry, 0, 0, fullTurn);
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+
+function star(x, y, radius, color) {
+  ctx.beginPath();
+  polygon(Array.from({length: 8}, (_, i) => {
+    const angle = i * Math.PI / 4 - Math.PI / 2;
+    const length = i % 2 ? radius * .35 : radius;
+    return [x + length * Math.cos(angle), y + length * Math.sin(angle)];
+  }));
+  ctx.fillStyle = color;
+  ctx.fill();
+}
+
+function eyeMark(w, y, peak, color) {
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  stroke([[-w, y], [0, peak], [w, y]], color);
+}
+
+function comicEye(w, h, top, bottom, color, direction) {
+  const {emotion, intensity} = contract;
+  w *= 1 + direction * .08;
+  h *= 1 - direction * .12;
+  ctx.lineWidth = 5;
+  if (h < 3) {
+    eyeMark(w, 0, 0, color);
+  } else if (intensity > .2 && emotion === "happy") {
+    eyeMark(w, h * .38, -h * .62, color);
+  } else if (intensity > .2 && emotion === "excited") {
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    stroke([[-direction * w, -h * .56], [direction * w * .64, 0],
+      [-direction * w, h * .56]], color);
+  } else {
+    const flat = emotion === "serious" || emotion === "sleepy";
+    roundedEye(w, h, flat ? 4 : w * .45, flat ? 0 : top, bottom);
+    ctx.fill();
+    ctx.shadowBlur = 0;
+    ctx.strokeStyle = "#111520";
+    ctx.stroke();
+  }
+}
+
+function chibiEye(w, h, color, side, time, gaze) {
+  const {emotion, intensity} = contract;
+  h *= 1.18;
+  ctx.lineWidth = 5;
+  if (h < 3 || (emotion === "wink" && side === 1 && intensity > .3)) {
+    eyeMark(w * .8, 0, emotion === "wink" ? -6 : 0, color);
+    return;
+  }
+  ellipse(0, 0, w, h, color);
+  ctx.shadowBlur = 0;
+  ctx.beginPath();
+  ctx.ellipse(0, 0, w, h, 0, Math.PI, fullTurn);
+  ctx.strokeStyle = "#171125";
+  ctx.stroke();
+  const x = Math.max(-w * .28, Math.min(w * .28, gaze));
+  const radius = Math.min(w * .64, h * .69);
+  if (emotion === "surprised" && intensity > .2) {
+    ellipse(x, 0, radius * .19, radius * .19, "#191227");
+  } else if (emotion === "confused" && intensity > .2) {
+    ctx.beginPath();
+    for (let i = 0; i <= 36; i++) {
+      const angle = i * Math.PI / 9 + time * (side === 0 ? 4 : -4);
+      const r = radius * i / 36;
+      ctx.lineTo(x + r * Math.cos(angle), r * Math.sin(angle));
+    }
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+  } else {
+    ellipse(x, 0, radius, radius * 1.14, "#241634");
+    if (emotion === "excited" && intensity > .2) {
+      star(x, 0, radius * .87, "#FFF1A5");
+    } else {
+      const bright = emotion === "happy" || emotion === "curious";
+      const highlight = radius * (bright ? .48 : .29);
+      ellipse(x - radius * .25, -radius * .37, highlight, highlight, "#FFFFFF");
+      ellipse(x + radius * .36, radius * .43, radius * .13, radius * .13, "#FFFFFF");
+    }
+  }
+}
+
 function shonenEye(w, h, top, bottom, color, direction, open, gaze) {
   // Mirroring gives each eye a sharp outer corner and a softer inner lid.
   ctx.scale(direction, 1);
+  if (h < 2.6) {
+    ctx.lineWidth = 4;
+    eyeMark(w, 0, 0, color);
+    return;
+  }
+  const {emotion, intensity} = contract;
   ctx.beginPath();
   ctx.moveTo(-w, -.42 * h);
   ctx.quadraticCurveTo(-.15 * w, -.95 * h + top * .4, w, -.63 * h);
@@ -724,10 +841,14 @@ function shonenEye(w, h, top, bottom, color, direction, open, gaze) {
   ctx.fillStyle = "#EBF5FF";
   ctx.fill();
   ctx.shadowBlur = 0;
+  ctx.strokeStyle = "#141729";
+  ctx.lineWidth = 2;
+  ctx.stroke();
   if (h > 2) {
     ctx.save();
     ctx.clip();
-    const iris = Math.min(w * .46, Math.max(4, h * .74));
+    const tight = emotion === "surprised" || emotion === "alert";
+    const iris = Math.min(w * .46, Math.max(4, h * .74)) * (tight ? 1 - .55 * intensity : 1);
     const x = gaze * direction * .55;
     const light = ctx.createRadialGradient(x, -h * .25, 1, x, 0, iris);
     light.addColorStop(0, "#FFFFFF");
@@ -749,15 +870,26 @@ function shonenEye(w, h, top, bottom, color, direction, open, gaze) {
     }
     ctx.restore();
   }
+  ctx.beginPath();
+  ctx.moveTo(-w, -.42 * h);
+  ctx.quadraticCurveTo(-.15 * w, -.95 * h + top * .4, w, -.63 * h);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = "#141729";
+  ctx.stroke();
   if (open > .15) {
     const browY = -h - 7;
-    ctx.lineWidth = 3;
-    stroke([[-w * .8, browY + top * .4], [-w * .16, browY - 4],
-      [w * .77, browY + h * .18]], color);
+    const furrow = ["alert", "focused", "serious"].includes(emotion) ? intensity : 0;
+    ctx.beginPath();
+    ctx.moveTo(-w * .8, browY + top * .3 - 4 * furrow);
+    ctx.quadraticCurveTo(-w * .16, browY - 10 + 12 * furrow,
+      w * .77, browY + h * .18 + 8 * furrow);
+    ctx.strokeStyle = color;
+    ctx.lineCap = "round";
+    ctx.stroke();
   }
 }
 
-function eye(x, y, width, height, angle, radius, top, bottom, color, side, open, gaze) {
+function eye(x, y, width, height, angle, radius, top, bottom, color, side, open, gaze, t) {
   ctx.save();
   ctx.translate(x, y);
   ctx.rotate(angle);
@@ -784,7 +916,16 @@ function eye(x, y, width, height, angle, radius, top, bottom, color, side, open,
         [.72 * w, h], [-.72 * w, h], [-.72 * w, .6 * h], [-w, .6 * h]]);
       break;
     case "anime_shonen":
+    case "manga_hero":
       shonenEye(w, h, top, bottom, color, direction, open, gaze);
+      ctx.restore();
+      return;
+    case "comic_eyes":
+      comicEye(w, h, top, bottom, color, direction);
+      ctx.restore();
+      return;
+    case "chibi_meme":
+      chibiEye(w, h, color, side, t, gaze);
       ctx.restore();
       return;
     default:
@@ -794,7 +935,7 @@ function eye(x, y, width, height, angle, radius, top, bottom, color, side, open,
   ctx.restore();
 }
 
-function shonenAccents(t, state, inactive) {
+function drawAura(t, state, inactive) {
   const {emotion, intensity} = contract;
   ctx.save();
   ctx.globalAlpha = (1 - inactive) * intensity;
@@ -806,13 +947,21 @@ function shonenAccents(t, state, inactive) {
     for (const [index, x] of [30, 202, 120].entries()) {
       const y = 58 + index * 10 + 4 * Math.sin(t * 5 + index);
       const size = 3 + 3 * Math.abs(Math.sin(t * 4 + index));
-      ctx.beginPath();
-      polygon([[x, y - size], [x + 2, y - 2], [x + size, y], [x + 2, y + 2],
-        [x, y + size], [x - 2, y + 2], [x - size, y], [x - 2, y - 2]]);
-      ctx.fill();
+      star(x, y, size, color);
+      const edge = index === 0 ? -1 : 1;
+      ctx.lineWidth = 2;
+      stroke([[x + edge * 8, y - 11], [x + edge * 14, y - 20]], color);
+    }
+  } else if (emotion === "sleepy") {
+    ctx.fillStyle = style.right_color;
+    ctx.font = "600 14px system-ui";
+    for (let i = 0; i < 3; i++) {
+      const rise = (t * .8 + i / 3) % 1;
+      ctx.globalAlpha = (1 - inactive) * intensity * Math.sin(Math.PI * rise);
+      ctx.fillText("Z", 166 + rise * 33, 79 - rise * 32);
     }
   } else if (emotion === "concerned") {
-    const y = 87 + 2 * Math.sin(t * 4);
+    const y = 76 + (1 - Math.cos(t * 4)) * 7;
     ctx.fillStyle = style.left_color;
     ctx.beginPath();
     ctx.moveTo(204, y - 9);
@@ -829,6 +978,177 @@ function stroke(points, color = style.left_color) {
   for (const point of points.slice(1)) ctx.lineTo(...point);
   ctx.strokeStyle = color;
   ctx.stroke();
+}
+
+// A damped spring returns to zero and briefly overshoots on a transition.
+function rebound(age) {
+  return age < 1 ? Math.exp(-6 * age) * Math.cos(20 * age) : 0;
+}
+
+function drawDetails(t, rhythm) {
+  const {emotion, intensity} = contract;
+  if (style.show_blush) {
+    ctx.save();
+    ctx.globalAlpha *= .32 + .12 * Math.sin(t * 4) * intensity;
+    for (const x of [54, 186]) ellipse(x, 158, 13, 5, "#FF83A9");
+    ctx.restore();
+  }
+  if (!style.show_mouth) return;
+  const color = style.right_color;
+  ctx.lineWidth = 3.5;
+  ctx.lineCap = "round";
+  if (rhythm > .05) {
+    const opening = 2 + rhythm * (2 + 6 * Math.abs(Math.sin(t * 14) * Math.cos(t * 4)));
+    ellipse(120, 192, 11, opening, color);
+    ellipse(120, 192, 8, opening * .57, "#221423");
+  } else if (emotion === "surprised" || emotion === "alert") {
+    ctx.beginPath();
+    ctx.ellipse(120, 192, 5, 4 + intensity * 4, 0, 0, fullTurn);
+    ctx.strokeStyle = color;
+    ctx.stroke();
+  } else {
+    let curve = 0;
+    if (["happy", "excited", "wink"].includes(emotion)) curve = 17 * intensity;
+    if (emotion === "sad" || emotion === "concerned") curve = -10 * intensity;
+    ctx.beginPath();
+    ctx.moveTo(109, 191);
+    ctx.quadraticCurveTo(120, 191 + curve, 131, 191);
+    ctx.strokeStyle = color;
+    ctx.stroke();
+  }
+}
+
+function drawEyewear(now, t, spacing, bob, shine) {
+  const kind = style.eyewear;
+  if (kind === "none") return;
+  const tinted = kind === "sunglasses";
+  const lone = kind === "monocle";
+  const round = lone || kind === "glasses_round";
+  const rx = Math.min(35, spacing - 5);
+  const ry = round ? rx * .89 : 23;
+  let y = 110 + bob;
+  if (tinted) {
+    const lowered = lowerShades(contract);
+    const spring = rebound((now - shadesSince) / 1000);
+    y += 12 * (lowered ? 1 - spring : spring) - 10;
+  }
+  const color = style.accessory_color;
+  ctx.save();
+  ctx.lineJoin = "round";
+  ctx.lineWidth = 3;
+  if (!lone) {
+    stroke([[120 - spacing + rx, y], [120, y - 5], [120 + spacing - rx, y]], color);
+  } else {
+    const chainX = 120 + spacing + rx * .77;
+    stroke([[chainX, y + ry * .68], [chainX + 4, y + ry + 16],
+      [chainX - 3, y + ry + 25]], color);
+  }
+  for (const x of lone ? [120 + spacing] : [120 - spacing, 120 + spacing]) {
+    ctx.beginPath();
+    if (round) ctx.ellipse(x, y, rx, ry, 0, 0, fullTurn);
+    else ctx.roundRect(x - rx, y - ry, 2 * rx, 2 * ry, tinted ? 9 : 6);
+    ctx.fillStyle = tinted ? "#14192DEB" : "#B7E4FF12";
+    ctx.fill();
+    ctx.strokeStyle = "#151322";
+    ctx.lineWidth = 6;
+    ctx.stroke();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 3;
+    ctx.stroke();
+    if (shine > .01) {
+      ctx.save();
+      ctx.clip();
+      const progress = Math.min(1, (t % 2.2) / .64);
+      const streak = x + mix(-rx - 22, rx + 22, progress);
+      ctx.globalAlpha *= shine * .8;
+      ctx.lineWidth = 6;
+      stroke([[streak - 16, y + ry], [streak + 16, y - ry]], "#FFFFFF");
+      ctx.restore();
+    }
+  }
+  ctx.restore();
+}
+
+function drawHeadwear(now, t, bob, listening, rhythm) {
+  const kind = style.headwear;
+  if (kind === "none") return;
+  const {emotion, intensity} = contract;
+  const jaunty = emotion === "excited";
+  const droop = emotion === "sad" || emotion === "sleepy";
+  const age = (now - emotionSince) / 1000;
+  const bounce = age < 1 ? Math.exp(-5 * age) * Math.sin(19 * age) * (jaunty ? 1.8 : 1) : 0;
+  const pulse = Math.max(listening, rhythm) * (1 + Math.sin(t * 7));
+  const color = style.accessory_color;
+  ctx.save();
+  ctx.translate(120, 41 + bob);
+  ctx.scale(1 - bounce * .13, 1 + bounce * .23);
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  ctx.fillStyle = color;
+  ctx.strokeStyle = "#1C1528";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  switch (kind) {
+    case "headphones":
+      ctx.moveTo(-91, 57);
+      ctx.bezierCurveTo(-93, 22, -76, -22, 0, -22);
+      ctx.bezierCurveTo(76, -22, 93, 22, 91, 57);
+      ctx.lineWidth = 10;
+      ctx.strokeStyle = color;
+      ctx.stroke();
+      for (const x of [-92, 92]) {
+        ellipse(x, 62, 12 + pulse, 21 + pulse, "#211A33");
+        ellipse(x, 62, 8 + pulse, 16 + pulse, color);
+      }
+      break;
+    case "cap":
+      ctx.moveTo(-55, 16);
+      ctx.bezierCurveTo(-54, -27, 40, -38, 53, 9);
+      ctx.quadraticCurveTo(94, 8, 87, 19);
+      ctx.quadraticCurveTo(60, 30, -55, 16);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      break;
+    case "bow":
+      ctx.rotate(droop ? .26 * intensity : -.12);
+      for (const side of [-1, 1]) {
+        ctx.beginPath();
+        ctx.moveTo(0, 3);
+        ctx.bezierCurveTo(side * 45, -28, side * 48, -17, side * 42, 8);
+        ctx.bezierCurveTo(side * 45, 28, side * 20, 22, 0, 9);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      ellipse(0, 5, 10, 9, "#382449");
+      ellipse(0, 5, 7, 6, color);
+      break;
+    case "cat_ears":
+      for (const side of [-1, 1]) {
+        ctx.save();
+        ctx.translate(56 * side, 8);
+        ctx.rotate(side * (droop ? .55 * intensity : bounce * .18));
+        ctx.beginPath();
+        polygon([[-21, 8], [side * 6, -33], [21, 8]]);
+        ctx.fill();
+        ctx.stroke();
+        ctx.beginPath();
+        polygon([[-12, 4], [side * 5, -21], [12, 4]]);
+        ctx.fillStyle = "#C46C9D";
+        ctx.fill();
+        ctx.restore();
+      }
+      break;
+    case "crown":
+      polygon([[-37, 14], [-43, -17], [-21, -5], [0, -27], [21, -5],
+        [43, -17], [37, 14]]);
+      ctx.fill();
+      ctx.stroke();
+      star(0, 3, 7, "#FFF1B5");
+      break;
+  }
+  ctx.restore();
 }
 
 const cues = {
@@ -880,26 +1200,43 @@ function render(now) {
   const blink = ease((now - blinkAt) / 65) * (1 - ease((now - blinkAt - 65) / 115));
   const inactive = state.suspended + state.offline;
   const pulse = rhythm * (2 * Math.sin(t * 13) + Math.sin(t * 21));
-  const gaze = 4 * state.listening * Math.sin(t * 3) + 5 * state.thinking * Math.sin(t * 2);
+  const lookPhase = t % 5.6;
+  const saccade = 2.8 * (ease((lookPhase - 1.8) / .12) - 2 * ease((lookPhase - 3) / .12)
+    + ease((lookPhase - 4.5) / .12));
+  const gaze = 4 * state.listening * Math.sin(t * 3) + 5 * state.thinking * Math.sin(t * 2)
+    + state.idle * saccade;
+  const bob = 1.5 * state.idle * Math.sin(t * 2);
+  const spacing = 39 * style.eye_spacing;
+  const faceOpacity = (1 - state.offline) * (1 - .77 * state.suspended);
   ctx.globalAlpha = 1;
   ctx.fillStyle = style.background_color;
   ctx.fillRect(0, 0, 240, 240);
   if (style.render_mode === "pack" && drawPack(t)) return;
+  const manga = style.shape === "manga_hero" || style.shape === "anime_shonen";
+  if (manga || style.shape === "comic_eyes" || style.shape === "chibi_meme") {
+    drawAura(t, state, inactive);
+  }
   // The two closed lids give way to a single low-power line when offline.
+  ctx.globalAlpha = faceOpacity;
   for (let i = 0; i < 2; i++) {
     const [w, h, y, slant, r, top, bottom] = eyes.map(pair => pair[i]);
     const open = Math.max(0, (1 - inactive) * (1 - blink));
     const width = mix(38, w, 1 - inactive) * style.eye_scale;
     const height = Math.max(2, mix(2, h + pulse, open) * style.eye_scale);
-    const x = 120 + (i === 0 ? -39 : 39) * style.eye_spacing + gaze;
-    const center = 110 + y * (1 - inactive);
-    const normalColor = i === 0 ? style.left_color : style.right_color;
-    const color = contract.emotion === "alert" || state.error > .5 ? style.alert_color : normalColor;
-    ctx.globalAlpha = (1 - state.offline) * (1 - .77 * state.suspended);
+    const x = 120 + (i === 0 ? -spacing : spacing) + gaze;
+    const center = 110 + y * (1 - inactive) + bob;
+    let color = i === 0 ? style.left_color : style.right_color;
+    if (manga && contract.emotion === "excited") color = i === 0 ? style.right_color : style.left_color;
+    if (contract.emotion === "alert" || state.error > .5) color = style.alert_color;
     eye(x, center, width, height, slant * (1 - inactive),
-      r * style.eye_scale * style.corner_radius / .6, top * open, bottom * open, color, i, open, gaze);
+      r * style.eye_scale * style.corner_radius / .6, top * open, bottom * open, color, i, open, gaze, t);
   }
-  if (style.shape === "anime_shonen") shonenAccents(t, state, inactive);
+  ctx.globalAlpha = faceOpacity * (1 - inactive);
+  drawDetails(t, rhythm);
+  const shine = Math.max(state.thinking,
+    ["thinking", "focused"].includes(contract.emotion) ? contract.intensity : 0);
+  drawEyewear(now, t, spacing, bob, shine);
+  drawHeadwear(now, t, bob, state.listening, rhythm);
   ctx.lineWidth = 2;
   ctx.lineCap = "round";
   ctx.globalAlpha = .26 * state.offline;
