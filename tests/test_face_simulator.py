@@ -1,13 +1,18 @@
+from base64 import b64decode
 from contextlib import redirect_stdout
 from http.client import HTTPConnection
 from io import StringIO
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 import unittest
 from unittest.mock import patch
 
 from ai_workspace import (
     EMOTION_CATALOG,
+    EYE_SHAPES,
+    FACE_STYLE_PRESETS,
     OPERATIONAL_STATES,
     ExpressionStateContract,
     FaceSimulatorConfig,
@@ -20,6 +25,25 @@ from ai_workspace.face_simulator import MAX_EXPRESSION_BYTES
 
 
 EXPRESSION_PATH = "/api/expression"
+STYLE_PATH = "/api/style"
+PNG = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR"
+                "42mP8/x8AAwMCAO+jRfkAAAAASUVORK5CYII=")
+SVG = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><circle r="1"/></svg>'
+
+
+def install_pack(packs_dir: Path) -> Path:
+    directory = packs_dir / "robot"
+    directory.mkdir()
+    (directory / "face.png").write_bytes(PNG)
+    (directory / "speaking").mkdir()
+    (directory / "speaking" / "open mouth.svg").write_bytes(SVG)
+    (directory / "unlisted.png").write_bytes(PNG)
+    (directory / "pack.json").write_text(json.dumps({
+        "schema_version": "1.0", "name": "Robot <01>",
+        "sprites": {"neutral": "face.png"},
+        "speaking_sprites": {"neutral": "speaking/open mouth.svg"},
+    }), encoding="utf-8")
+    return directory
 
 
 class FaceSimulatorConfigTests(unittest.TestCase):
@@ -46,7 +70,10 @@ class FaceSimulatorConfigTests(unittest.TestCase):
 
 class FaceSimulatorHttpTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.server = FaceSimulatorServer(FaceSimulatorConfig(port=0))
+        folder = TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.packs_dir = Path(folder.name)
+        self.server = FaceSimulatorServer(FaceSimulatorConfig(port=0, packs_dir=self.packs_dir))
         self.addCleanup(self.server.server_close)
         thread = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
@@ -55,12 +82,15 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         self.addCleanup(thread.join)
         self.addCleanup(self.server.shutdown)
 
-    def request(self, method, path, body=None, headers=None):
+    def request(self, method, path, body=None, headers=None, *, all_headers=False):
         connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
         try:
             connection.request(method, path, body=body, headers=headers or {})
             response = connection.getresponse()
-            return response.status, response.getheader("Content-Type"), response.read()
+            response_headers = dict(response.getheaders()) if all_headers else response.getheader(
+                "Content-Type"
+            )
+            return response.status, response_headers, response.read()
         finally:
             connection.close()
 
@@ -77,11 +107,117 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         html = body.decode("utf-8")
         self.assertIn('<canvas width="240" height="240"', html)
         self.assertIn("requestAnimationFrame(render)", html)
+        self.assertIn("Estilo y Character Pack", html)
+        self.assertIn("img-src 'self'", self.request("GET", "/", all_headers=True)[1][
+            "Content-Security-Policy"
+        ])
+        for shape in EYE_SHAPES:
+            self.assertIn(f'"{shape}"', html)
         self.assertIn("#000000", html)
         self.assertNotRegex(html, r"https?://|(?:src|href)\s*=\s*['\"]//")
         for label in (*EMOTION_CATALOG, *OPERATIONAL_STATES):
             with self.subTest(label=label):
                 self.assertIn(f'"{label}"', html)
+
+    def post_style(self, payload):
+        return self.request(
+            "POST", STYLE_PATH, json.dumps(payload), {"Content-Type": "application/json"}
+        )
+
+    def test_style_api_validates_presets_and_partial_changes_independently(self) -> None:
+        expression = self.request("GET", EXPRESSION_PATH)[2]
+        status, _, body = self.request("GET", STYLE_PATH)
+        self.assertEqual(200, status)
+        self.assertEqual({
+            "style": FACE_STYLE_PRESETS["cyber_cyan"].to_dict(),
+            "presets": list(FACE_STYLE_PRESETS), "shapes": list(EYE_SHAPES), "packs": [],
+        }, json.loads(body))
+        status, _, body = self.post_style({"preset": "shonen_aura"})
+        self.assertEqual(200, status)
+        self.assertEqual(FACE_STYLE_PRESETS["shonen_aura"].to_dict(), json.loads(body)["style"])
+        status, _, body = self.post_style({"glow": 1, "right_color": "#010203"})
+        self.assertEqual(200, status)
+        style = json.loads(body)["style"]
+        self.assertEqual("custom", style["preset"])
+        self.assertEqual("anime_shonen", style["shape"])
+        self.assertEqual("#010203", style["right_color"])
+        self.assertEqual(1.0, style["glow"])
+        self.assertEqual(expression, self.request("GET", EXPRESSION_PATH)[2])
+
+    def test_style_api_rejects_invalid_and_cross_origin_posts(self) -> None:
+        original = self.request("GET", STYLE_PATH)[2]
+        for changes in (
+            {"unexpected": "private input"}, {"shape": "private input"},
+            {"pack_id": "../private"}, {"glow": True}, {"glow": float("nan")},
+            {"preset": "private input"}, {"background_color": "a" * 1024},
+        ):
+            with self.subTest(changes=list(changes)):
+                status, _, body = self.post_style(changes)
+                self.assertEqual(400, status)
+                self.assertEqual({"error": "invalid request"}, json.loads(body))
+        for data, headers in (
+            ('{"glow":0,"glow":1}', {}),
+            ('{"preset":"shonen_aura"}', {"Origin": "null"}),
+            ('{"preset":"shonen_aura"}', {"Host": "external.invalid"}),
+        ):
+            status, _, body = self.request(
+                "POST", STYLE_PATH, data, {"Content-Type": "application/json"} | headers
+            )
+            self.assertEqual(400, status)
+            self.assertEqual({"error": "invalid request"}, json.loads(body))
+        self.assertEqual(original, self.request("GET", STYLE_PATH)[2])
+
+    def test_pack_metadata_selection_and_degradation(self) -> None:
+        status, _, body = self.post_style({"render_mode": "pack", "pack_id": "missing"})
+        self.assertEqual(200, status)
+        self.assertEqual("eyes", json.loads(body)["style"]["render_mode"])
+        directory = install_pack(self.packs_dir)
+        status, _, body = self.post_style({"render_mode": "pack", "pack_id": "robot"})
+        self.assertEqual(200, status)
+        data = json.loads(body)
+        self.assertEqual("pack", data["style"]["render_mode"])
+        self.assertEqual([{
+            "pack_id": "robot", "name": "Robot 01", "emotions_available": ["neutral"],
+            "has_speaking_variants": True,
+        }], data["packs"])
+        status, _, body = self.request("GET", "/api/packs/robot")
+        self.assertEqual(200, status)
+        manifest = json.loads(body)
+        self.assertEqual("/api/packs/robot/sprites/face.png", manifest["sprites"]["concerned"])
+        self.assertEqual("/api/packs/robot/sprites/speaking/open%20mouth.svg",
+                         manifest["speaking_sprites"]["concerned"])
+        (directory / "face.png").unlink()
+        self.assertEqual("eyes", json.loads(self.request("GET", STYLE_PATH)[2])["style"]["render_mode"])
+        self.assertEqual(404, self.request("GET", "/api/packs/robot")[0])
+
+    def test_sprite_responses_have_safe_headers_and_reject_traversal(self) -> None:
+        install_pack(self.packs_dir)
+        prefix = "/api/packs/robot/sprites/"
+        for filename, content_type, expected in (
+            ("face.png", "image/png", PNG),
+            ("speaking/open%20mouth.svg", "image/svg+xml", SVG),
+        ):
+            with self.subTest(filename=filename):
+                status, headers, body = self.request("GET", prefix + filename, all_headers=True)
+                self.assertEqual(200, status)
+                self.assertEqual(expected, body)
+                self.assertEqual(content_type, headers["Content-Type"])
+                self.assertEqual("nosniff", headers["X-Content-Type-Options"])
+                self.assertEqual("no-store", headers["Cache-Control"])
+                self.assertEqual("same-origin", headers["Cross-Origin-Resource-Policy"])
+                if filename.endswith(".svg"):
+                    self.assertEqual("default-src 'none'; style-src 'unsafe-inline'",
+                                     headers["Content-Security-Policy"])
+        for filename in (
+            "../face.png", "%2E%2E/face.png", "%2Fface.png", "%5Cface.png",
+            "unlisted.png", "pack.json", "https://other.invalid/face.png",
+        ):
+            with self.subTest(filename=filename):
+                status, _, body = self.request("GET", prefix + filename)
+                self.assertIn(status, (400, 404))
+                self.assertEqual({"error": "invalid request"}, json.loads(body))
+        status, _, _ = self.request("GET", prefix + "face.png", headers={"Host": "external.invalid"})
+        self.assertEqual(400, status)
 
     def test_get_and_post_preserve_the_versioned_contract(self) -> None:
         status, content_type, body = self.request("GET", EXPRESSION_PATH)
@@ -170,13 +306,15 @@ class FaceSimulatorCliTests(unittest.TestCase):
     def test_dry_run_is_deterministic_and_opens_no_socket_or_browser(self) -> None:
         args = [
             "face-simulate", "--dry-run", "--host", "::1", "--port", "0",
-            "--state", "speaking", "--emotion", "unknown",
+            "--state", "speaking", "--emotion", "unknown", "--preset", "shonen_aura",
         ]
         outputs = []
         with (
+            TemporaryDirectory() as folder,
             patch("socket.socket", side_effect=AssertionError("unexpected socket")),
             patch("webbrowser.open", side_effect=AssertionError("unexpected browser")),
         ):
+            args.extend(("--packs-dir", folder))
             for _ in range(2):
                 stream = StringIO()
                 with redirect_stdout(stream):
@@ -187,6 +325,8 @@ class FaceSimulatorCliTests(unittest.TestCase):
             {
                 "host": "::1",
                 "port": 0,
+                "style": FACE_STYLE_PRESETS["shonen_aura"].to_dict(),
+                "packs_count": 0,
                 "expression": create_expression_state(
                     operational_state="speaking", emotion="unknown"
                 ).to_dict(),
@@ -194,11 +334,28 @@ class FaceSimulatorCliTests(unittest.TestCase):
             json.loads(outputs[0]),
         )
 
+    def test_shape_and_packs_dir_override_without_exposing_path(self) -> None:
+        with TemporaryDirectory() as folder, redirect_stdout(StringIO()) as stream:
+            install_pack(Path(folder))
+            self.assertEqual(0, main([
+                "face-simulate", "--dry-run", "--preset", "shonen_aura",
+                "--shape", "circle", "--packs-dir", folder,
+            ]))
+            output = json.loads(stream.getvalue())
+            self.assertEqual(1, output["packs_count"])
+            self.assertEqual("circle", output["style"]["shape"])
+            self.assertEqual("custom", output["style"]["preset"])
+            self.assertEqual(FACE_STYLE_PRESETS["shonen_aura"].glow, output["style"]["glow"])
+            self.assertNotIn("packs_dir", output)
+            self.assertNotIn(json.dumps(folder), stream.getvalue())
+
     def test_dry_run_errors_are_sanitized(self) -> None:
         for args, message in (
             (["--host", "untrusted.invalid"], "host must be 127.0.0.1 or ::1"),
             (["--port", "untrusted"], "port must be an integer"),
             (["--state", "untrusted"], "operational_state is invalid"),
+            (["--preset", "untrusted"], "preset is invalid"),
+            (["--shape", "untrusted"], "shape is invalid"),
         ):
             with self.subTest(args=args), redirect_stdout(StringIO()) as stream:
                 self.assertEqual(2, main(["face-simulate", "--dry-run", *args]))

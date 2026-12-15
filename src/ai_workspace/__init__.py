@@ -102,6 +102,14 @@ from .skill_registry import (
     SkillValidationIssue,
 )
 from .face_simulator import FaceSimulatorConfig, FaceSimulatorError, FaceSimulatorServer
+from .face_style import (
+    EYE_SHAPES,
+    FACE_STYLE_PRESETS,
+    RENDER_MODES,
+    CharacterPackRegistry,
+    FaceStyleConfig,
+    FaceStyleError,
+)
 from .voice_emotion import (
     EMOTION_CATALOG,
     EMOTION_CONTRACT_VERSION,
@@ -199,6 +207,12 @@ __all__ = [
     "FaceSimulatorConfig",
     "FaceSimulatorError",
     "FaceSimulatorServer",
+    "CharacterPackRegistry",
+    "EYE_SHAPES",
+    "FACE_STYLE_PRESETS",
+    "RENDER_MODES",
+    "FaceStyleConfig",
+    "FaceStyleError",
     "EMOTION_CATALOG",
     "EMOTION_CONTRACT_VERSION",
     "EMOTION_PRESETS",

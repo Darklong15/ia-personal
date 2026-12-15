@@ -84,6 +84,7 @@ from .face_simulator import (
     FaceSimulatorError,
     FaceSimulatorServer,
 )
+from .face_style import DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
 from .voice_emotion import (
     EMOTION_CATALOG,
     EMOTION_CONTRACT_VERSION,
@@ -455,6 +456,12 @@ def build_parser() -> argparse.ArgumentParser:
     face_simulate.add_argument("--port", default=DEFAULT_FACE_PORT)
     face_simulate.add_argument("--state", default="idle")
     face_simulate.add_argument("--emotion", default="neutral")
+    face_simulate.add_argument("--preset", default="cyber_cyan", help="estilo visual inicial")
+    face_simulate.add_argument("--shape", help="forma de ojos que sustituye la del preset")
+    face_simulate.add_argument(
+        "--packs-dir", type=Path, default=DEFAULT_PACKS_DIR,
+        help="directorio local de Character Packs (predeterminado: %(default)s)",
+    )
     face_simulate.add_argument("--dry-run", action="store_true")
     face_simulate.add_argument("--no-browser", action="store_true")
     return parser
@@ -1123,7 +1130,14 @@ def _run_face_simulate(args: argparse.Namespace) -> int:
             port = int(args.port)
         except ValueError:
             raise FaceSimulatorError("port must be an integer") from None
+        style = FACE_STYLE_PRESETS.get(args.preset)
+        if style is None:
+            raise FaceStyleError("preset is invalid")
+        if args.shape is not None and args.shape != style.shape:
+            style = replace(style, preset="custom", shape=args.shape)
         config = FaceSimulatorConfig(
+            style=style,
+            packs_dir=args.packs_dir,
             host=args.host,
             port=port,
             expression=create_expression_state(
@@ -1140,7 +1154,7 @@ def _run_face_simulate(args: argparse.Namespace) -> int:
 
                 Thread(target=_open_face_browser, args=(server.url,), daemon=True).start()
             server.serve_forever()
-    except (FaceSimulatorError, VoiceEmotionContractError) as error:
+    except (FaceSimulatorError, FaceStyleError, VoiceEmotionContractError) as error:
         print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
         return 2
     except KeyboardInterrupt:
