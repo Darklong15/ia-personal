@@ -45,7 +45,15 @@ class BuiltInSkillTests(unittest.TestCase):
     def test_built_in_catalog_lists_metadata_only(self) -> None:
         catalog = SkillRegistry([BUILT_IN_SKILLS]).catalog()
         self.assertEqual(
-            ["automatic-mode", "repository-development"],
+            [
+                "automatic-mode",
+                "diagram-design",
+                "infra-cpanel-dns-migration",
+                "infra-nas-docker-ops",
+                "network-wifi-readonly-audit",
+                "repository-development",
+                "skill-creator",
+            ],
             [skill.name for skill in catalog],
         )
         self.assertTrue(all(skill.description for skill in catalog))
@@ -54,6 +62,26 @@ class BuiltInSkillTests(unittest.TestCase):
         document = SkillRegistry([BUILT_IN_SKILLS]).load("automatic-mode")
         self.assertIn("## Classify", document.instructions)
         self.assertEqual("automatic-mode", document.metadata.name)
+
+    def test_reusable_skills_load_with_expected_metadata(self) -> None:
+        registry = SkillRegistry([BUILT_IN_SKILLS])
+        expected_descriptions = {
+            "diagram-design": "HTML and SVG technical diagram",
+            "infra-cpanel-dns-migration": "cPanel mail and DNS migrations",
+            "infra-nas-docker-ops": "NAS and Docker operations",
+            "network-wifi-readonly-audit": "Wi-Fi and LAN",
+            "skill-creator": "portable Agent Skills",
+        }
+        for name, description in expected_descriptions.items():
+            with self.subTest(name=name):
+                document = registry.load(name)
+                metadata = document.metadata
+                self.assertEqual(name, metadata.name)
+                self.assertIn(description, metadata.description)
+                self.assertEqual(BUILT_IN_SKILLS / name / "SKILL.md", metadata.path)
+                self.assertEqual("MIT", metadata.license)
+                self.assertEqual({"version": "1.0.0"}, metadata.metadata)
+                self.assertTrue(document.instructions)
 
 
 class SkillValidationTests(unittest.TestCase):
