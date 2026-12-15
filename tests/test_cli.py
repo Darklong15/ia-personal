@@ -181,7 +181,15 @@ class CliTests(unittest.TestCase):
         result = json.loads(output.getvalue())
         self.assertEqual(0, exit_code)
         self.assertEqual(
-            ["automatic-mode", "repository-development"],
+            [
+                "automatic-mode",
+                "diagram-design",
+                "infra-cpanel-dns-migration",
+                "infra-nas-docker-ops",
+                "network-wifi-readonly-audit",
+                "repository-development",
+                "skill-creator",
+            ],
             [skill["name"] for skill in result],
         )
 
