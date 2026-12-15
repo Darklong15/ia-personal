@@ -13,6 +13,7 @@ from typing import Callable, Protocol
 import wave
 
 from .execution_audit import AuditEvent, AuditExecution, AuditUsage, ExecutionAuditLedger
+from .voice_emotion import EMOTION_PRESETS, resolve_emotion
 
 
 ZERO_SHA256 = "0" * 64
@@ -435,6 +436,7 @@ class Qwen3TtsEngine:
         language: str | None = None,
         instruct: str | None = None,
         style: str | None = None,
+        emotion: object | None = None,
     ) -> bytes:
         if not isinstance(text, str) or not text.strip():
             raise VoicePipelineError("Qwen3-TTS text must not be empty")
@@ -444,6 +446,10 @@ class Qwen3TtsEngine:
             resolved_style = self.instruct if instruct is None else instruct
             if style is not None:
                 resolved_style = style
+            if self.mode == "voice_design" and emotion is not None:
+                resolved_emotion = resolve_emotion(emotion).emotion
+                modifier = EMOTION_PRESETS[resolved_emotion].voice_design_modifier
+                resolved_style = f"{resolved_style.rstrip()} {modifier}".strip()
             if self.mode == "voice_clone":
                 if instruct is not None or style is not None:
                     raise VoicePipelineError(
