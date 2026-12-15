@@ -1,27 +1,42 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 from pathlib import Path
 import socket
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, call, patch
+import wave
 
-from ai_workspace import cli
+from ai_workspace import FaceSimulatorConfig, FaceSimulatorServer, cli
 from ai_workspace.conversation_bridge import (
     ConversationBridgeError,
     FaceExpressionClient,
     LiveConversationBridge,
     LocalChatClient,
+    SoundDevicePttRecorder,
     build_live_bridge,
     parse_assistant_reply,
     run_interactive_session,
 )
 from ai_workspace.local_memory import LocalMemory
 from ai_workspace.voice_emotion import ExpressionStateContract
+
+
+VOICE_CONFIG = Path(__file__).resolve().parents[1] / "config" / "voice.toml"
+
+
+def _pcm_wav(frames: int = 16) -> bytes:
+    output = BytesIO()
+    with wave.open(output, "wb") as wav_file:
+        wav_file.setparams((1, 2, 16_000, 0, "NONE", ""))
+        wav_file.writeframes(b"\x01\x00" * frames)
+    return output.getvalue()
 
 
 def _write_llm_config(path: Path, port: int, host: str = "127.0.0.1") -> None:
@@ -316,24 +331,313 @@ class ConversationBridgeTests(unittest.TestCase):
                 str(config),
                 "--model",
                 "override-local",
+                "--stt-model",
+                "tiny",
+                "--stt-device",
+                "cpu",
                 "--voice",
                 "off",
                 "--no-face",
                 "--dry-run",
             ]
             outputs = []
-            for _ in range(2):
-                stream = StringIO()
-                with redirect_stdout(stream):
-                    code = cli.main(arguments)
-                self.assertEqual(code, 0)
-                outputs.append(stream.getvalue())
+            with (
+                patch(
+                    "ai_workspace.conversation_bridge.find_spec",
+                    side_effect=lambda name: object() if name == "faster_whisper" else None,
+                ),
+                patch("socket.socket", side_effect=AssertionError("unexpected socket")),
+                patch(
+                    "ai_workspace.voice_pipeline.FasterWhisperEngine",
+                    side_effect=AssertionError("unexpected STT load"),
+                ),
+                patch.object(
+                    SoundDevicePttRecorder, "record",
+                    side_effect=AssertionError("unexpected audio capture"),
+                ),
+            ):
+                for _ in range(2):
+                    stream = StringIO()
+                    with redirect_stdout(stream):
+                        code = cli.main(arguments)
+                    self.assertEqual(code, 0)
+                    outputs.append(stream.getvalue())
+                with redirect_stdout(StringIO()) as stream:
+                    self.assertEqual(cli.main([*arguments, "--stt-model", str(root)]), 0)
+                self.assertNotIn(str(root), stream.getvalue())
+                self.assertEqual(json.loads(stream.getvalue())["stt"]["model"], "[redacted]")
             self.assertEqual(outputs[0], outputs[1])
             self.assertNotIn(str(root), outputs[0])
             payload = json.loads(outputs[0])
             self.assertEqual(payload["local_llm"]["model"], "override-local")
             self.assertFalse(payload["sockets_opened"])
             self.assertFalse(payload["models_loaded"])
+            self.assertEqual(
+                payload["stt"],
+                {
+                    "device": "cpu",
+                    "faster_whisper_available": True,
+                    "mode": "push_to_talk",
+                    "model": "tiny",
+                    "sounddevice_available": False,
+                },
+            )
+
+    def test_mic_turn_updates_real_simulator_and_reuses_text_turn(self) -> None:
+        audio = _pcm_wav()
+        chat = Mock(spec=_FakeChat)
+        chat.chat.return_value = '{"emotion":"happy","reply":"Hola"}'
+        mic = Mock(**{"record.return_value": audio})
+        stt = Mock(**{"transcribe.return_value": "  Hola desde el micrófono  "})
+        output = Mock()
+        with FaceSimulatorServer(FaceSimulatorConfig(host="127.0.0.1", port=0)) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                face = FaceExpressionClient(server.url)
+                bridge = LiveConversationBridge(
+                    chat, face_client=face, mic_recorder=mic, stt_engine=stt
+                )
+                with patch.object(face, "send", wraps=face.send) as send:
+                    turn = bridge.process_voice_turn(output_func=output)
+                self.assertTrue(turn.face_connected)
+                contracts = [invocation.args[0] for invocation in send.call_args_list]
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
+        self.assertEqual(
+            [(item.operational_state, item.emotion, item.speaking) for item in contracts],
+            [
+                ("listening", "curious", False),
+                ("thinking", "thinking", False),
+                ("speaking", "happy", True),
+                ("idle", "happy", False),
+            ],
+        )
+        self.assertEqual(mic.record.call_args.kwargs["max_audio_bytes"], 5_000_000)
+        self.assertEqual(mic.record.call_args.kwargs["max_audio_duration_ms"], 60_000)
+        stt.transcribe.assert_called_once_with(audio, language="es")
+        output.assert_called_once_with("Tú (mic)> Hola desde el micrófono")
+        chat.chat.assert_called_once_with("Hola desde el micrófono")
+
+    def test_empty_capture_or_transcript_returns_to_neutral(self) -> None:
+        for audio in (b"", _pcm_wav(0), _pcm_wav()):
+            with self.subTest(audio_length=len(audio)):
+                chat, face, mic, stt, output = Mock(), Mock(), Mock(), Mock(), Mock()
+                mic.record.return_value = audio
+                stt.transcribe.return_value = " \t "
+                bridge = LiveConversationBridge(
+                    chat, face_client=face, mic_recorder=mic, stt_engine=stt
+                )
+                self.assertIsNone(bridge.process_voice_turn(output_func=output))
+                contracts = [invocation.args[0] for invocation in face.send.call_args_list]
+                self.assertEqual([item.operational_state for item in contracts], ["listening", "idle"])
+                self.assertEqual(contracts[-1].emotion, "neutral")
+                self.assertFalse(contracts[-1].speaking)
+                chat.chat.assert_not_called()
+                if audio in (b"", _pcm_wav(0)):
+                    stt.transcribe.assert_not_called()
+                    output.assert_called_once_with("No se capturó audio.")
+                else:
+                    output.assert_called_once_with("No se detectó voz en la grabación.")
+
+    def test_voice_errors_are_sanitized_and_repl_can_continue(self) -> None:
+        for fault in ("microphone", "stt", "sounddevice"):
+            with self.subTest(fault=fault), patch.dict("sys.modules", {"sounddevice": None}):
+                chat, face, mic, stt = Mock(), Mock(), Mock(), Mock()
+                chat.chat.return_value = '{"emotion":"happy","reply":"Continúa"}'
+                mic.record.return_value = _pcm_wav()
+                if fault == "microphone":
+                    mic.record.side_effect = OSError("detalle privado del micrófono")
+                if fault == "stt":
+                    stt.transcribe.side_effect = RuntimeError("detalle privado del STT")
+                bridge = LiveConversationBridge(
+                    chat,
+                    face_client=face,
+                    mic_recorder=None if fault == "sounddevice" else mic,
+                    stt_engine=stt,
+                )
+                commands = iter(("/mic", "texto", "/salir"))
+                outputs = []
+                self.assertEqual(run_interactive_session(
+                    bridge, input_func=lambda _: next(commands), output_func=outputs.append
+                ), 0)
+                error = json.loads(outputs[0])
+                self.assertEqual(
+                    error["error_code"], "stt_unavailable" if fault == "stt" else "mic_unavailable"
+                )
+                self.assertNotIn("detalle privado", error["error"])
+                self.assertIn("[voice]", error["error"])
+                if fault == "sounddevice":
+                    self.assertIn("sounddevice", error["error"])
+                states = [invocation.args[0] for invocation in face.send.call_args_list]
+                self.assertEqual(states[1].operational_state, "error")
+                self.assertEqual(states[1].emotion, "concerned")
+                self.assertFalse(states[1].speaking)
+                chat.chat.assert_called_once_with("texto")
+
+    def test_ptt_rejects_config_that_allows_persistence_or_passive_capture(self) -> None:
+        original = VOICE_CONFIG.read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as temp:
+            config = Path(temp) / "voice.toml"
+            for setting, value in (
+                ("mode", '"always_on"'),
+                ("persist_audio", "true"),
+                ("persist_transcript", "true"),
+            ):
+                with self.subTest(setting=setting):
+                    previous = next(line for line in original.splitlines() if line.startswith(setting))
+                    config.write_text(original.replace(previous, f"{setting} = {value}"), encoding="utf-8")
+                    mic, chat, face = Mock(), Mock(), Mock()
+                    bridge = LiveConversationBridge(
+                        chat, face_client=face, voice_config=config, mic_recorder=mic
+                    )
+                    with self.assertRaises(ConversationBridgeError):
+                        bridge.process_voice_turn()
+                    mic.record.assert_not_called()
+                    chat.chat.assert_not_called()
+                    contract = face.send.call_args.args[0]
+                    self.assertEqual((contract.operational_state, contract.emotion), ("error", "concerned"))
+
+    def test_mic_and_hablar_read_enter_and_never_open_output_files(self) -> None:
+        def record(*, stop, on_started, **limits):
+            on_started()
+            self.assertTrue(stop.wait(2))
+            return _pcm_wav()
+
+        def read_only_open(path, mode="r", *args, **kwargs):
+            self.assertIn(mode, {"r", "rb"}, path)
+            return original_open(path, mode, *args, **kwargs)
+
+        mic = Mock(**{"record.side_effect": record})
+        stt = Mock(**{"transcribe.return_value": "En memoria"})
+        chat = Mock(**{"chat.return_value": "Listo"})
+        bridge = LiveConversationBridge(
+            chat, voice_config=VOICE_CONFIG, mic_recorder=mic, stt_engine=stt
+        )
+        commands = iter(("/mic", "", "/hablar", "", "/salir"))
+        output = Mock()
+        original_open = Path.open
+        with tempfile.TemporaryDirectory() as temp, chdir(temp):
+            with (
+                patch.object(Path, "open", read_only_open),
+                patch("builtins.open", side_effect=AssertionError("unexpected file open")),
+                patch("tempfile.NamedTemporaryFile", side_effect=AssertionError("unexpected temporary file")),
+            ):
+                self.assertEqual(run_interactive_session(
+                    bridge, input_func=lambda _: next(commands), output_func=output
+                ), 0)
+            self.assertEqual(list(Path(temp).iterdir()), [])
+        self.assertEqual(mic.record.call_count, 2)
+        self.assertEqual(chat.chat.call_args_list, [call("En memoria"), call("En memoria")])
+        self.assertEqual(output.call_args_list, [
+            call("Grabando... presiona Enter para detener"),
+            call("Tú (mic)> En memoria"),
+            call("IA [neutral]> Listo"),
+        ] * 2)
+
+    def test_stt_cli_settings_are_lazy_cached_and_replaced_by_repl_command(self) -> None:
+        mic = Mock(**{"record.return_value": _pcm_wav()})
+        chat = Mock(**{"chat.return_value": "Listo"})
+        with patch("ai_workspace.voice_pipeline.FasterWhisperEngine") as factory:
+            bridge = LiveConversationBridge(
+                chat, mic_recorder=mic, stt_model_override="tiny", stt_device_override="cpu"
+            )
+            factory.assert_not_called()
+            factory.return_value.transcribe.return_value = "Hola"
+            commands = iter(("/mic", "/hablar", "/stt small", "/mic", "/salir"))
+            self.assertEqual(run_interactive_session(
+                bridge, input_func=lambda _: next(commands), output_func=Mock()
+            ), 0)
+            self.assertEqual(factory.call_args_list, [
+                call("tiny", device="cpu", local_files_only=True),
+                call("small", device="cpu", local_files_only=True),
+            ])
+
+    def test_sounddevice_recorder_bounds_wav_by_size_and_duration(self) -> None:
+        class CallbackAbort(Exception):
+            pass
+
+        assert_raises = self.assertRaises
+
+        class FakeStream:
+            def __init__(self, **settings):
+                self.settings = settings
+
+            def __enter__(self):
+                with assert_raises(CallbackAbort):
+                    self.settings["callback"](b"\x01\x00" * 64, 64, None, False)
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+        for max_bytes, max_ms, frames in ((50, 1_000, 3), (1_000, 2, 32)):
+            with self.subTest(max_bytes=max_bytes, max_ms=max_ms):
+                stream_factory = Mock(side_effect=FakeStream)
+                fake_module = SimpleNamespace(
+                    RawInputStream=stream_factory, CallbackAbort=CallbackAbort
+                )
+                stop = threading.Event()
+                with (
+                    patch.dict("sys.modules", {"sounddevice": fake_module}),
+                    patch("ai_workspace.conversation_bridge.monotonic", return_value=0),
+                ):
+                    audio = SoundDevicePttRecorder().record(
+                        max_audio_bytes=max_bytes, max_audio_duration_ms=max_ms, stop=stop
+                    )
+                self.assertTrue(stop.is_set())
+                self.assertEqual(audio, _pcm_wav(frames))
+                self.assertEqual(stream_factory.call_args.kwargs["dtype"], "int16")
+
+    def test_capture_deadline_closes_stream_before_enter_and_transcription(self) -> None:
+        stream_closed = threading.Event()
+        release_enter = threading.Event()
+        commands = iter(("/mic", "/salir"))
+
+        def terminal_read(prompt):
+            if prompt:
+                return next(commands)
+            if not release_enter.wait(2):
+                raise EOFError
+            return ""
+
+        def transcribe(audio, *, language):
+            self.assertTrue(stream_closed.is_set())
+            self.assertFalse(release_enter.is_set())
+            self.assertEqual(audio, _pcm_wav(1))
+            return "Hola"
+
+        def display(line):
+            if line == "IA [neutral]> Listo":
+                release_enter.set()
+
+        class FakeStream:
+            def __init__(self, *, callback, **settings):
+                self.callback = callback
+
+            def __enter__(self):
+                self.callback(b"\x01\x00", 1, None, False)
+                return self
+
+            def __exit__(self, *args):
+                stream_closed.set()
+
+        fake_module = SimpleNamespace(RawInputStream=FakeStream)
+        stt = Mock()
+        stt.transcribe.side_effect = transcribe
+        chat = Mock()
+        chat.chat.return_value = "Listo"
+        bridge = LiveConversationBridge(chat, stt_engine=stt)
+        with (
+            patch.dict("sys.modules", {"sounddevice": fake_module}),
+            patch("ai_workspace.conversation_bridge.monotonic", side_effect=(0, 0, 61)),
+        ):
+            self.assertEqual(run_interactive_session(
+                bridge, input_func=terminal_read, output_func=display
+            ), 0)
+        self.assertTrue(release_enter.is_set())
+        chat.chat.assert_called_once_with("Hola")
 
 
 if __name__ == "__main__":

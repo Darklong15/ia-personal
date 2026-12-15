@@ -338,14 +338,21 @@ class TtsEngine(Protocol):
 class FasterWhisperEngine:
     backend = "faster_whisper"
 
-    def __init__(self, model: str = "small", device: str = "auto") -> None:
+    def __init__(
+        self,
+        model: str = "small",
+        device: str = "auto",
+        *,
+        local_files_only: bool = False,
+    ) -> None:
         try:
             from faster_whisper import WhisperModel
         except ImportError as error:
             raise VoiceDependencyError(
                 "faster-whisper is unavailable; install the voice extra"
             ) from error
-        self._model = WhisperModel(model, device=device)
+        options = {"local_files_only": True} if local_files_only else {}
+        self._model = WhisperModel(model, device=device, **options)
 
     def transcribe(self, audio_bytes: bytes, *, language: str) -> str:
         audio_input = _decode_wav_to_16k_mono_float32(audio_bytes)
