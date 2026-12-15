@@ -7,7 +7,9 @@ from unittest.mock import patch
 
 from ai_workspace import (
     EYE_SHAPES,
+    EYEWEAR_STYLES,
     FACE_STYLE_PRESETS,
+    HEADWEAR_STYLES,
     RENDER_MODES,
     CharacterPackRegistry,
     FaceStyleConfig,
@@ -19,13 +21,14 @@ from ai_workspace.face_style import MAX_PACK_MANIFEST_BYTES, MAX_SPRITE_BYTES
 class FaceStyleTests(unittest.TestCase):
     def test_catalogs_and_presets_are_immutable_and_round_trip(self) -> None:
         self.assertEqual(
-            ("rounded_rect", "circle", "pill", "visor", "pixel", "anime_shonen"),
+            ("rounded_rect", "circle", "pill", "visor", "pixel", "anime_shonen",
+             "comic_eyes", "manga_hero", "chibi_meme"),
             EYE_SHAPES,
         )
         self.assertEqual(("eyes", "pack"), RENDER_MODES)
         self.assertEqual(
             ("cyber_cyan", "minimal_white", "amber_retro", "emerald_hud",
-             "violet_neon", "shonen_aura"),
+             "violet_neon", "shonen_aura", "shonen_spark", "lofi_dev", "chibi_fun", "comic_clean"),
             tuple(FACE_STYLE_PRESETS),
         )
         self.assertEqual(FaceStyleConfig(), FACE_STYLE_PRESETS["cyber_cyan"])
@@ -38,6 +41,42 @@ class FaceStyleTests(unittest.TestCase):
             FACE_STYLE_PRESETS["custom"] = FaceStyleConfig()
         with self.assertRaises(FrozenInstanceError):
             FACE_STYLE_PRESETS["cyber_cyan"].glow = 0.0
+
+    def test_accessory_catalogs_and_legacy_style_defaults(self) -> None:
+        self.assertEqual(
+            ("none", "glasses_round", "glasses_rect", "sunglasses", "monocle"), EYEWEAR_STYLES
+        )
+        self.assertEqual(("none", "headphones", "cap", "bow", "cat_ears", "crown"), HEADWEAR_STYLES)
+        defaults = {
+            "eyewear": "none", "headwear": "none", "accessory_color": "#F8FAFC",
+            "show_blush": False, "show_mouth": False,
+        }
+        for name in ("cyber_cyan", "minimal_white", "amber_retro",
+                     "emerald_hud", "violet_neon", "shonen_aura"):
+            with self.subTest(preset=name):
+                existing = FACE_STYLE_PRESETS[name]
+                legacy = {key: value for key, value in existing.to_dict().items()
+                          if key not in defaults}
+                self.assertEqual(existing.to_dict(), legacy | defaults)
+                self.assertEqual(existing, FaceStyleConfig.from_dict(legacy))
+        for eyewear in EYEWEAR_STYLES:
+            self.assertEqual(eyewear, FaceStyleConfig(eyewear=eyewear).eyewear)
+        for headwear in HEADWEAR_STYLES:
+            self.assertEqual(headwear, FaceStyleConfig(headwear=headwear).headwear)
+        self.assertEqual("#beE012", FaceStyleConfig(accessory_color="#beE012").accessory_color)
+
+    def test_combined_presets_configure_eyes_and_accessories(self) -> None:
+        for name, expected in {
+            "shonen_spark": ("manga_hero", "none", "none", False, True),
+            "lofi_dev": ("comic_eyes", "glasses_round", "headphones", False, False),
+            "chibi_fun": ("chibi_meme", "none", "cat_ears", True, True),
+            "comic_clean": ("comic_eyes", "none", "none", False, False),
+        }.items():
+            with self.subTest(preset=name):
+                style = FACE_STYLE_PRESETS[name]
+                self.assertEqual(expected, (
+                    style.shape, style.eyewear, style.headwear, style.show_blush, style.show_mouth,
+                ))
 
     def test_custom_style_accepts_hex_slug_and_numeric_boundaries(self) -> None:
         for shape in EYE_SHAPES:
@@ -64,6 +103,11 @@ class FaceStyleTests(unittest.TestCase):
             "right_color": [""],
             "alert_color": ["123456"],
             "background_color": ["# xyz12"],
+            "accessory_color": ["private-value", "#FFF", "#FF0011AA", "#FF0011\n", "#ZZ0011", 0],
+            "eyewear": ["private-value", [], False],
+            "headwear": ["private-value", {}, 1],
+            "show_blush": [0, 1, "false", None],
+            "show_mouth": [0, 1, "true", None],
             "glow": [-.1, 1.1, True, float("nan"), float("inf"), 10**400, "0.5"],
             "eye_scale": [.59, 1.41, False],
             "eye_spacing": [.69, 1.41, float("-inf")],

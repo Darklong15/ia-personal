@@ -104,7 +104,9 @@ from .skill_registry import (
 from .face_simulator import FaceSimulatorConfig, FaceSimulatorError, FaceSimulatorServer
 from .face_style import (
     EYE_SHAPES,
+    EYEWEAR_STYLES,
     FACE_STYLE_PRESETS,
+    HEADWEAR_STYLES,
     RENDER_MODES,
     CharacterPackRegistry,
     FaceStyleConfig,
@@ -209,7 +211,9 @@ __all__ = [
     "FaceSimulatorServer",
     "CharacterPackRegistry",
     "EYE_SHAPES",
+    "EYEWEAR_STYLES",
     "FACE_STYLE_PRESETS",
+    "HEADWEAR_STYLES",
     "RENDER_MODES",
     "FaceStyleConfig",
     "FaceStyleError",

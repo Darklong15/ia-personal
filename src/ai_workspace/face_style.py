@@ -21,7 +21,12 @@ from unicodedata import category
 from .voice_emotion import EMOTION_CATALOG
 
 
-EYE_SHAPES = ("rounded_rect", "circle", "pill", "visor", "pixel", "anime_shonen")
+EYE_SHAPES = (
+    "rounded_rect", "circle", "pill", "visor", "pixel", "anime_shonen",
+    "comic_eyes", "manga_hero", "chibi_meme",
+)
+EYEWEAR_STYLES = ("none", "glasses_round", "glasses_rect", "sunglasses", "monocle")
+HEADWEAR_STYLES = ("none", "headphones", "cap", "bow", "cat_ears", "crown")
 RENDER_MODES = ("eyes", "pack")
 DEFAULT_PACKS_DIR = Path(".ai-workspace/face/packs")
 MAX_PACK_MANIFEST_BYTES = 16 * 1024
@@ -29,7 +34,7 @@ MAX_SPRITE_BYTES = 512 * 1024
 SPRITE_TYPES = MappingProxyType({".png": "image/png", ".svg": "image/svg+xml"})
 _PRESET_NAMES = (
     "cyber_cyan", "minimal_white", "amber_retro", "emerald_hud", "violet_neon",
-    "shonen_aura",
+    "shonen_aura", "shonen_spark", "lofi_dev", "chibi_fun", "comic_clean",
 )
 _COLOR = re.compile(r"#[0-9a-fA-F]{6}")
 _PACK_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -60,6 +65,11 @@ class FaceStyleConfig:
     eye_spacing: float = 1.0
     corner_radius: float = 0.6
     pack_id: str | None = None
+    eyewear: str = "none"
+    headwear: str = "none"
+    accessory_color: str = "#F8FAFC"
+    show_blush: bool = False
+    show_mouth: bool = False
 
     def __post_init__(self) -> None:
         for field, choices in (
@@ -67,14 +77,21 @@ class FaceStyleConfig:
             ("render_mode", RENDER_MODES),
             ("preset", (*_PRESET_NAMES, "custom")),
             ("shape", EYE_SHAPES),
+            ("eyewear", EYEWEAR_STYLES),
+            ("headwear", HEADWEAR_STYLES),
         ):
             value = getattr(self, field)
             if type(value) is not str or value not in choices:
                 raise FaceStyleError(f"{field} is invalid")
-        for field in ("left_color", "right_color", "alert_color", "background_color"):
+        for field in (
+            "left_color", "right_color", "alert_color", "background_color", "accessory_color",
+        ):
             value = getattr(self, field)
             if type(value) is not str or not _COLOR.fullmatch(value):
                 raise FaceStyleError(f"{field} must use #RRGGBB")
+        for field in ("show_blush", "show_mouth"):
+            if type(getattr(self, field)) is not bool:
+                raise FaceStyleError(f"{field} must be a boolean")
         for field, (minimum, maximum) in STYLE_RANGES.items():
             value = getattr(self, field)
             if type(value) not in (int, float) or not minimum <= value <= maximum:
@@ -114,6 +131,24 @@ FACE_STYLE_PRESETS: Mapping[str, FaceStyleConfig] = MappingProxyType({
     "shonen_aura": FaceStyleConfig(
         preset="shonen_aura", shape="anime_shonen", left_color="#52ECFF", right_color="#FFAF55",
         background_color="#080918", glow=0.9,
+    ),
+    "shonen_spark": FaceStyleConfig(
+        preset="shonen_spark", shape="manga_hero", left_color="#52ECFF", right_color="#FFD166",
+        alert_color="#FF5C81", background_color="#0A1024", glow=0.82, show_mouth=True,
+    ),
+    "lofi_dev": FaceStyleConfig(
+        preset="lofi_dev", shape="comic_eyes", left_color="#FFE2BE", right_color="#F7C9B6",
+        background_color="#241B2B", glow=0.1, eyewear="glasses_round", headwear="headphones",
+        accessory_color="#D8A0B2",
+    ),
+    "chibi_fun": FaceStyleConfig(
+        preset="chibi_fun", shape="chibi_meme", left_color="#FFC9ED", right_color="#BDF8F0",
+        background_color="#21163B", glow=0.28, headwear="cat_ears", accessory_color="#E9AEFF",
+        show_blush=True, show_mouth=True,
+    ),
+    "comic_clean": FaceStyleConfig(
+        preset="comic_clean", shape="comic_eyes", left_color="#FFFFFF", right_color="#FFFFFF",
+        background_color="#101018", glow=0,
     ),
 })
 
