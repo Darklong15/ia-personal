@@ -13,10 +13,41 @@ persist_audio = false
 persist_transcript = false
 
 [voice.qwen_tts]
-model = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
 device = "cuda:0"
 dtype = "bfloat16"
 attn_implementation = "sdpa"
 language = "Spanish"
-profile = "jarvis_clasico"
-instruct = "Voz masculina de 35 años, timbre barítono claro y sofisticado, tono sereno, analítico y de absoluta confianza, ritmo ágil pero controlado, dicción muy limpia y pausas naturales, como un asistente inteligente de alta ingeniería."
+profile = "v14_fusion_equilibrada"
+
+[voice.qwen_tts.profiles.jarvis_clasico]
+model = "Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign"
+mode = "voice_design"
+instruct = "Voz masculina de 35 a�os, timbre bar�tono claro y sofisticado, tono sereno, anal�tico y de absoluta confianza, ritmo �gil pero controlado, dicci�n muy limpia y pausas naturales, como un asistente inteligente de alta ingenier�a."
+ref_audio_path = ""
+ref_audio_sha256 = ""
+ref_text_path = ""
+ref_text = ""
+
+[voice.qwen_tts.profiles.v14_fusion_equilibrada]
+model = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
+mode = "voice_clone"
+instruct = "An exceptionally pleasant and sophisticated young adult male voice around 23 years old. A clean, natural medium-light tenor with smooth, gently rounded and luminous resonance. Speaking authentic neutral Latin American Mexican Spanish with relaxed natural pronunciation, strictly no Castilian accent. A balanced combination of an advanced futuristic AI assistant and a warm, intelligent personal companion. Intelligent, precise, elegant, friendly, approachable and quietly confident. A subtle natural smile in the voice, with genuine curiosity and positive energy. Precise and effortless articulation, soft consonants, rounded vowels and clean comfortable s-sounds. Smooth conversational pacing around 145 words per minute. Natural melodic variation, engaging intonation and subtle emphasis on important words. A youthful and sophisticated futuristic presence without sounding artificial or robotic. Communicate intelligence through clarity, precision and confidence rather than deep pitch. Maintain a comfortable and consistent vocal identity suitable for extended conversations. Energetic without being exhausting. Elegant without being excessively formal. Friendly without sounding childish. Confident without sounding intimidating. Avoid deep bass, heavy baritone, mature vocal texture, vocal fry, nasal harshness, excessive breathiness, metallic effects, theatrical acting and commercial announcer delivery."
+ref_audio_path = ".ai-workspace/voice/v14/reference/V14_fusion_equilibrada_RAW.wav"
+ref_audio_sha256 = ""
+ref_text_path = ""
+ref_text = ""
+
+[voice.dsp]
+enabled = true
+version = "1.0.0"
+dc_offset_removal = true
+reflective_padding_ms = 100.0
+eq_frequencies_hz = [0, 75, 130, 260, 500, 1500, 3200, 6500, 9500, 12000]
+eq_gains_db = [-26.5, -8.5, -2.0, -0.5, -0.5, 1.25, 1.6, -1.25, 0.25, 0.25]
+threshold_dbfs = -20.0
+ratio = 1.5
+attack_ms = 20.0
+release_ms = 150.0
+target_rms_dbfs = -19.0
+maximum_gain_db = 6.0
+peak_ceiling_dbfs = -2.0

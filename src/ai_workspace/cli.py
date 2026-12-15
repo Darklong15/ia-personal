@@ -106,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     classify = subparsers.add_parser(
-        "classify", help="clasifica una tarea y evalúa sus límites"
+        "classify", help="clasifica una tarea y eval�a sus l�mites"
     )
     _add_policy_arguments(classify)
 
@@ -117,7 +117,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_routing_arguments(plan)
 
     dry_run = subparsers.add_parser(
-        "dry-run", help="prepara una invocación sanitizada sin ejecutarla"
+        "dry-run", help="prepara una invocaci�n sanitizada sin ejecutarla"
     )
     _add_policy_arguments(dry_run)
     _add_routing_arguments(dry_run)
@@ -151,7 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     local_run.add_argument("--simulate", action="store_true")
 
     gemini_run = subparsers.add_parser(
-        "gemini-run", help="ejecuta Gemini CLI con autorización y auditoría"
+        "gemini-run", help="ejecuta Gemini CLI con autorizaci�n y auditor�a"
     )
     _add_policy_arguments(gemini_run)
     _add_routing_arguments(gemini_run)
@@ -170,7 +170,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     chatgpt_run = subparsers.add_parser(
-        "chatgpt-run", help="ejecuta la API Responses con autorización y auditoría"
+        "chatgpt-run", help="ejecuta la API Responses con autorizaci�n y auditor�a"
     )
     _add_policy_arguments(chatgpt_run)
     _add_routing_arguments(chatgpt_run)
@@ -221,7 +221,7 @@ def build_parser() -> argparse.ArgumentParser:
     orchestrate.add_argument(
         "--interactive-approval",
         action="store_true",
-        help="solicita confirmación terminal y emite una aprobación HMAC efímera",
+        help="solicita confirmaci�n terminal y emite una aprobaci�n HMAC ef�mera",
     )
     orchestrate.add_argument(
         "--audit-ledger", type=Path, default=DEFAULT_AUDIT_LEDGER
@@ -247,19 +247,19 @@ def build_parser() -> argparse.ArgumentParser:
     cache_mode.add_argument(
         "--use-cache",
         action="store_true",
-        help="activa la caché local sanitizada para esta ejecución",
+        help="activa la cach� local sanitizada para esta ejecuci�n",
     )
     cache_mode.add_argument(
         "--no-cache",
         action="store_false",
         dest="use_cache",
-        help="desactiva explícitamente la caché local (predeterminado)",
+        help="desactiva expl�citamente la cach� local (predeterminado)",
     )
     orchestrate.set_defaults(use_cache=False)
     orchestrate.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
 
     cache = subparsers.add_parser(
-        "cache", help="consulta o limpia la caché local sanitizada"
+        "cache", help="consulta o limpia la cach� local sanitizada"
     )
     cache_commands = cache.add_subparsers(dest="cache_command", required=True)
     for command in ("stats", "clear"):
@@ -267,7 +267,7 @@ def build_parser() -> argparse.ArgumentParser:
         cache_command.add_argument("--cache-dir", type=Path, default=DEFAULT_CACHE_DIR)
 
     summary = subparsers.add_parser(
-        "summary", help="guarda resúmenes estructurados y sanitizados"
+        "summary", help="guarda res�menes estructurados y sanitizados"
     )
     summary_commands = summary.add_subparsers(
         dest="summary_command", required=True
@@ -300,11 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
     resume.add_argument("--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT)
 
     audit = subparsers.add_parser(
-        "audit", help="registra y verifica metadatos sanitizados de ejecución"
+        "audit", help="registra y verifica metadatos sanitizados de ejecuci�n"
     )
     audit_commands = audit.add_subparsers(dest="audit_command", required=True)
     record = audit_commands.add_parser(
-        "record", help="añade un evento sanitizado a la bitácora"
+        "record", help="a�ade un evento sanitizado a la bit�cora"
     )
     record.add_argument("--ledger", type=Path, default=DEFAULT_AUDIT_LEDGER)
     record.add_argument("--task-id", required=True)
@@ -344,7 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     keygen.add_argument("--key-file", type=Path, default=DEFAULT_APPROVAL_KEY)
     issue = approval_commands.add_parser(
-        "issue", help="emite una aprobación para un contrato exacto"
+        "issue", help="emite una aprobaci�n para un contrato exacto"
     )
     issue.add_argument("--key-file", type=Path, default=DEFAULT_APPROVAL_KEY)
     issue.add_argument("--output", type=Path, required=True)
@@ -359,7 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_approval_scope_arguments(verify)
 
     providers = subparsers.add_parser(
-        "providers", help="lista y valida proveedores de ejecución"
+        "providers", help="lista y valida proveedores de ejecuci�n"
     )
     provider_commands = providers.add_subparsers(
         dest="providers_command", required=True
@@ -412,11 +412,11 @@ def build_parser() -> argparse.ArgumentParser:
     api_serve.add_argument(
         "--dry-run",
         action="store_true",
-        help="evalúa configuración y enlace efectivo sin abrir sockets",
+        help="eval�a configuraci�n y enlace efectivo sin abrir sockets",
     )
 
     voice_status = subparsers.add_parser(
-        "voice-status", help="valida la configuración de voz local opcional"
+        "voice-status", help="valida la configuraci�n de voz local opcional"
     )
     voice_status.add_argument("--config", type=Path, default=DEFAULT_VOICE_CONFIG)
 
@@ -458,7 +458,7 @@ def _add_routing_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--local-only",
         action="store_true",
-        help="prohíbe proveedores remotos para esta planificación",
+        help="proh�be proveedores remotos para esta planificaci�n",
     )
 
 
@@ -1032,6 +1032,7 @@ def _run_voice_status(args: argparse.Namespace) -> int:
     }
     availability = {
         "qwen_tts": _optional_module_available("qwen_tts"),
+        "dsp_numpy": _optional_module_available("numpy"),
         "cuda": _passive_cuda_available(),
     }
     try:
