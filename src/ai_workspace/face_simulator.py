@@ -1,12 +1,25 @@
-"""Local HTTP simulator for the versioned eye expression contract."""
+"""Local loopback simulator for expressions, face styles and Character Packs."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
 import socket
 from socketserver import TCPServer
+from threading import Lock
+from urllib.parse import quote, unquote
+
+from .face_style import (
+    DEFAULT_PACKS_DIR,
+    EYE_SHAPES,
+    FACE_STYLE_PRESETS,
+    STYLE_RANGES,
+    CharacterPackRegistry,
+    FaceStyleConfig,
+    FaceStyleError,
+)
 
 from .voice_emotion import (
     EMOTION_CATALOG,
@@ -20,6 +33,9 @@ DEFAULT_FACE_HOST = "127.0.0.1"
 DEFAULT_FACE_PORT = 8766
 MAX_EXPRESSION_BYTES = 1024
 _EXPRESSION_PATH = "/api/expression"
+_STYLE_PATH = "/api/style"
+_PACKS_PATH = "/api/packs/"
+_MAX_STYLE_BYTES = 1024
 _DEFAULT_EXPRESSION = create_expression_state(operational_state="idle")
 
 
@@ -32,6 +48,8 @@ class FaceSimulatorConfig:
     host: str = DEFAULT_FACE_HOST
     port: int = DEFAULT_FACE_PORT
     expression: ExpressionStateContract = _DEFAULT_EXPRESSION
+    style: FaceStyleConfig = FACE_STYLE_PRESETS["cyber_cyan"]
+    packs_dir: Path | str = DEFAULT_PACKS_DIR
 
     def __post_init__(self) -> None:
         if type(self.host) is not str or self.host not in ("127.0.0.1", "::1"):
@@ -40,6 +58,10 @@ class FaceSimulatorConfig:
             raise FaceSimulatorError("port is outside the allowed range")
         if type(self.expression) is not ExpressionStateContract:
             raise FaceSimulatorError("initial expression is invalid")
+        if type(self.style) is not FaceStyleConfig:
+            raise FaceSimulatorError("initial style is invalid")
+        if not isinstance(self.packs_dir, (str, Path)):
+            raise FaceSimulatorError("packs directory is invalid")
 
     @property
     def url_host(self) -> str:
@@ -47,10 +69,13 @@ class FaceSimulatorConfig:
 
     def to_dict(self) -> dict[str, object]:
         """Return the validated startup configuration without opening a socket."""
+        packs = CharacterPackRegistry(self.packs_dir)
         return {
             "host": self.host,
             "port": self.port,
             "expression": self.expression.to_dict(),
+            "style": packs.effective_style(self.style).to_dict(),
+            "packs_count": len(packs.list_packs()),
         }
 
 
@@ -73,6 +98,22 @@ def _parse_expression(body: bytes) -> ExpressionStateContract:
     return ExpressionStateContract.from_dict(_DEFAULT_EXPRESSION.to_dict() | data)
 
 
+def _parse_style(body: bytes, current: FaceStyleConfig) -> FaceStyleConfig:
+    """Apply a preset or partial style fields to the current style."""
+    data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+    if type(data) is not dict:
+        raise FaceStyleError("invalid style fields")
+    preset = data.get("preset")
+    baseline = FACE_STYLE_PRESETS.get(preset, current) if type(preset) is str else current
+    style = FaceStyleConfig.from_dict(baseline.to_dict() | data)
+    reference = FACE_STYLE_PRESETS.get(style.preset)
+    if reference is not None and replace(
+        style, render_mode="eyes", pack_id=None
+    ) != reference:
+        style = replace(style, preset="custom")
+    return style
+
+
 class _FaceRequestHandler(BaseHTTPRequestHandler):
     server: FaceSimulatorServer
     timeout = 3
@@ -92,11 +133,18 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header(
-            "Content-Security-Policy",
-            "default-src 'none'; script-src 'unsafe-inline'; "
-            "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
-        )
+        if content_type.startswith("image/"):
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if content_type == "image/svg+xml":
+            policy = "default-src 'none'; style-src 'unsafe-inline'"
+        else:
+            policy = (
+                "default-src 'none'; script-src 'unsafe-inline'; "
+                "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
+            )
+            if content_type.startswith("text/html"):
+                policy += "; img-src 'self'"
+        self.send_header("Content-Security-Policy", policy)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -118,6 +166,10 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             self._send(200, "text/html; charset=utf-8", _HTML)
         elif self.path == _EXPRESSION_PATH:
             self._json(200, self.server.expression.to_dict())
+        elif self.path == _STYLE_PATH:
+            self._send_style(self.server.style)
+        elif self.path.startswith(_PACKS_PATH):
+            self._serve_pack(self.path.removeprefix(_PACKS_PATH))
         else:
             self.send_error(404)
 
@@ -125,9 +177,10 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         if not self._valid_authority():
             self.send_error(400)
             return
-        if self.path != _EXPRESSION_PATH:
+        if self.path not in (_EXPRESSION_PATH, _STYLE_PATH):
             self.send_error(404)
             return
+        limit = _MAX_STYLE_BYTES if self.path == _STYLE_PATH else MAX_EXPRESSION_BYTES
         origins = self.headers.get_all("Origin")
         lengths = self.headers.get_all("Content-Length", [])
         if (
@@ -137,18 +190,27 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             or len(lengths) != 1
             or not lengths[0].isascii()
             or not lengths[0].isdecimal()
-            or len(lengths[0]) > len(str(MAX_EXPRESSION_BYTES))
+            or len(lengths[0]) > len(str(limit))
         ):
             self.send_error(400)
             return
         size = int(lengths[0])
-        if not 0 < size <= MAX_EXPRESSION_BYTES:
+        if not 0 < size <= limit:
             self.send_error(400)
             return
         try:
             body = self.rfile.read(size)
             if len(body) != size:
-                raise ValueError("incomplete expression")
+                raise ValueError("incomplete request")
+            if self.path == _STYLE_PATH:
+                with self.server.style_lock:
+                    style = _parse_style(body, self.server.style)
+                    # A valid slug with an unavailable pack degrades to eyes.
+                    # Malformed style fields are rejected during parsing.
+                    style = self.server.packs.effective_style(style)
+                    self.server.style = style
+                self._send_style(style)
+                return
             expression = _parse_expression(body)
         except (ValueError, RecursionError, TimeoutError):
             self.send_error(400)
@@ -158,12 +220,67 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         self._json(200, expression.to_dict())
 
 
+    def _send_style(self, style: FaceStyleConfig) -> None:
+        packs = self.server.packs.list_packs()
+        if style.render_mode == "pack" and all(pack.pack_id != style.pack_id for pack in packs):
+            style = replace(style, render_mode="eyes", pack_id=None)
+        self._json(200, {
+            "style": style.to_dict(),
+            "presets": list(FACE_STYLE_PRESETS),
+            "shapes": EYE_SHAPES,
+            "packs": [pack.to_dict() for pack in packs],
+        })
+
+    def _serve_pack(self, path: str) -> None:
+        pack_id, *parts = path.split("/")
+        if not parts:
+            pack = self.server.packs.load(pack_id)
+            if pack is None:
+                self.send_error(404)
+                return
+            prefix = f"{_PACKS_PATH}{pack_id}/sprites/"
+            sprites = {emotion: pack.resolve_sprite(emotion) for emotion in EMOTION_CATALOG}
+            speaking = {
+                emotion: pack.resolve_sprite(emotion, speaking=True) for emotion in EMOTION_CATALOG
+            }
+            self._json(200, {
+                "sprites": {emotion: prefix + quote(filename) for emotion, filename in sprites.items()},
+                "speaking_sprites": {
+                    emotion: prefix + quote(filename)
+                    for emotion, filename in speaking.items()
+                    if filename != sprites[emotion]
+                },
+            })
+            return
+
+        if len(parts) < 2 or parts[0] != "sprites":
+            self.send_error(404)
+            return
+        try:
+            segments = [unquote(part, errors="strict") for part in parts[1:]]
+        except UnicodeError:
+            self.send_error(400)
+            return
+        if any("/" in segment for segment in segments):
+            self.send_error(400)
+            return
+        sprite = self.server.packs.read_sprite(pack_id, "/".join(segments))
+        if sprite is None:
+            self.send_error(404)
+            return
+        content_type, body = sprite
+        self._send(200, content_type, body)
+
+
 class FaceSimulatorServer(ThreadingHTTPServer):
     """Serve the face and its current expression on literal loopback only."""
 
     def __init__(self, config: FaceSimulatorConfig) -> None:
         self.config = config
         self.expression = config.expression
+        self.packs = CharacterPackRegistry(config.packs_dir)
+        self.style = self.packs.effective_style(config.style)
+        self.style_lock = Lock()
         if config.host == "::1":
             self.address_family = socket.AF_INET6
         try:
@@ -222,6 +339,15 @@ input { accent-color: #38F2FF; }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
 pre { margin: 0; overflow: auto; padding: 10px; background: #0a1013;
   border: 1px solid #324851; border-radius: 5px; }
+select { color: inherit; background: #1a272d; border: 1px solid #43606b;
+  border-radius: 5px; padding: 4px 6px; font: inherit; min-width: 0; }
+.style-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px; margin: 10px 0; }
+.style-grid label { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.style-grid .wide { grid-column: 1 / -1; }
+.style-grid input[type="color"] { width: 32px; padding: 0; }
+#pack-note { color: #b9ccd3; }
+#style-status { color: #ffb295; }
 #status { min-height: 1.3em; margin: 8px 0; color: #ffb295; }
 </style>
 </head>
@@ -233,7 +359,7 @@ pre { margin: 0; overflow: auto; padding: 10px; background: #0a1013;
 <div class="viewport"><canvas width="240" height="240" aria-label="Digital eyes"></canvas></div>
 <figcaption><span>240 × 240 px</span><button id="zoom" aria-pressed="false">Zoom 1x / 2x</button></figcaption>
 </figure>
-<aside aria-label="Expression controls">
+<aside aria-label="Expression and style controls">
 <section><h2 id="emotion-title">Emotion</h2>
 <div class="buttons" id="emotion" role="group" aria-labelledby="emotion-title"></div></section>
 <section><h2 id="state-title">Operational state</h2>
@@ -248,6 +374,25 @@ pre { margin: 0; overflow: auto; padding: 10px; background: #0a1013;
 <p id="status" role="status"></p>
 </section>
 <section><h2>Expression JSON v1.0</h2><pre id="contract"></pre></section>
+<section aria-labelledby="style-title">
+<h2 id="style-title">Estilo y Character Pack</h2>
+<div class="buttons" id="presets" role="group" aria-label="Presets"></div>
+<div class="style-grid">
+<label>Modo <select id="render_mode" disabled>
+<option value="eyes">Ojos</option><option value="pack">Character Pack</option>
+</select></label>
+<label>Forma <select id="shape"></select></label>
+<label>Ojo izquierdo <input id="left_color" type="color"></label>
+<label>Ojo derecho <input id="right_color" type="color"></label>
+<label>Alerta <input id="alert_color" type="color"></label>
+<label>Fondo <input id="background_color" type="color"></label>
+<label class="wide">Character Pack <select id="pack_id"></select></label>
+</div>
+<div id="style-sliders"></div>
+<p id="pack-note" hidden></p>
+<div class="actions"><button id="refresh-style">Actualizar packs</button>
+<span id="style-status" role="status"></span></div>
+</section>
 </aside>
 </div>
 </main>
@@ -278,7 +423,9 @@ const poses = {
 const $ = id => document.getElementById(id);
 const canvas = document.querySelector("canvas");
 const ctx = canvas.getContext("2d");
-const cyan = "#38F2FF", cold = "#E6FBFF", warning = "#FF7950";
+let style = __DEFAULT_STYLE__;
+let availablePacks = [];
+let packManifest, packGeneration = 0;
 const mix = (a, b, t) => a + (b - a) * t;
 const ease = value => {
   const t = Math.max(0, Math.min(1, value));
@@ -397,14 +544,162 @@ $("zoom").onclick = event => {
   event.currentTarget.setAttribute("aria-pressed", String(canvas.classList.toggle("zoom")));
 };
 
-function eye(x, y, width, height, angle, radius, top, bottom, color) {
-  ctx.save();
-  ctx.translate(x, y);
-  ctx.rotate(angle);
-  const w = width / 2, h = height / 2;
+const styleEndpoint = "/api/style";
+const styleSliders = __STYLE_RANGES__;
+const styleLabels = {
+  glow: "Brillo", eye_scale: "Tamaño", eye_spacing: "Separación", corner_radius: "Redondez"
+};
+const colorFields = ["left_color", "right_color", "alert_color", "background_color"];
+const styleFields = ["shape", ...colorFields, ...Object.keys(styleSliders)];
+let styleWrites = Promise.resolve();
+
+function option(value, name = value) {
+  const entry = document.createElement("option");
+  entry.value = value;
+  entry.textContent = name;
+  return entry;
+}
+
+for (const [field, [min, max]] of Object.entries(styleSliders)) {
+  const label = document.createElement("label");
+  label.className = "slider";
+  label.append(styleLabels[field]);
+  const output = document.createElement("output");
+  output.id = field + "-value";
+  const input = document.createElement("input");
+  Object.assign(input, {id: field, type: "range", min, max, step: .01});
+  output.setAttribute("for", field);
+  input.oninput = () => { output.value = input.value; };
+  label.append(output, input);
+  $("style-sliders").append(label);
+}
+
+function applyStyle(data, refreshPack) {
+  const previousId = style.render_mode === "pack" ? style.pack_id : null;
+  style = data.style;
+  availablePacks = data.packs;
+  $("presets").replaceChildren(...data.presets.map(preset => {
+    const button = document.createElement("button");
+    button.textContent = preset;
+    button.setAttribute("aria-pressed", String(preset === style.preset));
+    button.onclick = () => updateStyle({preset});
+    return button;
+  }));
+  $("shape").replaceChildren(...data.shapes.map(shape => option(shape)));
+  $("pack_id").replaceChildren(
+    option("", "Seleccionar pack"), ...availablePacks.map(pack => option(pack.pack_id, pack.name))
+  );
+  $("pack_id").options[0].disabled = true;
+  $("pack_id").disabled = availablePacks.length === 0;
+  $("pack_id").value = style.pack_id || "";
+  if ($("pack_id").selectedIndex < 0) $("pack_id").selectedIndex = 0;
+  $("render_mode").disabled = false;
+  $("render_mode").options[1].disabled = availablePacks.length === 0;
+  $("render_mode").value = style.render_mode;
+  $("pack-note").hidden = availablePacks.length !== 0;
+  $("pack-note").textContent = "Instala un pack válido en .ai-workspace/face/packs/ " +
+    "o en la carpeta indicada con --packs-dir.";
+  for (const field of styleFields) {
+    const input = $(field);
+    input.disabled = false;
+    input.value = style[field];
+    if (field in styleSliders) $(field + "-value").value = input.value;
+  }
+  const id = style.render_mode === "pack" ? style.pack_id : null;
+  if (id !== previousId || refreshPack) {
+    packManifest = null;
+    const generation = ++packGeneration;
+    if (id) loadPack(id, generation);
+  }
+}
+
+function updateStyle(change) {
+  styleWrites = styleWrites.then(async () => {
+    $("style-status").textContent = "";
+    try {
+      const options = change ? {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify(change)
+      } : {};
+      const response = await fetch(styleEndpoint, {cache: "no-store", ...options});
+      if (!response.ok) throw new Error("Style request failed");
+      const data = await response.json();
+      applyStyle(data, !change);
+      if (change?.render_mode === "pack" && style.render_mode === "eyes") {
+        $("style-status").textContent = "Pack no disponible. Se muestran los ojos.";
+      }
+    } catch {
+      $("style-status").textContent = "No se pudo actualizar el estilo.";
+    }
+  });
+}
+
+for (const field of styleFields) {
+  $(field).disabled = true;
+  $(field).onchange = event => updateStyle({
+    [field]: field in styleSliders ? Number(event.target.value) : event.target.value
+  });
+}
+$("pack_id").disabled = true;
+$("pack_id").onchange = event => updateStyle({render_mode: "pack", pack_id: event.target.value});
+$("render_mode").onchange = event => updateStyle(event.target.value === "pack" ? {
+  render_mode: "pack", pack_id: $("pack_id").value || availablePacks[0].pack_id
+} : {render_mode: "eyes"});
+$("refresh-style").onclick = () => updateStyle();
+updateStyle();
+
+async function loadPack(id, generation) {
+  try {
+    const response = await fetch("/api/packs/" + encodeURIComponent(id), {cache: "no-store"});
+    if (!response.ok) throw new Error("Pack unavailable");
+    const manifest = await response.json();
+    if (generation === packGeneration) packManifest = {...manifest, images: new Map()};
+  } catch {
+    if (generation === packGeneration) {
+      $("style-status").textContent = "Pack no disponible. Se muestran los ojos.";
+    }
+  }
+}
+
+function loadedSprite(url) {
+  if (!url) return null;
+  const images = packManifest.images;
+  if (!images.has(url)) {
+    const image = new Image();
+    image.src = url;
+    images.set(url, image);
+  }
+  const image = images.get(url);
+  return image.complete && image.naturalWidth && image.naturalHeight ? image : null;
+}
+
+function drawPack(t) {
+  if (!packManifest) return false;
+  const {sprites, speaking_sprites: speakingSprites} = packManifest;
+  const emotion = contract.emotion;
+  const resting = loadedSprite(sprites[emotion]) || loadedSprite(sprites.neutral);
+  const mouth = contract.speaking
+    ? loadedSprite(speakingSprites[emotion])
+    : null;
+  const image = mouth && (!resting || Math.sin(t * 23) > 0) ? mouth : resting;
+  if (!image) return false;
+  const scale = Math.min(224 / image.naturalWidth, 224 / image.naturalHeight);
+  const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
+  const bounce = contract.speaking && !mouth ? Math.abs(Math.sin(t * 14)) * 4 : 0;
+  ctx.drawImage(image, (240 - w) / 2, (240 - h) / 2 - bounce, w, h);
+  return true;
+}
+
+function polygon(points) {
+  ctx.moveTo(...points[0]);
+  for (let i = 1; i < points.length; i++) ctx.lineTo(...points[i]);
+  ctx.closePath();
+}
+
+function roundedEye(w, h, radius, top, bottom) {
   const r = Math.min(radius, h, w);
-  const upper = Math.min(top, bottom + height - 2);
-  ctx.beginPath();
+  const upper = Math.min(top, bottom + 2 * h - 2);
   ctx.moveTo(-w + r, -h);
   ctx.quadraticCurveTo(0, -h + upper, w - r, -h);
   ctx.quadraticCurveTo(w, -h, w, -h + r);
@@ -415,14 +710,120 @@ function eye(x, y, width, height, angle, radius, top, bottom, color) {
   ctx.lineTo(-w, -h + r);
   ctx.quadraticCurveTo(-w, -h, -w + r, -h);
   ctx.closePath();
+}
+
+function shonenEye(w, h, top, bottom, color, direction, open, gaze) {
+  // Mirroring gives each eye a sharp outer corner and a softer inner lid.
+  ctx.scale(direction, 1);
+  ctx.beginPath();
+  ctx.moveTo(-w, -.42 * h);
+  ctx.quadraticCurveTo(-.15 * w, -.95 * h + top * .4, w, -.63 * h);
+  ctx.quadraticCurveTo(.55 * w, h + bottom * .35, 0, .83 * h);
+  ctx.quadraticCurveTo(-.55 * w, .72 * h, -w, -.42 * h);
+  ctx.closePath();
+  ctx.fillStyle = "#EBF5FF";
+  ctx.fill();
+  ctx.shadowBlur = 0;
+  if (h > 2) {
+    ctx.save();
+    ctx.clip();
+    const iris = Math.min(w * .46, Math.max(4, h * .74));
+    const x = gaze * direction * .55;
+    const light = ctx.createRadialGradient(x, -h * .25, 1, x, 0, iris);
+    light.addColorStop(0, "#FFFFFF");
+    light.addColorStop(.38, color);
+    light.addColorStop(1, "#18233A");
+    ctx.beginPath();
+    ctx.arc(x, 0, iris, 0, Math.PI * 2);
+    ctx.fillStyle = light;
+    ctx.fill();
+    ctx.beginPath();
+    ctx.ellipse(x, 0, iris * .36, iris * .64, 0, 0, Math.PI * 2);
+    ctx.fillStyle = "#090C19";
+    ctx.fill();
+    ctx.fillStyle = "#FFFFFF";
+    for (const [dx, dy, size] of [[-.27, -.35, .22], [.3, .23, .1]]) {
+      ctx.beginPath();
+      ctx.arc(x + iris * dx, iris * dy, iris * size, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+  if (open > .15) {
+    const browY = -h - 7;
+    ctx.lineWidth = 3;
+    stroke([[-w * .8, browY + top * .4], [-w * .16, browY - 4],
+      [w * .77, browY + h * .18]], color);
+  }
+}
+
+function eye(x, y, width, height, angle, radius, top, bottom, color, side, open, gaze) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(angle);
+  const w = width / 2, h = height / 2;
+  const direction = side === 0 ? 1 : -1;
   ctx.fillStyle = color;
   ctx.shadowColor = color;
-  ctx.shadowBlur = 9;
+  ctx.shadowBlur = 18 * style.glow;
+  ctx.beginPath();
+  switch (style.shape) {
+    case "circle":
+      ctx.ellipse(0, 0, w, h * .88, 0, 0, Math.PI * 2);
+      break;
+    case "pill":
+      roundedEye(w, h, Math.min(w, h), 0, 0);
+      break;
+    case "visor":
+      polygon([[-w, -.62 * h], [w * .65, -h], [w, -.32 * h],
+        [w * .79, .66 * h], [-w * .66, h], [-w, .4 * h]].map(([px, py]) => [px * direction, py]));
+      break;
+    case "pixel":
+      polygon([[-w, -.6 * h], [-.72 * w, -.6 * h], [-.72 * w, -h], [.72 * w, -h],
+        [.72 * w, -.6 * h], [w, -.6 * h], [w, .6 * h], [.72 * w, .6 * h],
+        [.72 * w, h], [-.72 * w, h], [-.72 * w, .6 * h], [-w, .6 * h]]);
+      break;
+    case "anime_shonen":
+      shonenEye(w, h, top, bottom, color, direction, open, gaze);
+      ctx.restore();
+      return;
+    default:
+      roundedEye(w, h, radius, top, bottom);
+  }
   ctx.fill();
   ctx.restore();
 }
 
-function stroke(points, color = cyan) {
+function shonenAccents(t, state, inactive) {
+  const {emotion, intensity} = contract;
+  ctx.save();
+  ctx.globalAlpha = (1 - inactive) * intensity;
+  if (emotion === "excited" || emotion === "alert" || state.error > .5) {
+    const color = emotion === "alert" || state.error > .5 ? style.alert_color : style.right_color;
+    ctx.fillStyle = color;
+    ctx.shadowColor = color;
+    ctx.shadowBlur = 13 * style.glow;
+    for (const [index, x] of [30, 202, 120].entries()) {
+      const y = 58 + index * 10 + 4 * Math.sin(t * 5 + index);
+      const size = 3 + 3 * Math.abs(Math.sin(t * 4 + index));
+      ctx.beginPath();
+      polygon([[x, y - size], [x + 2, y - 2], [x + size, y], [x + 2, y + 2],
+        [x, y + size], [x - 2, y + 2], [x - size, y], [x - 2, y - 2]]);
+      ctx.fill();
+    }
+  } else if (emotion === "concerned") {
+    const y = 87 + 2 * Math.sin(t * 4);
+    ctx.fillStyle = style.left_color;
+    ctx.beginPath();
+    ctx.moveTo(204, y - 9);
+    ctx.quadraticCurveTo(217, y + 7, 206, y + 10);
+    ctx.quadraticCurveTo(197, y + 9, 204, y - 9);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function stroke(points, color = style.left_color) {
   ctx.beginPath();
   ctx.moveTo(...points[0]);
   for (const point of points.slice(1)) ctx.lineTo(...point);
@@ -438,7 +839,7 @@ const cues = {
   },
   thinking: t => {
     for (let i = 0; i < 3; i++) {
-      ctx.fillStyle = i === Math.floor(t * 4) % 3 ? cold : "#21535b";
+      ctx.fillStyle = i === Math.floor(t * 4) % 3 ? style.right_color : "#21535b";
       ctx.beginPath();
       ctx.arc(104 + i * 16, 165, 2.5, 0, 2 * Math.PI);
       ctx.fill();
@@ -458,12 +859,12 @@ const cues = {
   },
   executing: t => {
     const x = 89 + 15 * (Math.floor(t * 6) % 5);
-    stroke([[x - 3,159],[x + 3,165],[x - 3,171]], cold);
+    stroke([[x - 3,159],[x + 3,165],[x - 3,171]], style.right_color);
   },
-  completed: () => stroke([[111,164],[118,171],[130,157]], cold),
+  completed: () => stroke([[111,164],[118,171],[130,157]], style.right_color),
   error: () => {
-    stroke([[120,145],[120,157]], warning);
-    stroke([[120,163],[120,164]], warning);
+    stroke([[120,145],[120,157]], style.alert_color);
+    stroke([[120,163],[120,164]], style.alert_color);
   }
 };
 
@@ -481,20 +882,24 @@ function render(now) {
   const pulse = rhythm * (2 * Math.sin(t * 13) + Math.sin(t * 21));
   const gaze = 4 * state.listening * Math.sin(t * 3) + 5 * state.thinking * Math.sin(t * 2);
   ctx.globalAlpha = 1;
-  ctx.fillStyle = "#000000";
+  ctx.fillStyle = style.background_color;
   ctx.fillRect(0, 0, 240, 240);
+  if (style.render_mode === "pack" && drawPack(t)) return;
   // The two closed lids give way to a single low-power line when offline.
   for (let i = 0; i < 2; i++) {
     const [w, h, y, slant, r, top, bottom] = eyes.map(pair => pair[i]);
     const open = Math.max(0, (1 - inactive) * (1 - blink));
-    const width = mix(38, w, 1 - inactive);
-    const height = Math.max(2, mix(2, h + pulse, open));
-    const x = (i === 0 ? 81 : 159) + gaze;
+    const width = mix(38, w, 1 - inactive) * style.eye_scale;
+    const height = Math.max(2, mix(2, h + pulse, open) * style.eye_scale);
+    const x = 120 + (i === 0 ? -39 : 39) * style.eye_spacing + gaze;
     const center = 110 + y * (1 - inactive);
-    const color = i === 0 ? cyan : cold;
+    const normalColor = i === 0 ? style.left_color : style.right_color;
+    const color = contract.emotion === "alert" || state.error > .5 ? style.alert_color : normalColor;
     ctx.globalAlpha = (1 - state.offline) * (1 - .77 * state.suspended);
-    eye(x, center, width, height, slant * (1 - inactive), r, top * open, bottom * open, color);
+    eye(x, center, width, height, slant * (1 - inactive),
+      r * style.eye_scale * style.corner_radius / .6, top * open, bottom * open, color, i, open, gaze);
   }
+  if (style.shape === "anime_shonen") shonenAccents(t, state, inactive);
   ctx.lineWidth = 2;
   ctx.lineCap = "round";
   ctx.globalAlpha = .26 * state.offline;
@@ -520,5 +925,7 @@ requestAnimationFrame(render);
         json.dumps({"emotion": EMOTION_CATALOG, "operational_state": OPERATIONAL_STATES}),
     )
     .replace("__INITIAL__", json.dumps(_DEFAULT_EXPRESSION.to_dict()))
+    .replace("__DEFAULT_STYLE__", json.dumps(FACE_STYLE_PRESETS["cyber_cyan"].to_dict()))
+    .replace("__STYLE_RANGES__", json.dumps(dict(STYLE_RANGES)))
     .encode("utf-8")
 )
