@@ -33,6 +33,12 @@ from .chatgpt_execution import (
     ChatGptExecutionBoundary,
     ChatGptExecutionError,
 )
+from .conversation_bridge import (
+    ConversationBridgeError,
+    build_live_bridge,
+    run_interactive_session,
+    validate_live_configuration,
+)
 from .doctor import DoctorReport, run_doctor
 from .execution_audit import (
     APPROVAL_VALUES,
@@ -114,6 +120,7 @@ DEFAULT_CACHE_DIR = ROOT / ".ai-workspace" / "cache"
 DEFAULT_MEMORY_ROOT = ROOT / ".ai-workspace"
 DEFAULT_API_CONFIG = ROOT / "config" / "api_server.toml"
 DEFAULT_VOICE_CONFIG = ROOT / "config" / "voice.toml"
+DEFAULT_CHAT_MEMORY_ROOT = ROOT / ".ai-workspace" / "memory"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -474,6 +481,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     face_simulate.add_argument("--dry-run", action="store_true")
     face_simulate.add_argument("--no-browser", action="store_true")
+
+    chat_live = subparsers.add_parser(
+        "chat-live",
+        help="inicia una conversación local con memoria, voz y rostro opcionales",
+    )
+    chat_live.add_argument(
+        "--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG
+    )
+    chat_live.add_argument(
+        "--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG
+    )
+    chat_live.add_argument("--model")
+    chat_live.add_argument("--workspace")
+    chat_live.add_argument(
+        "--memory-root", type=Path, default=DEFAULT_CHAT_MEMORY_ROOT
+    )
+    chat_live.add_argument(
+        "--voice", choices=("off", "piper", "v14"), default="off"
+    )
+    chat_live.add_argument("--face-url", default="http://127.0.0.1:8766")
+    chat_live.add_argument("--no-face", action="store_true")
+    chat_live.add_argument("--dry-run", action="store_true")
     return parser
 
 
@@ -542,6 +571,8 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "chat-live":
+        return _run_chat_live(args)
     if args.command == "face-simulate":
         return _run_face_simulate(args)
     if args.command == "voice-status":
@@ -1072,6 +1103,45 @@ def _run_api_serve(args: argparse.Namespace) -> int:
         print(
             json.dumps(
                 {"error": str(error), "started": False},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+
+
+def _run_chat_live(args: argparse.Namespace) -> int:
+    try:
+        if args.dry_run:
+            result = validate_live_configuration(
+                local_llm_config=args.local_llm_config,
+                voice_config=args.voice_config,
+                model_override=args.model,
+                workspace=args.workspace,
+                memory_root=args.memory_root,
+                voice_mode=args.voice,
+                face_url=args.face_url,
+                face_enabled=not args.no_face,
+                workspace_root=ROOT,
+            )
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        bridge = build_live_bridge(
+            local_llm_config=args.local_llm_config,
+            voice_config=args.voice_config,
+            model_override=args.model,
+            workspace=args.workspace,
+            memory_root=args.memory_root,
+            voice_mode=args.voice,
+            face_url=args.face_url,
+            face_enabled=not args.no_face,
+            workspace_root=ROOT,
+        )
+        return run_interactive_session(bridge)
+    except ConversationBridgeError as error:
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": error.code},
                 indent=2,
                 sort_keys=True,
             )
