@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from http.client import HTTPConnection, HTTPException
+from importlib.util import find_spec
+from io import BytesIO
 import json
 import os
 from pathlib import Path
+import re
 import socket
 import sys
+from threading import Event, Thread
+from time import monotonic
 from typing import Callable, Protocol
 from urllib.parse import urlparse
+import wave
 
 from .local_llm_execution import LocalLlmConfig, LocalLlmExecutionError
 from .local_memory import LocalMemory, LocalMemoryError
@@ -21,6 +28,7 @@ from .voice_emotion import (
     create_expression_state,
     resolve_emotion,
 )
+from .voice_pipeline import SttEngine, VoiceConfig
 
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -31,6 +39,12 @@ DEFAULT_MEMORY_CONTEXT_CHARS = 4_000
 DEFAULT_HISTORY_MESSAGES = 10
 DEFAULT_FACE_TIMEOUT_SECONDS = 1.5
 V14_PROFILE = "v14_fusion_equilibrada"
+MIC_SAMPLE_RATE = 16_000
+MIC_SAMPLE_WIDTH = 2
+PCM_WAV_HEADER_BYTES = 44
+MIC_UNAVAILABLE = (
+    "Micrófono no disponible. Revisa el dispositivo e instala el extra [voice] (sounddevice)."
+)
 
 
 class ConversationBridgeError(RuntimeError):
@@ -93,6 +107,108 @@ class ChatClient(Protocol):
 class TtsEngine(Protocol):
     def synthesize(self, text: str, **kwargs: object) -> bytes:
         """Return encoded audio without persisting it."""
+
+
+class MicRecorder(Protocol):
+    """One bounded push-to-talk capture, returned as in-memory PCM WAV."""
+
+    def record(
+        self,
+        *,
+        max_audio_bytes: int,
+        max_audio_duration_ms: int,
+        stop: Event,
+        on_started: Callable[[], None] | None = None,
+    ) -> bytes:
+        """Capture until stop is set or a limit is reached."""
+
+
+def _mic_frame_limit(max_audio_bytes: int, max_audio_duration_ms: int) -> int:
+    return min(
+        max(0, max_audio_bytes - PCM_WAV_HEADER_BYTES) // MIC_SAMPLE_WIDTH,
+        max_audio_duration_ms * MIC_SAMPLE_RATE // 1_000,
+    )
+
+
+class SoundDevicePttRecorder:
+    """Open the default microphone only for the duration of a PTT capture."""
+
+    def record(
+        self,
+        *,
+        max_audio_bytes: int,
+        max_audio_duration_ms: int,
+        stop: Event,
+        on_started: Callable[[], None] | None = None,
+    ) -> bytes:
+        frame_limit = _mic_frame_limit(max_audio_bytes, max_audio_duration_ms)
+        if frame_limit == 0 or stop.is_set():
+            return b""
+        byte_limit = frame_limit * MIC_SAMPLE_WIDTH
+        pcm = bytearray()
+        input_failed = Event()
+        try:
+            import sounddevice
+
+            deadline = monotonic() + max_audio_duration_ms / 1_000
+
+            def collect(data, _frames, _time_info, status):
+                if stop.is_set() or monotonic() >= deadline:
+                    stop.set()
+                    raise sounddevice.CallbackAbort
+                if status:
+                    input_failed.set()
+                    stop.set()
+                    raise sounddevice.CallbackAbort
+                remaining = byte_limit - len(pcm)
+                pcm.extend(data[:remaining])
+                if len(pcm) >= byte_limit:
+                    stop.set()
+                    raise sounddevice.CallbackAbort
+
+            with sounddevice.RawInputStream(
+                samplerate=MIC_SAMPLE_RATE,
+                channels=1,
+                dtype="int16",
+                callback=collect,
+            ):
+                try:
+                    if on_started is not None:
+                        on_started()
+                    stop.wait(max(0.0, deadline - monotonic()))
+                finally:
+                    stop.set()
+            if input_failed.is_set():
+                raise OSError
+        except Exception:
+            raise ConversationBridgeError("mic_unavailable", MIC_UNAVAILABLE) from None
+
+        if not pcm:
+            return b""
+        output = BytesIO()
+        with wave.open(output, "wb") as wav_file:
+            wav_file.setparams((1, MIC_SAMPLE_WIDTH, MIC_SAMPLE_RATE, 0, "NONE", ""))
+            wav_file.writeframes(pcm)
+        return output.getvalue()
+
+
+def _has_mic_audio(audio: bytes, config: VoiceConfig) -> bool:
+    if not isinstance(audio, bytes) or len(audio) > config.max_audio_bytes:
+        raise ValueError("invalid microphone WAV size")
+    if not audio:
+        return False
+    frame_limit = _mic_frame_limit(config.max_audio_bytes, config.max_audio_duration_ms)
+    with wave.open(BytesIO(audio), "rb") as wav_file:
+        frames = wav_file.getnframes()
+        if (
+            wav_file.getnchannels() != 1
+            or wav_file.getsampwidth() != MIC_SAMPLE_WIDTH
+            or wav_file.getframerate() != MIC_SAMPLE_RATE
+            or frames > frame_limit
+            or len(wav_file.readframes(frames)) != frames * MIC_SAMPLE_WIDTH
+        ):
+            raise ValueError("invalid microphone WAV format")
+    return frames > 0
 
 
 def _validated_loopback_url(
@@ -442,8 +558,8 @@ def _validate_voice_mode(value: str) -> str:
     return value
 
 
-def _load_voice_config(path: str | Path):
-    from .voice_pipeline import VoiceConfig, VoiceConfigurationError
+def _load_voice_config(path: str | Path) -> VoiceConfig:
+    from .voice_pipeline import VoiceConfigurationError
 
     try:
         return VoiceConfig.from_file(path)
@@ -451,6 +567,26 @@ def _load_voice_config(path: str | Path):
         raise ConversationBridgeError(
             "invalid_voice_config", "voice configuration could not be loaded"
         ) from error
+
+
+def _ptt_settings(
+    config: VoiceConfig, model: str | None, device: str | None
+) -> tuple[str, str]:
+    if (
+        config.mode != "push_to_talk"
+        or config.persist_audio is not False
+        or config.persist_transcript is not False
+    ):
+        raise ConversationBridgeError(
+            "invalid_ptt_config", "El micrófono requiere push_to_talk sin persistencia."
+        )
+    model = (config.stt_model if model is None else model).strip()
+    device = (config.stt_device if device is None else device).strip()
+    if not model or device not in {"auto", "cpu", "cuda"}:
+        raise ConversationBridgeError(
+            "invalid_stt_settings", "Indica un modelo STT y un dispositivo auto, cpu o cuda."
+        )
+    return model, device
 
 
 def _validate_v14_config(config: object) -> object:
@@ -503,6 +639,10 @@ class LiveConversationBridge:
         voice_config: str | Path = "config/voice.toml",
         audio_player: Callable[[bytes], None] | None = None,
         tts_engine_factory: Callable[[str], TtsEngine] | None = None,
+        mic_recorder: MicRecorder | None = None,
+        stt_engine: SttEngine | None = None,
+        stt_model_override: str | None = None,
+        stt_device_override: str | None = None,
     ) -> None:
         self.chat_client = chat_client
         self.face_client = face_client
@@ -512,7 +652,22 @@ class LiveConversationBridge:
         self.audio_player = audio_player or _default_audio_player
         self.tts_engine_factory = tts_engine_factory
         self._tts_engines: dict[str, TtsEngine] = {}
+        self.mic_recorder = (
+            SoundDevicePttRecorder() if mic_recorder is None else mic_recorder
+        )
+        self._stt_engine = stt_engine
+        self._stt_settings: tuple[str, str] | None = None
+        self._stt_model_override = stt_model_override
+        self._stt_device_override = stt_device_override
         self.emotion_override: str | None = None
+
+    def set_stt_model(self, model: str) -> None:
+        model = model.strip()
+        if not model:
+            raise ConversationBridgeError("invalid_stt_settings", "Indica un modelo STT.")
+        self._stt_model_override = model
+        self._stt_engine = None
+        self._stt_settings = None
 
     def set_voice_mode(self, mode: str) -> None:
         self.voice_mode = _validate_voice_mode(mode)
@@ -619,6 +774,79 @@ class LiveConversationBridge:
         except Exception:
             return False
 
+    def process_voice_turn(
+        self,
+        *,
+        stop: Event | None = None,
+        cancel: Event | None = None,
+        on_started: Callable[[], None] | None = None,
+        output_func: Callable[[str], None] = print,
+    ) -> ConversationTurn | None:
+        """Capture and transcribe one explicitly requested voice turn in RAM."""
+        try:
+            config = _load_voice_config(self.voice_config)
+            settings = _ptt_settings(
+                config, self._stt_model_override, self._stt_device_override
+            )
+        except ConversationBridgeError:
+            self._emit("error", "concerned", speaking=False)
+            raise
+
+        listening_connected = self._emit("listening", "curious", speaking=False)
+        try:
+            audio = self.mic_recorder.record(
+                max_audio_bytes=config.max_audio_bytes,
+                max_audio_duration_ms=config.max_audio_duration_ms,
+                stop=Event() if stop is None else stop,
+                on_started=on_started,
+            )
+            has_audio = _has_mic_audio(audio, config)
+        except KeyboardInterrupt:
+            self._emit("idle", "neutral", speaking=False)
+            raise
+        except Exception:
+            self._emit("error", "concerned", speaking=False)
+            raise ConversationBridgeError("mic_unavailable", MIC_UNAVAILABLE) from None
+
+        if cancel is not None and cancel.is_set():
+            self._emit("idle", "neutral", speaking=False)
+            return None
+        if not has_audio:
+            self._emit("idle", "neutral", speaking=False)
+            output_func("No se capturó audio.")
+            return None
+
+        try:
+            if self._stt_engine is None or (
+                self._stt_settings is not None and self._stt_settings != settings
+            ):
+                from .voice_pipeline import FasterWhisperEngine
+
+                model, device = settings
+                self._stt_engine = FasterWhisperEngine(
+                    model, device=device, local_files_only=True
+                )
+                self._stt_settings = settings
+            transcript = self._stt_engine.transcribe(
+                audio, language=config.language
+            ).strip()
+        except Exception:
+            self._emit("error", "concerned", speaking=False)
+            raise ConversationBridgeError(
+                "stt_unavailable",
+                "No se pudo transcribir el audio. Revisa el modelo local y el extra [voice].",
+            ) from None
+        if not transcript:
+            self._emit("idle", "neutral", speaking=False)
+            output_func("No se detectó voz en la grabación.")
+            return None
+
+        output_func(f"Tú (mic)> {transcript}")
+        result = self.process_turn(transcript)
+        return replace(
+            result, face_connected=listening_connected and result.face_connected
+        )
+
     def process_turn(self, prompt: str) -> ConversationTurn:
         thinking_connected = self._emit("thinking", "thinking", speaking=False)
         try:
@@ -669,6 +897,8 @@ def validate_live_configuration(
     face_url: str,
     face_enabled: bool,
     workspace_root: str | Path = ".",
+    stt_model_override: str | None = None,
+    stt_device_override: str | None = None,
 ) -> dict[str, object]:
     """Validate a live session without sockets, models, or private paths."""
     mode = _validate_voice_mode(voice_mode)
@@ -686,11 +916,10 @@ def validate_live_configuration(
         memory_context=memory_context,
     )
     FaceExpressionClient(face_url)
-    voice_valid = True
-    if mode != "off":
-        config = _load_voice_config(voice_config)
-        if mode == "v14":
-            _validate_v14_config(config)
+    config = _load_voice_config(voice_config)
+    model, device = _ptt_settings(config, stt_model_override, stt_device_override)
+    if mode == "v14":
+        _validate_v14_config(config)
     return {
         "status": "ready",
         "dry_run": True,
@@ -702,7 +931,14 @@ def validate_live_configuration(
             "history_limit": client.history_limit,
         },
         "memory": memory,
-        "voice": {"mode": mode, "config_valid": voice_valid},
+        "voice": {"mode": mode, "config_valid": True},
+        "stt": {
+            "model": model if re.fullmatch(r"[\w.-]+", model) else "[redacted]",
+            "device": device,
+            "mode": config.mode,
+            "faster_whisper_available": find_spec("faster_whisper") is not None,
+            "sounddevice_available": find_spec("sounddevice") is not None,
+        },
         "face": {"enabled": bool(face_enabled), "loopback": True},
     }
 
@@ -718,6 +954,8 @@ def build_live_bridge(
     face_url: str = "http://127.0.0.1:8766",
     face_enabled: bool = True,
     workspace_root: str | Path = ".",
+    stt_model_override: str | None = None,
+    stt_device_override: str | None = None,
 ) -> LiveConversationBridge:
     """Build a session without opening a socket until the first turn."""
     memory_context = (
@@ -736,7 +974,30 @@ def build_live_bridge(
         face_enabled=face_enabled,
         voice_mode=voice_mode,
         voice_config=voice_config,
+        stt_model_override=stt_model_override,
+        stt_device_override=stt_device_override,
     )
+
+
+def _read_ptt_stop(
+    input_func: Callable[[str], str], stop: Event, cancel: Event
+) -> Future[None]:
+    pending: Future[None] = Future()
+
+    def read_stop() -> None:
+        try:
+            input_func("")
+        except (Exception, KeyboardInterrupt) as error:
+            cancel.set()
+            pending.set_exception(error)
+        else:
+            pending.set_result(None)
+        finally:
+            stop.set()
+
+    # Keep the terminal read outstanding if capture reaches its limit first.
+    Thread(target=read_stop, daemon=True).start()
+    return pending
 
 
 def run_interactive_session(
@@ -747,8 +1008,14 @@ def run_interactive_session(
 ) -> int:
     """Run a local REPL; prompts exist only in process memory."""
     json_output = False
+    pending_stop: Future[None] | None = None
     while True:
         try:
+            if pending_stop is not None:
+                if not pending_stop.done():
+                    output_func("Presiona Enter para volver al chat.")
+                pending_stop.result()
+                pending_stop = None
             value = input_func("Tú> ")
         except (EOFError, KeyboardInterrupt):
             output_func("")
@@ -760,9 +1027,9 @@ def run_interactive_session(
         text = value.strip()
         if not text:
             continue
-        if text.startswith("/"):
-            command, _, argument = text.partition(" ")
-            argument = argument.strip()
+        command, _, argument = text.partition(" ")
+        argument = argument.strip()
+        if text.startswith("/") and command not in {"/mic", "/hablar", "/stt"}:
             if command in {"/salir", "/exit"}:
                 return 0
             if command == "/voice":
@@ -795,7 +1062,32 @@ def run_interactive_session(
                 output_func("error=unknown-command")
             continue
         try:
-            result = bridge.process_turn(text)
+            if command == "/stt":
+                bridge.set_stt_model(argument)
+                output_func("stt=updated")
+                continue
+            if command in {"/mic", "/hablar"}:
+                stop = Event()
+                cancel = Event()
+
+                def start_stop_prompt() -> None:
+                    nonlocal pending_stop
+                    output_func("Grabando... presiona Enter para detener")
+                    pending_stop = _read_ptt_stop(input_func, stop, cancel)
+
+                result = bridge.process_voice_turn(
+                    stop=stop,
+                    cancel=cancel,
+                    on_started=start_stop_prompt,
+                    output_func=output_func,
+                )
+                if result is None:
+                    continue
+            else:
+                result = bridge.process_turn(text)
+        except KeyboardInterrupt:
+            output_func("")
+            return 0
         except ConversationBridgeError as error:
             output_func(
                 json.dumps(

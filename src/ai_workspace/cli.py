@@ -493,6 +493,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG
     )
     chat_live.add_argument("--model")
+    chat_live.add_argument("--stt-model")
+    chat_live.add_argument("--stt-device")
     chat_live.add_argument("--workspace")
     chat_live.add_argument(
         "--memory-root", type=Path, default=DEFAULT_CHAT_MEMORY_ROOT
@@ -1117,6 +1119,8 @@ def _run_chat_live(args: argparse.Namespace) -> int:
                 local_llm_config=args.local_llm_config,
                 voice_config=args.voice_config,
                 model_override=args.model,
+                stt_model_override=args.stt_model,
+                stt_device_override=args.stt_device,
                 workspace=args.workspace,
                 memory_root=args.memory_root,
                 voice_mode=args.voice,
@@ -1130,6 +1134,8 @@ def _run_chat_live(args: argparse.Namespace) -> int:
             local_llm_config=args.local_llm_config,
             voice_config=args.voice_config,
             model_override=args.model,
+            stt_model_override=args.stt_model,
+            stt_device_override=args.stt_device,
             workspace=args.workspace,
             memory_root=args.memory_root,
             voice_mode=args.voice,
