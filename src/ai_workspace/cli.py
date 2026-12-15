@@ -77,6 +77,13 @@ from .provider_adapters import (
 from .provider_registry import ProviderConfigError, ProviderRegistry
 from .sanitized_cache import SanitizedCache, SanitizedCacheError
 from .skill_registry import SkillRegistry, SkillRegistryError
+from .voice_emotion import (
+    EMOTION_CATALOG,
+    EMOTION_CONTRACT_VERSION,
+    OPERATIONAL_STATES,
+    VoiceEmotionContractError,
+    create_expression_state,
+)
 from .voice_pipeline import (
     InMemoryVoiceAuditRecorder,
     VoiceConfig,
@@ -420,6 +427,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     voice_status.add_argument("--config", type=Path, default=DEFAULT_VOICE_CONFIG)
 
+    voice_expression = subparsers.add_parser(
+        "voice-expression", help="genera un contrato de expresión de voz sanitizado"
+    )
+    voice_expression.add_argument("--state", required=True)
+    voice_expression.add_argument("--emotion", default="neutral")
+    voice_expression.add_argument("--intensity", type=float, default=0.5)
+    voice_expression.add_argument("--transition-ms", type=int, default=250)
+    voice_expression.add_argument("--speaking", action="store_true")
+
     voice_simulate = subparsers.add_parser(
         "voice-simulate", help="simula STT y TTS en memoria sin dependencias"
     )
@@ -494,6 +510,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "voice-status":
         return _run_voice_status(args)
+    if args.command == "voice-expression":
+        return _run_voice_expression(args)
     if args.command == "voice-simulate":
         return _run_voice_simulate(args)
     if args.command == "api-serve":
@@ -1026,6 +1044,11 @@ def _run_api_serve(args: argparse.Namespace) -> int:
 
 
 def _run_voice_status(args: argparse.Namespace) -> int:
+    contract_metadata = {
+        "emotion_contract_version": EMOTION_CONTRACT_VERSION,
+        "emotions_count": len(EMOTION_CATALOG),
+        "operational_states_count": len(OPERATIONAL_STATES),
+    }
     dependencies = {
         "faster_whisper": _optional_module_available("faster_whisper"),
         "piper": _optional_module_available("piper"),
@@ -1045,6 +1068,7 @@ def _run_voice_status(args: argparse.Namespace) -> int:
                     "error": str(error),
                     "dependencies": dependencies,
                     "availability": availability,
+                    **contract_metadata,
                 },
                 indent=2,
                 sort_keys=True,
@@ -1057,9 +1081,26 @@ def _run_voice_status(args: argparse.Namespace) -> int:
             "valid": True,
             "dependencies": dependencies,
             "availability": availability,
+            **contract_metadata,
         }
     )
     print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0
+
+
+def _run_voice_expression(args: argparse.Namespace) -> int:
+    try:
+        contract = create_expression_state(
+            operational_state=args.state,
+            emotion=args.emotion,
+            intensity=args.intensity,
+            transition_ms=args.transition_ms,
+            speaking=args.speaking,
+        )
+    except VoiceEmotionContractError as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(contract.to_dict(), indent=2, sort_keys=True))
     return 0
 
 

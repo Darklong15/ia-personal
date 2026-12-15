@@ -101,6 +101,19 @@ from .skill_registry import (
     SkillRegistryError,
     SkillValidationIssue,
 )
+from .voice_emotion import (
+    EMOTION_CATALOG,
+    EMOTION_CONTRACT_VERSION,
+    EMOTION_PRESETS,
+    OPERATIONAL_STATES,
+    EmotionPreset,
+    EmotionResolution,
+    ExpressionStateContract,
+    VoiceEmotionContractError,
+    create_expression_state,
+    resolve_emotion,
+    validate_operational_state,
+)
 
 __all__ = [
     "ChatGptConfig",
@@ -182,4 +195,15 @@ __all__ = [
     "SkillRegistry",
     "SkillRegistryError",
     "SkillValidationIssue",
+    "EMOTION_CATALOG",
+    "EMOTION_CONTRACT_VERSION",
+    "EMOTION_PRESETS",
+    "OPERATIONAL_STATES",
+    "EmotionPreset",
+    "EmotionResolution",
+    "ExpressionStateContract",
+    "VoiceEmotionContractError",
+    "create_expression_state",
+    "resolve_emotion",
+    "validate_operational_state",
 ]
