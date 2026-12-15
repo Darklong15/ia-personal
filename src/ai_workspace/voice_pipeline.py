@@ -896,13 +896,6 @@ def _float_samples_to_pcm16_wav(samples: object, sample_rate: int) -> bytes:
 
 def process_v14_dsp(audio_bytes: bytes, config: VoiceDspConfig) -> bytes:
     """Apply the fixed V14 DSP v1.0.0 chain entirely in memory."""
-    try:
-        import numpy as np
-    except ImportError as error:
-        raise VoiceDependencyError(
-            "numpy is unavailable; install a voice extra"
-        ) from error
-
     if not isinstance(audio_bytes, bytes) or not audio_bytes:
         raise VoicePipelineError("DSP input must be a non-empty PCM16 WAV")
     try:
@@ -918,15 +911,22 @@ def process_v14_dsp(audio_bytes: bytes, config: VoiceDspConfig) -> bytes:
             or sample_width != 2
             or channels < 1
             or sample_rate < 1
-            or frame_count < 2
+            or frame_count < 1
             or len(raw_samples) != frame_count * channels * sample_width
         ):
             raise ValueError
-        samples = np.frombuffer(raw_samples, dtype="<i2").astype(np.float64)
-        samples = samples.reshape(-1, channels).mean(axis=1) / 32768.0
     except (EOFError, OSError, TypeError, ValueError, wave.Error):
         raise VoicePipelineError("DSP input must be a valid PCM16 WAV") from None
 
+    try:
+        import numpy as np
+    except ImportError as error:
+        raise VoiceDependencyError(
+            "numpy is unavailable; install a voice extra"
+        ) from error
+
+    samples = np.frombuffer(raw_samples, dtype="<i2").astype(np.float64)
+    samples = samples.reshape(-1, channels).mean(axis=1) / 32768.0
     samples -= float(samples.mean())
     padding = max(1, round(sample_rate * config.reflective_padding_ms / 1000.0))
     padded = np.pad(samples, (padding, padding), mode="reflect")
