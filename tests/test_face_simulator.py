@@ -133,6 +133,12 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         )
         self.assertEqual(0, checked.returncode, checked.stderr.decode("utf-8"))
 
+    def test_manga_and_anime_dispatch_to_distinct_eye_renderers(self) -> None:
+        html = self.request("GET", "/")[2].decode("utf-8")
+        for shape, renderer in (("manga_hero", "mangaEye"), ("anime_shonen", "animeEye")):
+            with self.subTest(shape=shape):
+                self.assertRegex(html, rf'case "{shape}":\s*{renderer}\(')
+
     def post_style(self, payload):
         return self.request(
             "POST", STYLE_PATH, json.dumps(payload), {"Content-Type": "application/json"}
