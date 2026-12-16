@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 import wave
 
-from ai_workspace import FaceSimulatorConfig, FaceSimulatorServer, cli
+from ai_workspace import AuditableMemoryStore, FaceSimulatorConfig, FaceSimulatorServer, cli
 from ai_workspace.conversation_bridge import (
     ConversationBridgeError,
     FaceExpressionClient,
@@ -173,6 +173,239 @@ class _FakeTts:
     def synthesize(self, text: str, **kwargs: object) -> bytes:
         self.texts.append(text)
         return b"RIFF-memory-wav"
+
+
+def _write_skill(root: Path, name: str, instructions: str) -> None:
+    directory = root / name
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Design clear technical diagrams.\n---\n\n"
+        f"{instructions}\n",
+        encoding="utf-8",
+    )
+
+
+class LiveContextTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.config = self.root / "llm.toml"
+        _write_llm_config(self.config, 11434)
+        self.transport = Mock()
+        self.transport.getresponse.return_value.status = 200
+        self.transport.getresponse.return_value.read.return_value = json.dumps({
+            "choices": [{"message": {"content": '{"emotion":"neutral","reply":"Listo"}'}}]
+        }).encode("utf-8")
+        self.enterContext(patch("socket.socket", side_effect=AssertionError("unexpected socket")))
+
+    def bridge(self, *, workspace_summary: str = "", **options) -> LiveConversationBridge:
+        client = LocalChatClient(
+            self.config,
+            workspace_root=self.root,
+            memory_context=workspace_summary,
+            connection_factory=Mock(return_value=self.transport),
+        )
+        return LiveConversationBridge(client, workspace_root=self.root, **options)
+
+    def repl(self, bridge: LiveConversationBridge, *commands: str) -> list[str]:
+        commands = iter((*commands, "/exit"))
+        outputs = []
+        self.assertEqual(
+            run_interactive_session(
+                bridge, input_func=lambda _: next(commands), output_func=outputs.append
+            ),
+            0,
+        )
+        return outputs
+
+    def system_prompts(self) -> list[str]:
+        return [
+            json.loads(request.kwargs["body"])["messages"][0]["content"]
+            for request in self.transport.request.call_args_list
+        ]
+
+    def test_skill_repl_discovery_activation_and_recovery(self) -> None:
+        skills_root = self.root / ".agents" / "skills"
+        instructions = "Label all connections. " + "x" * 4_000 + " beyond the limit"
+        _write_skill(skills_root, "diagram-design", instructions)
+        _write_skill(skills_root, "other-skill", "Prefer plain diagrams.")
+        bridge = self.bridge()
+
+        output = self.repl(
+            bridge,
+            "/skills",
+            "/skill diagram-design",
+            "Primer turno",
+            "/skill private-path",
+            "/memory",
+            "Segundo turno",
+            "/skill other-skill",
+            "Tercer turno",
+            "/skill off",
+            "/skills",
+            "Cuarto turno",
+        )
+        listing = json.loads(output[0])
+        self.assertEqual(listing["available"][0], {
+            "name": "diagram-design", "description": "Design clear technical diagrams."
+        })
+        self.assertIsNone(listing["active"])
+        self.assertEqual(output[1], "skill=diagram-design")
+        self.assertEqual(json.loads(output[3])["error_code"], "invalid_skill")
+        self.assertNotIn("private-path", output[3])
+        active = json.loads(output[4])["skill"]
+        self.assertEqual(active, {"name": "diagram-design", "instructions": instructions[:4000]})
+        first, second, third, fourth = self.system_prompts()
+        self.assertIn(instructions[:4000], first)
+        self.assertNotIn("beyond the limit", first)
+        self.assertIn("no concede permisos de ejecución ni omite políticas de seguridad", first)
+        self.assertEqual(first, second)
+        self.assertIn("Prefer plain diagrams.", third)
+        self.assertNotIn("Label all connections.", third)
+        self.assertIn("skill=off", output)
+        self.assertIsNone(json.loads(output[-2])["active"])
+        self.assertNotIn("Skill activa", fourth)
+
+        (skills_root / "other-skill" / "SKILL.md").write_text("Invalid", encoding="utf-8")
+        output = self.repl(bridge, "/skill other-skill", "La sesión continúa")
+        self.assertEqual(json.loads(output[0])["error_code"], "invalid_skill")
+        self.assertIn("Listo", output[1])
+
+    def test_profile_is_optional_sanitized_and_bounded(self) -> None:
+        self.assertIsNone(self.bridge().profile_context)
+        path = self.root / ".ai-workspace" / "USER_PROFILE.md"
+        path.parent.mkdir()
+        address = "example" + "@" + "example.invalid"
+        text = f"Voz directa. {address}\n" + "x" * 2_000 + " beyond the limit"
+        path.write_text(text, encoding="utf-8")
+        bridge = self.bridge()
+        snapshot, _ = self.repl(bridge, "/memory", "Usa el perfil")
+        profile = json.loads(snapshot)["profile"]
+        self.assertEqual(len(profile), 2_000)
+        self.assertTrue(profile.startswith("Voz directa. [REDACTED]"))
+        prompt, = self.system_prompts()
+        self.assertIn(profile, prompt)
+        self.assertNotIn(address, prompt)
+        self.assertNotIn("beyond the limit", prompt)
+        self.assertEqual(path.read_text(encoding="utf-8"), text)
+
+        with self.assertRaises(ConversationBridgeError) as missing:
+            self.bridge(profile_path=self.root / "private-path.md")
+        self.assertEqual(missing.exception.code, "profile_not_found")
+        self.assertNotIn("private-path", str(missing.exception))
+        path.write_bytes(b"x" * 3_000 + b"\xff")
+        for invalid in (path, path.parent):
+            with self.subTest(invalid=invalid), self.assertRaises(ConversationBridgeError) as error:
+                self.bridge(profile_path=invalid)
+            self.assertEqual(error.exception.code, "invalid_profile")
+
+    def test_auditable_memory_repl_persistence_privacy_and_forget(self) -> None:
+        state = self.root / ".ai-workspace"
+        state.mkdir()
+        audit = state / "audit.jsonl"
+        audit.write_bytes(b'{"sentinel":true}\n')
+        notes_file = state / "chat_memory.json"
+        profile = self.root / "style.md"
+        profile.write_text("Responde de forma técnica.", encoding="utf-8")
+        bridge = self.bridge(profile_path=profile, workspace_summary="Contexto resumido")
+
+        sensitive = "pass" + "word" + ": illustrative-value"
+        address = "example" + "@" + "example.invalid"
+        output = self.repl(
+            bridge,
+            "/remember Preferencia técnica",
+            f"/recordar Contacto {address}",
+            f"/remember {sensitive}",
+            "/memoria",
+            "Usa el contexto",
+        )
+        first_id = output[0].removeprefix("note=")
+        second_id = output[1].removeprefix("note=")
+        self.assertNotEqual(first_id, second_id)
+        self.assertEqual(json.loads(output[2])["error_code"], "invalid_note")
+        self.assertNotIn(sensitive, output[2])
+        snapshot = json.loads(output[3])
+        self.assertEqual(snapshot["profile"], "Responde de forma técnica.")
+        self.assertEqual(snapshot["workspace_summary"], "Contexto resumido")
+        self.assertEqual(snapshot["notes_in_prompt"], [second_id, first_id])
+        payload = json.loads(notes_file.read_text(encoding="utf-8"))
+        self.assertEqual(payload["schema_version"], "1.0")
+        self.assertEqual(payload["notes"], snapshot["notes"])
+        self.assertEqual(payload["notes"][1]["text"], "Contacto [REDACTED]")
+        self.assertEqual(AuditableMemoryStore(notes_file).list_notes()[0].id, first_id)
+
+        second_bridge = self.bridge(notes_file=notes_file)
+        output = self.repl(
+            second_bridge, f"/forget {first_id}", "/memory", "Después de olvidar una nota",
+            "/olvidar all", "/memory", "Después de borrar todas",
+        )
+        self.assertEqual(output[0], "forgotten=1")
+        self.assertEqual([note["id"] for note in json.loads(output[1])["notes"]], [second_id])
+        self.assertEqual(output[3], "forgotten=1")
+        self.assertEqual(json.loads(output[4])["notes"], [])
+        original, after_one, after_all = self.system_prompts()
+        self.assertIn("Preferencia técnica", original)
+        self.assertIn("Contexto resumido", original)
+        self.assertIn(second_id, after_one)
+        self.assertNotIn(first_id, after_one)
+        self.assertNotIn("Notas locales", after_all)
+        self.assertNotIn(address, original)
+        self.assertEqual(AuditableMemoryStore(notes_file).list_notes(), ())
+        self.assertEqual(audit.read_bytes(), b'{"sentinel":true}\n')
+        with self.assertRaises(ConversationBridgeError):
+            self.bridge(notes_file=audit)
+
+    def test_memory_prompt_is_bounded_and_invalid_notes_fail_closed(self) -> None:
+        bridge = self.bridge()
+        notes_path = bridge.notes_store.path
+        for index in range(9):
+            bridge.notes_store.remember(f"Nota {index} " + "x" * 290)
+        with self.assertRaisesRegex(ConversationBridgeError, "300 caracteres"):
+            bridge.notes_store.remember("x" * 301)
+        snapshot, _ = self.repl(bridge, "/memory", "Usa notas recientes")
+        memory = json.loads(snapshot)
+        self.assertEqual(len(memory["notes"]), 9)
+        self.assertEqual(len(memory["notes_in_prompt"]), 5)
+        prompt, = self.system_prompts()
+        self.assertNotIn("Nota 0 ", prompt)
+        self.assertIn("Nota 8 ", prompt)
+        self.assertLessEqual(len(prompt.split("referencia.\n", 1)[1]), 2_000)
+
+        notes_path.write_text('{"schema_version":"1.0","notes":[{}]}', encoding="utf-8")
+        with self.assertRaises(ConversationBridgeError) as error:
+            self.bridge()
+        self.assertEqual(error.exception.code, "invalid_notes_file")
+
+    def test_cli_dry_run_reports_only_context_metadata(self) -> None:
+        skills = self.root / "skills"
+        _write_skill(skills, "diagram-design", "Private skill instructions.")
+        profile = self.root / "profile.md"
+        profile.write_text("Private profile text.", encoding="utf-8")
+        notes_file = self.root / "notes.json"
+        store = AuditableMemoryStore(notes_file)
+        note = store.remember("Private stored note.")
+        arguments = [
+            "chat-live", "--dry-run", "--no-face", "--local-llm-config", str(self.config),
+            "--skills-root", str(skills), "--skill", "diagram-design",
+            "--profile", str(profile), "--notes-file", str(notes_file),
+        ]
+        before = notes_file.read_bytes()
+        with redirect_stdout(StringIO()) as stream:
+            self.assertEqual(cli.main(arguments), 0)
+        output = stream.getvalue()
+        payload = json.loads(output)
+        self.assertEqual(payload["skill"], {"active": "diagram-design", "available": 1})
+        self.assertEqual(payload["profile"], {"loaded": True, "chars": 21})
+        self.assertEqual(payload["notes"], {"count": 1})
+        self.assertNotIn("Private", output)
+        self.assertNotIn(note.id, output)
+        self.assertNotIn(str(self.root), output)
+        self.assertEqual(notes_file.read_bytes(), before)
+        with redirect_stdout(StringIO()) as stream:
+            self.assertEqual(cli.main([*arguments, "--profile", str(self.root / "missing")]), 2)
+        self.assertEqual(json.loads(stream.getvalue())["error_code"], "profile_not_found")
+        self.assertNotIn(str(self.root), stream.getvalue())
 
 
 class ConversationBridgeTests(unittest.TestCase):
