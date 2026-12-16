@@ -13,7 +13,7 @@
 - **Lenguaje y núcleo:** Python 3.11+ (biblioteca estándar prioritaria; cero frameworks inflados en el núcleo).
 - **Control de versiones:** Git con rama estable protegida (`main`) y rama de integración (`develob`). Todo cambio entra por rama dedicada (`feature/*`, `fix/*`, `docs/*`, `test/*`, `refactor/*`, `release/*`) y Pull Request con revisión y fusión manual.
 - **Integración continua:** GitHub Actions en Python 3.11, 3.12 y 3.13 (`unittest`, verificador de repositorio, validadores de skills y proveedores).
-- **Enfoque operativo:** _Local-first_ con soporte multimodelo (ejecución local, Gemini CLI, API compatible con OpenAI y futuros LLM locales).
+- **Enfoque operativo:** _Local-first_ con soporte multimodelo (ejecución local, Gemini CLI, API compatible con OpenAI y LLM locales en loopback).
 
 ### Objetivo
 
@@ -73,22 +73,25 @@ flowchart TD
 
 ## 3. Matriz de Trazabilidad Viva
 
-Estado real verificado del repositorio en `develob` frente a la hoja de ruta completa:
+Estado integrado en `develob` hasta el PR #49 y alcance de la preparación de
+`v0.3.0`.
 
-| Fase        | Bloque / Rama                                                        | Qué resuelve                                                                                                                          | Estado actual    | Verificación exigida                                                      |
-| :---------- | :------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------ | :--------------- | :------------------------------------------------------------------------ |
-| **Base**    | Gobernanza, CLI y Modo Automático (PR #1–#3)                         | Clasificador, políticas, bloqueo de `main`, validación de skills y proveedores.                                                       | **Implementado** | `unittest`, `check_repository.py`, `skills/providers validate`            |
-| **Base**    | Frontera de Adaptadores, Auditoría v2 y Aprobaciones HMAC (PR #4–#6) | Separación decisión/ejecución, bitácora encadenada sin fugas y firmas HMAC-SHA-256 con TTL.                                           | **Implementado** | Pruebas de firma inválida/caducada, integridad de cadena y alcance exacto |
-| **Fase 1**  | `feature/local-execution` (PR #7)                                    | Ejecución local aislada (`local-run`, `builtin_worker`, `shell=False`, `stdin`, `cwd`, entorno sanitizado, `timeout`, cancelación).   | **Implementado** | Pruebas reales y simuladas + verificación en vivo en Windows              |
-| **Fase 1**  | `feature/gemini-cli-execution` (PR #8)                               | Adaptador seguro de Gemini CLI (`gemini-run`), corredor compartido `process_execution.py` y detección sin `PATH` abierto.             | **Implementado** | 105 pruebas con proceso falso (`fake Gemini CLI`)                         |
-| **Docs**    | Documentación base y plantillas (PR #9–#12)                          | `ARCHITECTURE.md`, `DECISIONS.md` (+ índice `docs/adr/`), `README.md` de portafolio y `docs/templates/`.                              | **Implementado** | `check_repository.py` y revisión manual en `develob`                      |
-| **Fase 1**  | `feature/chatgpt-execution`                                          | Adaptador HTTP compatible con OpenAI (`chatgpt-run`), control de presupuesto, reintentos con _backoff_ y sanitización.                | **Implementado** | Pruebas con transporte falso (sin llamadas reales en CI)                  |
-| **Fase 1**  | `feature/local-llm-backend` (`Ollama` / `Jan`)                       | Inferencia OpenAI-compatible limitada a loopback a costo $0 para modo `fast` y tareas `private-context` / `local-only`.               | **Implementado** | Transporte falso, aislamiento loopback, HMAC, reintentos y límites        |
-| **Fase 2**  | `feature/execution-orchestrator`                                     | Enrutamiento multiproveedor por roles (`explore` / `implementer` / `planner`), control de rondas y revisión con ojos frescos.         | **Planificado**  | Pruebas de no cambio de proveedor sin aprobación y recálculo de costo     |
-| **Fase 2**  | `feature/sanitized-cache` y `feature/context-summaries`              | Caché segmentada por permisos/TTL, memoria `SQLite + FTS5`, `ai resume`, aprobación interactiva HMAC y `ai doctor`.                   | **Planificado**  | Pruebas de invalidación de caché, cero fugas y búsqueda offline           |
-| **Fase 2**  | `release/0.1.0`                                                      | Endurecimiento integral y primera promoción controlada hacia `main` tras aprobación humana.                                           | **Planificado**  | Matriz completa Python 3.11–3.13 + auditoría de seguridad                 |
-| **Fase 3**  | Nodo Central + Voz Local                                             | API interna FastAPI con regla _Fail-Safe_ (`127.0.0.1`), túnel privado (Tailscale/WireGuard) y voz `faster-whisper` + `Piper TTS`.    | **Planificado**  | Pruebas de _Fail-Safe_, TTL corto + _nonce_ y cero persistencia de audio  |
-| **Fase 4+** | Hardware, Distribución y Ecosistema                                  | Empaquetado modular por _extras_ en `pyproject.toml`, organizador `ai organize`, panel local (Tauri) y cliente físico _Push-to-Talk_. | **Planificado**  | Instalación por _extras_ aislados y pruebas de regresión del núcleo       |
+| Fase | Bloque | Qué resuelve | Estado | Verificación exigida |
+| :--- | :--- | :--- | :--- | :--- |
+| Base | Gobernanza, CLI y modo automático (PR #1–#3) | Clasificación, políticas, protección de `main` y registros de skills y proveedores. | **Implementado** | Suite y validadores del repositorio |
+| Base | Adaptadores, auditoría v2 y aprobación HMAC (PR #4–#6) | Separación entre decisión y ejecución, firma con alcance y TTL y bitácora encadenada sanitizada. | **Implementado** | Pruebas de alcance, firma, caducidad e integridad de cadena |
+| Fase 1 | Ejecución local y Gemini CLI (PR #7–#8) | Procesos aislados, programas permitidos, `shell=False`, `stdin`, límites y cancelación. | **Implementado** | Pruebas de ejecución local y procesos falsos |
+| Fase 1 | ChatGPT y backend LLM local | Transporte HTTPS compatible con OpenAI Responses e inferencia compatible con Chat Completions en loopback. | **Implementado** | Pruebas de transporte falso, aislamiento, límites y reintentos |
+| Fase 2 | Cerebro estable (`v0.1.0`) | Orquestación por roles con fallback explícito, aprobación HMAC interactiva y diagnóstico `doctor`. | **Implementado** | Pruebas de aprobaciones por destino, presupuesto y diagnóstico |
+| Fase 2 | Caché y contexto local | Caché sanitizada, resúmenes, memoria Markdown/SQLite + FTS5 y `resume`. | **Implementado** | Pruebas de invalidación, sanitización y búsqueda offline |
+| Fase 3 | Nodo central y voz local (`v0.2.0`) | API interna Fail-Safe, contexto de solo lectura, aprobaciones HMAC anti-replay y Push-to-Talk en RAM. | **Implementado** | Pruebas de enlace seguro, TTL, nonces y pipeline offline |
+| Fase 4 · PC | Voz neuronal y expresión (PR #36–#38) | Qwen GPU opcional, identidad V14 con DSP en RAM y contrato emocional v1.0. | **Implementado** | Pruebas de integridad SHA-256, configuración de voz y degradación a `neutral` |
+| Fase 4 · PC | Rostro digital (PR #39–#42) | Simulador 240×240, estilos y carga segura de Character Packs 2D locales. | **Implementado** | Pruebas del simulador, estilos, loopback y validación de packs |
+| Fase 4 · PC | Chat local (PR #43–#44 y #47–#49) | Terminal y consola web con Ollama, rostro, micrófono Push-to-Talk, skills, perfil y memoria auditable. | **Implementado** | Pruebas de conversación, micrófono en RAM, memoria, loopback y renderizado seguro |
+| Fase 4 · PC | Catálogo de skills y organizador (PR #45–#46, endurecimiento en #49) | Siete Agent Skills portables y orden reversible de archivos con cuarentena SHA-256. | **Implementado** | `skills validate` y pruebas de vista previa, confirmación y reversión |
+| Fase 4 · PC | Preparación de `v0.3.0` | Versionado y documentación de las capacidades integradas hasta el PR #49. | **Implementado** | Suite, política de repositorio, siete skills y cuatro proveedores del registro 1.1 |
+| Siguiente horizonte | Pulido interno (`v0.4.0`) | Consolidación operativa y refinamiento de la experiencia en PC. | **Planificado** | Regresión del núcleo y revisión de los flujos locales |
+| Fases posteriores | Hardware y distribución | Prototipo físico ESP32-S3 con pantalla y Push-to-Talk, seguido de empaquetado y distribución. | **Planificado** | Validación del prototipo y pruebas de instalación |
 
 ---
 

@@ -1,10 +1,63 @@
 # Registro de cambios
 
 Este proyecto sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/)
-y usará [Versionado Semántico](https://semver.org/lang/es/) cuando publique su
-primera versión.
+y usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Sin publicar]
+
+## [0.3.0] - 2026-12-16
+
+### Añadido
+
+- Adaptador neuronal opcional `Qwen3TtsEngine` mediante `[voice-gpu]`, con el
+  perfil retrocompatible `jarvis_clasico` y la identidad persistente
+  `v14_fusion_equilibrada` en modo `voice_clone` con caché en RAM. La cadena
+  DSP V14 v1.0.0 se ejecuta en RAM. `piper` sigue siendo el backend por defecto.
+- Contrato Emocional y Estados Operativos v1.0 en `voice_emotion.py`, con
+  15 emociones y 10 estados operativos independientes. `voice-expression`
+  permite inspeccionar la expresión resultante.
+- Simulador de ojos digitales de 240×240 a 60 FPS en `face_simulator.py` y
+  `face_style.py`. `face-simulate` funciona offline en loopback e incluye
+  formas expresivas, accesorios animados, presets combinados y carga segura
+  de Character Packs 2D locales fuera de Git.
+- Puente `chat-live` en `conversation_bridge.py` con Ollama en loopback,
+  memoria del workspace de solo lectura, rostro 240×240 y voz en RAM
+  (`off`, `piper`, `v14`). El micrófono Push-to-Talk usa `sounddevice` y
+  `faster-whisper` en RAM. Las skills se activan en sesión con `/skills`,
+  `/skill` y `/skill off`. El perfil local `USER_PROFILE.md` parte de
+  `docs/templates/USER_PROFILE.md`. La memoria durable auditable
+  (`/remember`, `/memory`, `/forget`) se guarda aparte de la bitácora v2.
+- Consola web `chat-ui` en `web_chat_ui.py`, offline en `127.0.0.1:8766`,
+  con rostro 240×240 y packs locales, chat formateado con botón de copia,
+  selectores de skill, voz y modelo, micrófono Push-to-Talk y panel de
+  memoria auditable. Usa la biblioteca estándar.
+- Catálogo ampliado a siete Agent Skills portables validadas. A
+  `automatic-mode` y `repository-development` se suman `skill-creator`,
+  `diagram-design`, `infra-cpanel-dns-migration`, `infra-nas-docker-ops` y
+  `network-wifi-readonly-audit`.
+- Organizador `organize` en `file_organizer.py` y `config/organize.toml`,
+  con vista previa de solo lectura, normalización de nombres, cuarentena de
+  duplicados por SHA-256 y reversión por lote mediante `--undo`.
+
+### Seguridad
+
+- V14 verifica por SHA-256 la referencia de voz local fuera de Git y bloquea
+  la clonación si la verificación falla.
+- El contrato emocional aplica degradación fail-closed a `neutral` para
+  entradas emocionales inválidas. El simulador y la consola web se limitan a
+  loopback. El renderizado del chat incluye protección contra XSS.
+- El modo interactivo de `organize` exige confirmación explícita y falla de
+  forma cerrada ante una aprobación inválida. Los duplicados se mueven a
+  cuarentena y `--undo` verifica hashes antes de restaurar.
+- `automatic-mode` y `repository-development` incorporan reglas
+  anti-complacencia al revisar evidencia y comunicar límites.
+
+### Corregido
+
+- `chat-ui` interpreta respuestas JSON y HTML con un parser resiliente y
+  refleja en el prompt el estado real de la sesión.
+- Se evitan falsos positivos de `[REDACTED]` en `viewBox` y se muestran
+  diagnósticos de voz que indican cómo resolver fallos de configuración.
 
 ## [0.2.0] - 2026-12-13
 

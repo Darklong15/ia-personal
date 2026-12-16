@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from importlib.util import find_spec
 import json
 from pathlib import Path
+import sys
 import tomllib
 from typing import Sequence
 
@@ -33,6 +34,12 @@ from .chatgpt_execution import (
     ChatGptExecutionBoundary,
     ChatGptExecutionError,
 )
+from .conversation_bridge import (
+    ConversationBridgeError,
+    build_live_bridge,
+    run_interactive_session,
+    validate_live_configuration,
+)
 from .doctor import DoctorReport, run_doctor
 from .execution_audit import (
     APPROVAL_VALUES,
@@ -43,6 +50,15 @@ from .execution_audit import (
     ExecutionAuditLedger,
 )
 from .execution_plan import ExecutionPlan, ExecutionPlanner, ExecutionRequirements
+from .file_organizer import (
+    DEFAULT_MANIFESTS_DIR,
+    DEFAULT_ORGANIZE_CONFIG,
+    FileOrganizerError,
+    apply_organization_plan,
+    plan_organization,
+    review_plan_interactively,
+    undo_organization_batch,
+)
 from .execution_orchestrator import (
     AdapterAttempt,
     ExecutionOrchestrator,
@@ -77,6 +93,22 @@ from .provider_adapters import (
 from .provider_registry import ProviderConfigError, ProviderRegistry
 from .sanitized_cache import SanitizedCache, SanitizedCacheError
 from .skill_registry import SkillRegistry, SkillRegistryError
+from .face_simulator import (
+    DEFAULT_FACE_HOST,
+    DEFAULT_FACE_PORT,
+    FaceSimulatorConfig,
+    FaceSimulatorError,
+    FaceSimulatorServer,
+)
+from .face_style import DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
+from .web_chat_ui import WebChatServer, WebChatSession
+from .voice_emotion import (
+    EMOTION_CATALOG,
+    EMOTION_CONTRACT_VERSION,
+    OPERATIONAL_STATES,
+    VoiceEmotionContractError,
+    create_expression_state,
+)
 from .voice_pipeline import (
     InMemoryVoiceAuditRecorder,
     VoiceConfig,
@@ -99,6 +131,7 @@ DEFAULT_CACHE_DIR = ROOT / ".ai-workspace" / "cache"
 DEFAULT_MEMORY_ROOT = ROOT / ".ai-workspace"
 DEFAULT_API_CONFIG = ROOT / "config" / "api_server.toml"
 DEFAULT_VOICE_CONFIG = ROOT / "config" / "voice.toml"
+DEFAULT_CHAT_MEMORY_ROOT = ROOT / ".ai-workspace" / "memory"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -370,6 +403,26 @@ def build_parser() -> argparse.ArgumentParser:
             "--config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
         )
 
+    organize = subparsers.add_parser(
+        "organize",
+        help="organiza archivos locales con vista previa y reversión",
+        description=(
+            "La vista previa es el modo predeterminado. Para escanear, indica "
+            "--source y --target como directorios existentes."
+        ),
+    )
+    organize.add_argument("--source", type=Path, help="carpeta de entrada, sin recursión")
+    organize.add_argument("--target", type=Path, help="carpeta raíz de destino existente")
+    organize.add_argument("--config", type=Path, default=DEFAULT_ORGANIZE_CONFIG)
+    organize.add_argument("--manifests-dir", type=Path, default=DEFAULT_MANIFESTS_DIR)
+    organize.add_argument("--batch-id", help="identificador del lote para --undo")
+    organize.add_argument("--json", action="store_true", help="emite el resultado como JSON")
+    organize_mode = organize.add_mutually_exclusive_group()
+    organize_mode.add_argument("--dry-run", action="store_true", help="muestra el plan sin escribir")
+    organize_mode.add_argument("--apply", action="store_true", help="aplica sin pedir confirmación")
+    organize_mode.add_argument("--interactive", action="store_true", help="revisa el plan antes de aplicar")
+    organize_mode.add_argument("--undo", action="store_true", help="revierte el lote indicado o el último activo")
+
     skills = subparsers.add_parser("skills", help="descubre y valida Agent Skills")
     skill_commands = skills.add_subparsers(dest="skills_command", required=True)
     for command in ("list", "validate", "show"):
@@ -420,10 +473,99 @@ def build_parser() -> argparse.ArgumentParser:
     )
     voice_status.add_argument("--config", type=Path, default=DEFAULT_VOICE_CONFIG)
 
+    voice_expression = subparsers.add_parser(
+        "voice-expression", help="genera un contrato de expresión de voz sanitizado"
+    )
+    voice_expression.add_argument("--state", required=True)
+    voice_expression.add_argument("--emotion", default="neutral")
+    voice_expression.add_argument("--intensity", type=float, default=0.5)
+    voice_expression.add_argument("--transition-ms", type=int, default=250)
+    voice_expression.add_argument("--speaking", action="store_true")
+
     voice_simulate = subparsers.add_parser(
         "voice-simulate", help="simula STT y TTS en memoria sin dependencias"
     )
     voice_simulate.add_argument("--config", type=Path, default=DEFAULT_VOICE_CONFIG)
+
+    face_simulate = subparsers.add_parser(
+        "face-simulate", help="simula ojos digitales en una pantalla local de 240 x 240"
+    )
+    face_simulate.add_argument("--host", default=DEFAULT_FACE_HOST)
+    face_simulate.add_argument("--port", default=DEFAULT_FACE_PORT)
+    face_simulate.add_argument("--state", default="idle")
+    face_simulate.add_argument("--emotion", default="neutral")
+    face_simulate.add_argument("--preset", default="cyber_cyan", help="estilo visual inicial")
+    face_simulate.add_argument("--shape", help="forma de ojos que sustituye la del preset")
+    face_simulate.add_argument("--eyewear", help="lentes que sustituyen los del preset")
+    face_simulate.add_argument("--headwear", help="accesorio superior que sustituye el del preset")
+    face_simulate.add_argument(
+        "--blush", dest="show_blush", action=argparse.BooleanOptionalAction,
+        help="activa o desactiva el rubor del preset",
+    )
+    face_simulate.add_argument(
+        "--mouth", dest="show_mouth", action=argparse.BooleanOptionalAction,
+        help="activa o desactiva la boca del preset",
+    )
+    face_simulate.add_argument(
+        "--packs-dir", type=Path, default=DEFAULT_PACKS_DIR,
+        help="directorio local de Character Packs (predeterminado: %(default)s)",
+    )
+    face_simulate.add_argument("--dry-run", action="store_true")
+    face_simulate.add_argument("--no-browser", action="store_true")
+
+    chat_live = subparsers.add_parser(
+        "chat-live",
+        help="inicia una conversación local con memoria, voz y rostro opcionales",
+    )
+    chat_live.add_argument(
+        "--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG
+    )
+    chat_live.add_argument(
+        "--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG
+    )
+    chat_live.add_argument("--model")
+    chat_live.add_argument("--stt-model")
+    chat_live.add_argument("--stt-device")
+    chat_live.add_argument("--workspace")
+    chat_live.add_argument("--skill", help="activa una skill al iniciar")
+    chat_live.add_argument(
+        "--skills-root", type=Path, help="directorio de skills (por defecto .agents/skills)"
+    )
+    chat_live.add_argument(
+        "--profile", type=Path, help="perfil local (por defecto .ai-workspace/USER_PROFILE.md)"
+    )
+    chat_live.add_argument(
+        "--notes-file", type=Path, help="notas locales (por defecto .ai-workspace/chat_memory.json)"
+    )
+    chat_live.add_argument(
+        "--memory-root", type=Path, default=DEFAULT_CHAT_MEMORY_ROOT
+    )
+    chat_live.add_argument(
+        "--voice", choices=("off", "piper", "v14"), default="off"
+    )
+    chat_live.add_argument("--face-url", default="http://127.0.0.1:8766")
+    chat_live.add_argument("--no-face", action="store_true")
+    chat_live.add_argument("--dry-run", action="store_true")
+
+    chat_ui = subparsers.add_parser("chat-ui", help="abre la consola web de chat local")
+    chat_ui.add_argument("--host", default=DEFAULT_FACE_HOST)
+    chat_ui.add_argument("--port", default=DEFAULT_FACE_PORT)
+    chat_ui.add_argument("--no-browser", action="store_true")
+    chat_ui.add_argument("--dry-run", action="store_true")
+    chat_ui.add_argument("--model")
+    chat_ui.add_argument("--voice", choices=("off", "piper", "v14"), default="off")
+    chat_ui.add_argument("--stt-model")
+    chat_ui.add_argument("--stt-device")
+    chat_ui.add_argument("--skill")
+    chat_ui.add_argument("--skills-root", type=Path)
+    chat_ui.add_argument("--profile", type=Path)
+    chat_ui.add_argument("--notes-file", type=Path)
+    chat_ui.add_argument("--workspace")
+    chat_ui.add_argument("--preset", default="cyber_cyan")
+    chat_ui.add_argument("--shape")
+    chat_ui.add_argument("--packs-dir", type=Path, default=DEFAULT_PACKS_DIR)
+    chat_ui.add_argument("--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG)
+    chat_ui.add_argument("--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG)
     return parser
 
 
@@ -492,8 +634,16 @@ def _add_approval_scope_arguments(parser: argparse.ArgumentParser) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command == "chat-live":
+        return _run_chat_live(args)
+    if args.command == "chat-ui":
+        return _run_chat_ui(args)
+    if args.command == "face-simulate":
+        return _run_face_simulate(args)
     if args.command == "voice-status":
         return _run_voice_status(args)
+    if args.command == "voice-expression":
+        return _run_voice_expression(args)
     if args.command == "voice-simulate":
         return _run_voice_simulate(args)
     if args.command == "api-serve":
@@ -522,6 +672,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_approvals(args)
     if args.command == "audit":
         return _run_audit(args)
+    if args.command == "organize":
+        return _run_organize(args)
     if args.command == "skills":
         return _run_skills(args)
     if args.command == "providers":
@@ -1025,10 +1177,110 @@ def _run_api_serve(args: argparse.Namespace) -> int:
         return 2
 
 
+def _run_chat_live(args: argparse.Namespace) -> int:
+    options = dict(
+        local_llm_config=args.local_llm_config,
+        voice_config=args.voice_config,
+        model_override=args.model,
+        stt_model_override=args.stt_model,
+        stt_device_override=args.stt_device,
+        workspace=args.workspace,
+        memory_root=args.memory_root,
+        voice_mode=args.voice,
+        face_url=args.face_url,
+        face_enabled=not args.no_face,
+        workspace_root=ROOT,
+        skills_root=args.skills_root,
+        skill_name=args.skill,
+        profile_path=args.profile,
+        notes_file=args.notes_file,
+    )
+    try:
+        if args.dry_run:
+            result = validate_live_configuration(**options)
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        bridge = build_live_bridge(**options)
+        return run_interactive_session(bridge)
+    except ConversationBridgeError as error:
+        print(
+            json.dumps(
+                {"error": str(error), "error_code": error.code},
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 2
+
+
+def _run_chat_ui(args: argparse.Namespace) -> int:
+    from .web_chat_ui import _model_name
+
+    try:
+        style = FACE_STYLE_PRESETS[args.preset]
+        if args.shape is not None and args.shape != style.shape:
+            style = replace(style, preset="custom", shape=args.shape)
+        config = FaceSimulatorConfig(
+            host=args.host, port=int(args.port), style=style, packs_dir=args.packs_dir
+        )
+        options = dict(
+            local_llm_config=args.local_llm_config,
+            voice_config=args.voice_config,
+            model_override=None if args.model is None else _model_name(args.model),
+            stt_model_override=args.stt_model,
+            stt_device_override=args.stt_device,
+            workspace=args.workspace,
+            memory_root=DEFAULT_CHAT_MEMORY_ROOT,
+            voice_mode=args.voice,
+            face_enabled=True,
+            workspace_root=ROOT,
+            skills_root=args.skills_root,
+            skill_name=None if args.skill == "off" else args.skill,
+            profile_path=args.profile,
+            notes_file=args.notes_file,
+        )
+        if args.dry_run:
+            result = validate_live_configuration(
+                **options, face_url="http://127.0.0.1:8766"
+            )
+            result["local_llm"]["model"] = _model_name(result["local_llm"]["model"])
+            result["web"] = config.to_dict()
+            result["browser_opened"] = result["microphone_opened"] = False
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        bridge = build_live_bridge(**options, offline_voice=True)
+        session = WebChatSession(
+            bridge, model=bridge.chat_client.config.model, expression=config.expression,
+        )
+        with WebChatServer(config, session) as server:
+            print(json.dumps({"url": server.url}), flush=True)
+            if not args.no_browser:
+                from threading import Thread
+
+                Thread(target=_open_face_browser, args=(server.url,), daemon=True).start()
+            server.serve_forever()
+    except (ConversationBridgeError, FaceSimulatorError, OSError, KeyError, ValueError):
+        print(json.dumps({"error": "No se pudo iniciar el chat local."}))
+        return 2
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
 def _run_voice_status(args: argparse.Namespace) -> int:
+    contract_metadata = {
+        "emotion_contract_version": EMOTION_CONTRACT_VERSION,
+        "emotions_count": len(EMOTION_CATALOG),
+        "operational_states_count": len(OPERATIONAL_STATES),
+    }
     dependencies = {
-        "faster_whisper": find_spec("faster_whisper") is not None,
-        "piper": find_spec("piper") is not None,
+        "faster_whisper": _optional_module_available("faster_whisper"),
+        "piper": _optional_module_available("piper"),
+    }
+    availability = {
+        "qwen_tts": _optional_module_available("qwen_tts"),
+        "dsp_numpy": _optional_module_available("numpy"),
+        "cuda": _passive_cuda_available(),
     }
     try:
         config = VoiceConfig.from_file(args.config)
@@ -1039,6 +1291,8 @@ def _run_voice_status(args: argparse.Namespace) -> int:
                     "valid": False,
                     "error": str(error),
                     "dependencies": dependencies,
+                    "availability": availability,
+                    **contract_metadata,
                 },
                 indent=2,
                 sort_keys=True,
@@ -1046,9 +1300,103 @@ def _run_voice_status(args: argparse.Namespace) -> int:
         )
         return 2
     payload = config.sanitized()
-    payload.update({"valid": True, "dependencies": dependencies})
+    payload.update(
+        {
+            "valid": True,
+            "dependencies": dependencies,
+            "availability": availability,
+            **contract_metadata,
+        }
+    )
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
+
+
+def _open_face_browser(url: str) -> None:
+    import webbrowser
+
+    try:
+        webbrowser.open(url)
+    except (OSError, webbrowser.Error):
+        # The CLI already printed the URL for manual use.
+        pass
+
+
+def _run_face_simulate(args: argparse.Namespace) -> int:
+    try:
+        try:
+            port = int(args.port)
+        except ValueError:
+            raise FaceSimulatorError("port must be an integer") from None
+        style = FACE_STYLE_PRESETS.get(args.preset)
+        if style is None:
+            raise FaceStyleError("preset is invalid")
+        overrides = {
+            field: value
+            for field in ("shape", "eyewear", "headwear", "show_blush", "show_mouth")
+            if (value := getattr(args, field)) is not None and value != getattr(style, field)
+        }
+        if overrides:
+            style = replace(style, preset="custom", **overrides)
+        config = FaceSimulatorConfig(
+            style=style,
+            packs_dir=args.packs_dir,
+            host=args.host,
+            port=port,
+            expression=create_expression_state(
+                operational_state=args.state, emotion=args.emotion
+            ),
+        )
+        if args.dry_run:
+            print(json.dumps(config.to_dict(), indent=2, sort_keys=True))
+            return 0
+        with FaceSimulatorServer(config) as server:
+            print(json.dumps({"url": server.url}), flush=True)
+            if not args.no_browser:
+                from threading import Thread
+
+                Thread(target=_open_face_browser, args=(server.url,), daemon=True).start()
+            server.serve_forever()
+    except (FaceSimulatorError, FaceStyleError, VoiceEmotionContractError) as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def _run_voice_expression(args: argparse.Namespace) -> int:
+    try:
+        contract = create_expression_state(
+            operational_state=args.state,
+            emotion=args.emotion,
+            intensity=args.intensity,
+            transition_ms=args.transition_ms,
+            speaking=args.speaking,
+        )
+    except VoiceEmotionContractError as error:
+        print(json.dumps({"error": str(error)}, indent=2, sort_keys=True))
+        return 2
+    print(json.dumps(contract.to_dict(), indent=2, sort_keys=True))
+    return 0
+
+
+def _optional_module_available(name: str) -> bool:
+    try:
+        return find_spec(name) is not None
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return False
+
+
+def _passive_cuda_available() -> bool:
+    if not _optional_module_available("torch"):
+        return False
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except (AttributeError, ImportError, RuntimeError):
+        return False
 
 
 def _run_voice_simulate(args: argparse.Namespace) -> int:
@@ -1099,6 +1447,56 @@ def _run_voice_simulate(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _run_organize(args: argparse.Namespace) -> int:
+    preview = None
+    try:
+        if args.undo:
+            if args.source is not None or args.target is not None:
+                raise FileOrganizerError("--undo obtiene el origen y destino del manifiesto")
+            result = undo_organization_batch(args.manifests_dir, args.batch_id)
+        else:
+            if args.batch_id is not None:
+                raise FileOrganizerError("--batch-id requiere --undo")
+            if args.source is None or args.target is None:
+                raise FileOrganizerError("El escaneo requiere --source y --target existentes")
+            plan = plan_organization(args.source, args.target, args.config)
+            if args.interactive:
+                plan = review_plan_interactively(
+                    plan, input_fn=input, output_stream=sys.stderr if args.json else sys.stdout
+                )
+            if plan is None:
+                result = {"status": "cancelled"}
+            elif args.apply or args.interactive:
+                result = apply_organization_plan(plan, args.manifests_dir)
+            else:
+                preview = plan
+                result = {"status": "preview", **plan.to_dict()}
+    except FileOrganizerError as error:
+        if args.json:
+            print(json.dumps({"status": "error", "error": str(error)}, indent=2))
+        else:
+            print(f"Error de organización. {str(error)!r}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif preview is not None:
+        print(preview.to_table())
+    else:
+        print(f"Estado del organizador: {result['status']}")
+        if result.get("batch_id"):
+            print(f"Lote: {result['batch_id']}")
+        if "operations" in result:
+            print(f"Archivos movidos: {len(result['operations'])}")
+        if "restored" in result:
+            print(f"Archivos restaurados: {len(result['restored'])}")
+        for operation in result.get("skipped", []):
+            print(f"Omitido {operation['destination']!r}. {operation['reason']!r}")
+        if "error" in result:
+            print(f"Error de organización. {result['error']!r}", file=sys.stderr)
+    return int(result["status"] in {"apply_partial", "undo_partial", "cancelled"})
 
 
 def _run_skills(args: argparse.Namespace) -> int:
