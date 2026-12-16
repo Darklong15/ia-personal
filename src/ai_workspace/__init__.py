@@ -41,6 +41,8 @@ from .execution_plan import (
 )
 from .conversation_bridge import (
     AssistantReply,
+    AuditableMemoryStore,
+    AuditableNote,
     ConversationBridgeError,
     ConversationTurn,
     FaceExpressionClient,
@@ -210,6 +212,8 @@ __all__ = [
     "ExecutionPlanner",
     "ExecutionRequirements",
     "AssistantReply",
+    "AuditableMemoryStore",
+    "AuditableNote",
     "ConversationBridgeError",
     "ConversationTurn",
     "FaceExpressionClient",

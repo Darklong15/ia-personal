@@ -1,9 +1,11 @@
-"""Local-first live conversation bridge with RAM-only session state."""
+"""Local-first live conversation with RAM-only turns and explicit durable notes."""
 
 from __future__ import annotations
 
 from concurrent.futures import Future
-from dataclasses import dataclass, replace
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPException
 from importlib.util import find_spec
 from io import BytesIO
@@ -12,15 +14,20 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import sys
+from tempfile import NamedTemporaryFile
 from threading import Event, Thread
 from time import monotonic
-from typing import Callable, Protocol
+from typing import Callable, Iterator, Protocol
 from urllib.parse import urlparse
+from uuid import uuid4
 import wave
 
+from .context_summaries import SECRET_PATTERNS, sanitize_text
 from .local_llm_execution import LocalLlmConfig, LocalLlmExecutionError
 from .local_memory import LocalMemory, LocalMemoryError
+from .skill_registry import SKILL_NAME, SkillRegistry
 from .voice_emotion import (
     EMOTION_CATALOG,
     EMOTION_PRESETS,
@@ -37,6 +44,17 @@ FACE_EXPRESSION_PATH = "/api/expression"
 LOCAL_CHAT_PATH = "/v1/chat/completions"
 DEFAULT_MEMORY_CONTEXT_CHARS = 4_000
 DEFAULT_HISTORY_MESSAGES = 10
+DEFAULT_SKILLS_ROOT = Path(".agents/skills")
+DEFAULT_PROFILE_PATH = Path(".ai-workspace/USER_PROFILE.md")
+DEFAULT_NOTES_FILE = Path(".ai-workspace/chat_memory.json")
+PROFILE_CONTEXT_CHARS = 2_000
+SKILL_CONTEXT_CHARS = 4_000
+NOTES_CONTEXT_CHARS = 2_000
+MAX_CONTEXT_FILE_BYTES = 128_000
+MAX_NOTES = 50
+MAX_NOTE_CHARS = 300
+NOTE_ID = re.compile(r"n-(?:[0-9]{3}|[a-f0-9]{32})")
+PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 DEFAULT_FACE_TIMEOUT_SECONDS = 1.5
 V14_PROFILE = "v14_fusion_equilibrada"
 MIC_SAMPLE_RATE = 16_000
@@ -53,6 +71,208 @@ class ConversationBridgeError(RuntimeError):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+def _file_status(path: Path) -> os.stat_result:
+    """Reject symlinks and Windows reparse points before touching a local file."""
+    for entry in (*reversed(path.absolute().parents), path):
+        status = entry.lstat()
+        if stat.S_ISLNK(status.st_mode) or (
+            getattr(status, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("linked path")
+    if not stat.S_ISREG(status.st_mode):
+        raise ValueError("expected a regular file")
+    return status
+
+
+def _read_context_file(path: Path) -> str:
+    status = _file_status(path)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if not os.path.samestat(status, os.fstat(stream.fileno())):
+            raise ValueError("file changed while opening")
+        raw = stream.read(MAX_CONTEXT_FILE_BYTES + 1)
+    if len(raw) > MAX_CONTEXT_FILE_BYTES:
+        raise ValueError("context file too large")
+    return raw.decode("utf-8-sig")
+
+
+def _profile_context(path: str | Path | None, workspace_root: str | Path) -> str | None:
+    try:
+        text = _read_context_file(
+            Path(workspace_root) / DEFAULT_PROFILE_PATH if path is None else Path(path)
+        )
+        sanitized = sanitize_text(text).strip()
+        if PRIVATE_KEY_HEADER.search(sanitized):
+            raise ValueError("incomplete private key")
+        return sanitized[:PROFILE_CONTEXT_CHARS]
+    except FileNotFoundError:
+        if path is None:
+            return None
+        raise ConversationBridgeError(
+            "profile_not_found", "No se encontró el perfil indicado."
+        ) from None
+    except (OSError, ValueError):
+        raise ConversationBridgeError(
+            "invalid_profile", "El perfil debe ser un archivo local UTF-8 válido."
+        ) from None
+
+
+@dataclass(frozen=True, slots=True)
+class AuditableNote:
+    """One sanitized user-controlled memory entry."""
+
+    id: str
+    created_at: str
+    text: str
+
+
+class AuditableMemoryStore:
+    """Small JSON store, independent of workspace summaries and execution audit."""
+
+    def __init__(self, path: str | Path = DEFAULT_NOTES_FILE) -> None:
+        self.path = Path(path).absolute()
+        name = self.path.name.rstrip(" .").casefold()
+        if not name or ":" in name or name.endswith(".jsonl"):
+            raise ConversationBridgeError(
+                "invalid_notes_file", "Usa un archivo JSON separado de la bitácora."
+            )
+
+    @staticmethod
+    def _note_text(text: str) -> str:
+        try:
+            if not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_NOTE_CHARS:
+                raise ValueError("invalid note length")
+            text.encode("utf-8")
+            if PRIVATE_KEY_HEADER.search(text) or any(p.search(text) for p in SECRET_PATTERNS):
+                raise ValueError("credential in note")
+            sanitized = sanitize_text(text).strip()
+            if len(sanitized) > MAX_NOTE_CHARS:
+                raise ValueError("invalid sanitized note length")
+            return sanitized
+        except ValueError:
+            raise ConversationBridgeError(
+                "invalid_note", "La nota debe tener de 1 a 300 caracteres y estar libre de credenciales."
+            ) from None
+
+    def list_notes(self) -> tuple[AuditableNote, ...]:
+        try:
+            payload = json.loads(_read_context_file(self.path))
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"schema_version", "notes"}
+                or payload["schema_version"] != "1.0"
+                or not isinstance(payload["notes"], list)
+                or len(payload["notes"]) > MAX_NOTES
+            ):
+                raise ValueError("invalid notes schema")
+            notes = []
+            ids = set()
+            for entry in payload["notes"]:
+                if not isinstance(entry, dict) or set(entry) != {"id", "created_at", "text"}:
+                    raise ValueError("invalid note fields")
+                note = AuditableNote(**entry)
+                if (
+                    not isinstance(note.id, str)
+                    or not NOTE_ID.fullmatch(note.id)
+                    or note.id in ids
+                    or not isinstance(note.created_at, str)
+                    or not note.created_at.endswith("Z")
+                    or datetime.fromisoformat(note.created_at).tzinfo != timezone.utc
+                    or self._note_text(note.text) != note.text
+                ):
+                    raise ValueError("invalid stored note")
+                ids.add(note.id)
+                notes.append(note)
+            return tuple(notes)
+        except FileNotFoundError:
+            return ()
+        except (OSError, ValueError, RecursionError, ConversationBridgeError):
+            raise ConversationBridgeError(
+                "invalid_notes_file", "No se pudo leer un archivo de notas válido."
+            ) from None
+
+    @contextmanager
+    def _edit(self) -> Iterator[None]:
+        # Keep the lock file in place so processes coordinate across JSON replacements.
+        lock_path = self.path.with_name(f".{self.path.name}.lock")
+        try:
+            # Validate the path before creating the directory or opening the lock.
+            self.list_notes()
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                _file_status(lock_path)
+            except FileNotFoundError:
+                pass
+            with os.fdopen(os.open(lock_path, flags, 0o600), "r+b") as lock:
+                if not os.path.samestat(_file_status(lock_path), os.fstat(lock.fileno())):
+                    raise ValueError("lock file changed while opening")
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                yield
+        except (OSError, ValueError):
+            raise ConversationBridgeError(
+                "notes_write_failed", "No se pudieron actualizar las notas. Intenta de nuevo."
+            ) from None
+
+    def _save(self, notes: tuple[AuditableNote, ...]) -> None:
+        temporary = None
+        try:
+            with NamedTemporaryFile(
+                mode="w", encoding="utf-8", newline="\n", dir=self.path.parent, delete=False
+            ) as stream:
+                temporary = Path(stream.name)
+                json.dump(
+                    {"schema_version": "1.0", "notes": [asdict(note) for note in notes]},
+                    stream,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
+    def remember(self, text: str) -> AuditableNote:
+        text = self._note_text(text)
+        with self._edit():
+            notes = self.list_notes()
+            if len(notes) >= MAX_NOTES:
+                raise ConversationBridgeError("notes_full", "La memoria admite hasta 50 notas.")
+            note = AuditableNote(
+                id=f"n-{uuid4().hex}",
+                created_at=datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                text=text,
+            )
+            self._save((*notes, note))
+        return note
+
+    def forget(self, note_id: str) -> int:
+        if note_id != "all" and not NOTE_ID.fullmatch(note_id):
+            raise ConversationBridgeError("invalid_note_id", "Indica un ID de nota o all.")
+        with self._edit():
+            notes = self.list_notes()
+            remaining = () if note_id == "all" else tuple(
+                note for note in notes if note.id != note_id
+            )
+            removed = len(notes) - len(remaining)
+            if not removed and note_id != "all":
+                raise ConversationBridgeError("note_not_found", "No se encontró esa nota.")
+            if removed:
+                self._save(remaining)
+        return removed
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,7 +654,7 @@ class LocalChatClient:
             )
         return prompt
 
-    def chat(self, prompt: str) -> str:
+    def chat(self, prompt: str, *, session_context: str = "") -> str:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ConversationBridgeError(
                 "invalid_prompt", "chat prompt must not be empty"
@@ -442,7 +662,7 @@ class LocalChatClient:
         pending = {"role": "user", "content": prompt.strip()}
         retained_history = self._history[-(self.history_limit - 1) :]
         messages = [
-            {"role": "system", "content": self._system_prompt()},
+            {"role": "system", "content": self._system_prompt() + session_context},
             *retained_history,
             pending,
         ]
@@ -643,8 +863,27 @@ class LiveConversationBridge:
         stt_engine: SttEngine | None = None,
         stt_model_override: str | None = None,
         stt_device_override: str | None = None,
+        workspace_root: str | Path = ".",
+        skills_root: str | Path | None = None,
+        profile_path: str | Path | None = None,
+        notes_file: str | Path | None = None,
     ) -> None:
         self.chat_client = chat_client
+        root = Path(workspace_root)
+        self.profile_context = _profile_context(profile_path, root)
+        self.notes_store = AuditableMemoryStore(
+            root / DEFAULT_NOTES_FILE if notes_file is None else notes_file
+        )
+        self.notes_store.list_notes()
+        registry_root = root / DEFAULT_SKILLS_ROOT if skills_root is None else Path(skills_root)
+        try:
+            self._skills = SkillRegistry([registry_root])
+        except (OSError, ValueError, RuntimeError):
+            raise ConversationBridgeError(
+                "invalid_skills_root", "No se pudo abrir el directorio de skills."
+            ) from None
+        self.active_skill: str | None = None
+        self._skill_instructions = ""
         self.face_client = face_client
         self.face_enabled = bool(face_enabled and face_client is not None)
         self.voice_mode = _validate_voice_mode(voice_mode)
@@ -660,6 +899,89 @@ class LiveConversationBridge:
         self._stt_model_override = stt_model_override
         self._stt_device_override = stt_device_override
         self.emotion_override: str | None = None
+
+    def list_skills(self) -> tuple[dict[str, str], ...]:
+        """Return available names and descriptions without locations or tool grants."""
+        try:
+            root = self._skills.roots[0]
+            if not root.exists():
+                return ()
+            return tuple(
+                {"name": meta.name, "description": sanitize_text(meta.description)}
+                for meta in self._skills.catalog()
+                if sanitize_text(meta.name) == meta.name
+            )
+        except (OSError, ValueError, RuntimeError):
+            raise ConversationBridgeError(
+                "invalid_skills_root", "No se pudo validar el catálogo de skills."
+            ) from None
+
+    def activate_skill(self, name: str) -> None:
+        """Activate one validated skill, preserving the current one if validation fails."""
+        try:
+            if len(name) > 64 or not SKILL_NAME.fullmatch(name) or sanitize_text(name) != name:
+                raise ValueError("invalid skill name")
+            document = self._skills.load(name)
+            instructions = sanitize_text(document.instructions)[:SKILL_CONTEXT_CHARS]
+        except (KeyError, OSError, ValueError, RuntimeError):
+            raise ConversationBridgeError(
+                "invalid_skill", "La skill indicada no existe o no es válida."
+            ) from None
+        self.active_skill = document.metadata.name
+        self._skill_instructions = instructions
+
+    def deactivate_skill(self) -> None:
+        self.active_skill = None
+        self._skill_instructions = ""
+
+    @staticmethod
+    def _prompt_notes(notes: tuple[AuditableNote, ...]) -> list[AuditableNote]:
+        selected = []
+        available_chars = NOTES_CONTEXT_CHARS
+        for note in reversed(notes):
+            available_chars -= len(note.id) + len(note.text) + len(": \n")
+            if available_chars < 0:
+                break
+            selected.append(note)
+        return selected
+
+    def memory_snapshot(self) -> dict[str, object]:
+        """Show local context and identify which saved notes fit the next prompt."""
+        notes = self.notes_store.list_notes()
+        return {
+            "profile": self.profile_context,
+            "skill": (
+                {"name": self.active_skill, "instructions": self._skill_instructions}
+                if self.active_skill else None
+            ),
+            "workspace_summary": (
+                self.chat_client.memory_context or None
+                if isinstance(self.chat_client, LocalChatClient) else None
+            ),
+            "notes": [asdict(note) for note in notes],
+            "notes_in_prompt": [note.id for note in self._prompt_notes(notes)],
+        }
+
+    def _session_prompt(self) -> str:
+        sections = []
+        if self.profile_context:
+            sections.append(
+                "Perfil local de estilo y preferencias. El perfil está sujeto a las "
+                f"políticas de seguridad y al formato JSON requerido:\n{self.profile_context}"
+            )
+        if self.active_skill:
+            sections.append(
+                f"Skill activa ({self.active_skill}). Una skill no concede permisos de "
+                "ejecución ni omite políticas de seguridad. Respeta el formato JSON requerido."
+                f"\n{self._skill_instructions}"
+            )
+        notes = self._prompt_notes(self.notes_store.list_notes())
+        if notes:
+            sections.append(
+                "Notas locales del usuario. Usa estos datos como contexto de referencia."
+                "\n" + "\n".join(f"{note.id}: {note.text}" for note in notes)
+            )
+        return "\n\n" + "\n\n".join(sections) if sections else ""
 
     def set_stt_model(self, model: str) -> None:
         model = model.strip()
@@ -850,7 +1172,10 @@ class LiveConversationBridge:
     def process_turn(self, prompt: str) -> ConversationTurn:
         thinking_connected = self._emit("thinking", "thinking", speaking=False)
         try:
-            raw_reply = self.chat_client.chat(prompt)
+            if isinstance(self.chat_client, LocalChatClient):
+                raw_reply = self.chat_client.chat(prompt, session_context=self._session_prompt())
+            else:
+                raw_reply = self.chat_client.chat(prompt)
             parsed = parse_assistant_reply(raw_reply)
         except Exception as error:
             self._emit("error", "concerned", speaking=False)
@@ -899,23 +1224,33 @@ def validate_live_configuration(
     workspace_root: str | Path = ".",
     stt_model_override: str | None = None,
     stt_device_override: str | None = None,
+    skills_root: str | Path | None = None,
+    skill_name: str | None = None,
+    profile_path: str | Path | None = None,
+    notes_file: str | Path | None = None,
 ) -> dict[str, object]:
     """Validate a live session without sockets, models, or private paths."""
     mode = _validate_voice_mode(voice_mode)
     memory = "not-requested"
-    memory_context = ""
     if workspace is not None:
         local_memory = LocalMemory(memory_root, workspace)
-        memory_exists = local_memory.database_path.is_file()
-        memory_context = _memory_context(memory_root, workspace)
-        memory = "available" if memory_exists else "not-found"
-    client = LocalChatClient(
-        local_llm_config,
+        memory = "available" if local_memory.database_path.is_file() else "not-found"
+    bridge = build_live_bridge(
+        local_llm_config=local_llm_config,
+        voice_config=voice_config,
         model_override=model_override,
+        workspace=workspace,
+        memory_root=memory_root,
+        voice_mode=mode,
+        face_url=face_url,
+        face_enabled=face_enabled,
         workspace_root=workspace_root,
-        memory_context=memory_context,
+        skills_root=skills_root,
+        skill_name=skill_name,
+        profile_path=profile_path,
+        notes_file=notes_file,
     )
-    FaceExpressionClient(face_url)
+    client = bridge.chat_client
     config = _load_voice_config(voice_config)
     model, device = _ptt_settings(config, stt_model_override, stt_device_override)
     if mode == "v14":
@@ -931,6 +1266,12 @@ def validate_live_configuration(
             "history_limit": client.history_limit,
         },
         "memory": memory,
+        "skill": {"active": bridge.active_skill, "available": len(bridge.list_skills())},
+        "profile": {
+            "loaded": bridge.profile_context is not None,
+            "chars": len(bridge.profile_context or ""),
+        },
+        "notes": {"count": len(bridge.notes_store.list_notes())},
         "voice": {"mode": mode, "config_valid": True},
         "stt": {
             "model": model if re.fullmatch(r"[\w.-]+", model) else "[redacted]",
@@ -956,6 +1297,10 @@ def build_live_bridge(
     workspace_root: str | Path = ".",
     stt_model_override: str | None = None,
     stt_device_override: str | None = None,
+    skills_root: str | Path | None = None,
+    skill_name: str | None = None,
+    profile_path: str | Path | None = None,
+    notes_file: str | Path | None = None,
 ) -> LiveConversationBridge:
     """Build a session without opening a socket until the first turn."""
     memory_context = (
@@ -968,7 +1313,7 @@ def build_live_bridge(
         memory_context=memory_context,
     )
     face_client = FaceExpressionClient(face_url)
-    return LiveConversationBridge(
+    bridge = LiveConversationBridge(
         chat_client,
         face_client=face_client,
         face_enabled=face_enabled,
@@ -976,7 +1321,14 @@ def build_live_bridge(
         voice_config=voice_config,
         stt_model_override=stt_model_override,
         stt_device_override=stt_device_override,
+        workspace_root=workspace_root,
+        skills_root=skills_root,
+        profile_path=profile_path,
+        notes_file=notes_file,
     )
+    if skill_name is not None:
+        bridge.activate_skill(skill_name)
+    return bridge
 
 
 def _read_ptt_stop(
@@ -1007,6 +1359,10 @@ def run_interactive_session(
     output_func: Callable[[str], None] = print,
 ) -> int:
     """Run a local REPL; prompts exist only in process memory."""
+    handled_in_turn = {
+        "/mic", "/hablar", "/stt", "/skills", "/skill",
+        "/remember", "/recordar", "/memory", "/memoria", "/forget", "/olvidar",
+    }
     json_output = False
     pending_stop: Future[None] | None = None
     while True:
@@ -1029,7 +1385,7 @@ def run_interactive_session(
             continue
         command, _, argument = text.partition(" ")
         argument = argument.strip()
-        if text.startswith("/") and command not in {"/mic", "/hablar", "/stt"}:
+        if text.startswith("/") and command not in handled_in_turn:
             if command in {"/salir", "/exit"}:
                 return 0
             if command == "/voice":
@@ -1062,6 +1418,29 @@ def run_interactive_session(
                 output_func("error=unknown-command")
             continue
         try:
+            if command == "/skills":
+                output_func(json.dumps(
+                    {"active": bridge.active_skill, "available": bridge.list_skills()},
+                    ensure_ascii=False,
+                ))
+                continue
+            if command == "/skill":
+                if argument.casefold() == "off":
+                    bridge.deactivate_skill()
+                else:
+                    bridge.activate_skill(argument)
+                output_func(f"skill={bridge.active_skill or 'off'}")
+                continue
+            if command in {"/remember", "/recordar"}:
+                note = bridge.notes_store.remember(argument)
+                output_func(f"note={note.id}")
+                continue
+            if command in {"/memory", "/memoria"}:
+                output_func(json.dumps(bridge.memory_snapshot(), ensure_ascii=False))
+                continue
+            if command in {"/forget", "/olvidar"}:
+                output_func(f"forgotten={bridge.notes_store.forget(argument)}")
+                continue
             if command == "/stt":
                 bridge.set_stt_model(argument)
                 output_func("stt=updated")

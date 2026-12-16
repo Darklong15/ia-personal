@@ -526,6 +526,16 @@ def build_parser() -> argparse.ArgumentParser:
     chat_live.add_argument("--stt-model")
     chat_live.add_argument("--stt-device")
     chat_live.add_argument("--workspace")
+    chat_live.add_argument("--skill", help="activa una skill al iniciar")
+    chat_live.add_argument(
+        "--skills-root", type=Path, help="directorio de skills (por defecto .agents/skills)"
+    )
+    chat_live.add_argument(
+        "--profile", type=Path, help="perfil local (por defecto .ai-workspace/USER_PROFILE.md)"
+    )
+    chat_live.add_argument(
+        "--notes-file", type=Path, help="notas locales (por defecto .ai-workspace/chat_memory.json)"
+    )
     chat_live.add_argument(
         "--memory-root", type=Path, default=DEFAULT_CHAT_MEMORY_ROOT
     )
@@ -1145,36 +1155,29 @@ def _run_api_serve(args: argparse.Namespace) -> int:
 
 
 def _run_chat_live(args: argparse.Namespace) -> int:
+    options = dict(
+        local_llm_config=args.local_llm_config,
+        voice_config=args.voice_config,
+        model_override=args.model,
+        stt_model_override=args.stt_model,
+        stt_device_override=args.stt_device,
+        workspace=args.workspace,
+        memory_root=args.memory_root,
+        voice_mode=args.voice,
+        face_url=args.face_url,
+        face_enabled=not args.no_face,
+        workspace_root=ROOT,
+        skills_root=args.skills_root,
+        skill_name=args.skill,
+        profile_path=args.profile,
+        notes_file=args.notes_file,
+    )
     try:
         if args.dry_run:
-            result = validate_live_configuration(
-                local_llm_config=args.local_llm_config,
-                voice_config=args.voice_config,
-                model_override=args.model,
-                stt_model_override=args.stt_model,
-                stt_device_override=args.stt_device,
-                workspace=args.workspace,
-                memory_root=args.memory_root,
-                voice_mode=args.voice,
-                face_url=args.face_url,
-                face_enabled=not args.no_face,
-                workspace_root=ROOT,
-            )
+            result = validate_live_configuration(**options)
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
-        bridge = build_live_bridge(
-            local_llm_config=args.local_llm_config,
-            voice_config=args.voice_config,
-            model_override=args.model,
-            stt_model_override=args.stt_model,
-            stt_device_override=args.stt_device,
-            workspace=args.workspace,
-            memory_root=args.memory_root,
-            voice_mode=args.voice,
-            face_url=args.face_url,
-            face_enabled=not args.no_face,
-            workspace_root=ROOT,
-        )
+        bridge = build_live_bridge(**options)
         return run_interactive_session(bridge)
     except ConversationBridgeError as error:
         print(
