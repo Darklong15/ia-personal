@@ -101,6 +101,7 @@ from .face_simulator import (
     FaceSimulatorServer,
 )
 from .face_style import DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
+from .web_chat_ui import WebChatServer, WebChatSession
 from .voice_emotion import (
     EMOTION_CATALOG,
     EMOTION_CONTRACT_VERSION,
@@ -545,6 +546,26 @@ def build_parser() -> argparse.ArgumentParser:
     chat_live.add_argument("--face-url", default="http://127.0.0.1:8766")
     chat_live.add_argument("--no-face", action="store_true")
     chat_live.add_argument("--dry-run", action="store_true")
+
+    chat_ui = subparsers.add_parser("chat-ui", help="abre la consola web de chat local")
+    chat_ui.add_argument("--host", default=DEFAULT_FACE_HOST)
+    chat_ui.add_argument("--port", default=DEFAULT_FACE_PORT)
+    chat_ui.add_argument("--no-browser", action="store_true")
+    chat_ui.add_argument("--dry-run", action="store_true")
+    chat_ui.add_argument("--model")
+    chat_ui.add_argument("--voice", choices=("off", "piper", "v14"), default="off")
+    chat_ui.add_argument("--stt-model")
+    chat_ui.add_argument("--stt-device")
+    chat_ui.add_argument("--skill")
+    chat_ui.add_argument("--skills-root", type=Path)
+    chat_ui.add_argument("--profile", type=Path)
+    chat_ui.add_argument("--notes-file", type=Path)
+    chat_ui.add_argument("--workspace")
+    chat_ui.add_argument("--preset", default="cyber_cyan")
+    chat_ui.add_argument("--shape")
+    chat_ui.add_argument("--packs-dir", type=Path, default=DEFAULT_PACKS_DIR)
+    chat_ui.add_argument("--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG)
+    chat_ui.add_argument("--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG)
     return parser
 
 
@@ -615,6 +636,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "chat-live":
         return _run_chat_live(args)
+    if args.command == "chat-ui":
+        return _run_chat_ui(args)
     if args.command == "face-simulate":
         return _run_face_simulate(args)
     if args.command == "voice-status":
@@ -1188,6 +1211,60 @@ def _run_chat_live(args: argparse.Namespace) -> int:
             )
         )
         return 2
+
+
+def _run_chat_ui(args: argparse.Namespace) -> int:
+    from .web_chat_ui import _model_name
+
+    try:
+        style = FACE_STYLE_PRESETS[args.preset]
+        if args.shape is not None and args.shape != style.shape:
+            style = replace(style, preset="custom", shape=args.shape)
+        config = FaceSimulatorConfig(
+            host=args.host, port=int(args.port), style=style, packs_dir=args.packs_dir
+        )
+        options = dict(
+            local_llm_config=args.local_llm_config,
+            voice_config=args.voice_config,
+            model_override=None if args.model is None else _model_name(args.model),
+            stt_model_override=args.stt_model,
+            stt_device_override=args.stt_device,
+            workspace=args.workspace,
+            memory_root=DEFAULT_CHAT_MEMORY_ROOT,
+            voice_mode=args.voice,
+            face_enabled=True,
+            workspace_root=ROOT,
+            skills_root=args.skills_root,
+            skill_name=None if args.skill == "off" else args.skill,
+            profile_path=args.profile,
+            notes_file=args.notes_file,
+        )
+        if args.dry_run:
+            result = validate_live_configuration(
+                **options, face_url="http://127.0.0.1:8766"
+            )
+            result["local_llm"]["model"] = _model_name(result["local_llm"]["model"])
+            result["web"] = config.to_dict()
+            result["browser_opened"] = result["microphone_opened"] = False
+            print(json.dumps(result, indent=2, sort_keys=True))
+            return 0
+        bridge = build_live_bridge(**options, offline_voice=True)
+        session = WebChatSession(
+            bridge, model=bridge.chat_client.config.model, expression=config.expression,
+        )
+        with WebChatServer(config, session) as server:
+            print(json.dumps({"url": server.url}), flush=True)
+            if not args.no_browser:
+                from threading import Thread
+
+                Thread(target=_open_face_browser, args=(server.url,), daemon=True).start()
+            server.serve_forever()
+    except (ConversationBridgeError, FaceSimulatorError, OSError, KeyError, ValueError):
+        print(json.dumps({"error": "No se pudo iniciar el chat local."}))
+        return 2
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 
 def _run_voice_status(args: argparse.Namespace) -> int:

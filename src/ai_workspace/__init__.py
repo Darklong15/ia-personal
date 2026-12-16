@@ -127,6 +127,7 @@ from .file_organizer import (
     undo_organization_batch,
 )
 from .face_simulator import FaceSimulatorConfig, FaceSimulatorError, FaceSimulatorServer
+from .web_chat_ui import WebChatServer, WebChatSession
 from .face_style import (
     EYE_SHAPES,
     EYEWEAR_STYLES,
@@ -255,6 +256,8 @@ __all__ = [
     "FaceSimulatorConfig",
     "FaceSimulatorError",
     "FaceSimulatorServer",
+    "WebChatServer",
+    "WebChatSession",
     "CharacterPackRegistry",
     "EYE_SHAPES",
     "EYEWEAR_STYLES",

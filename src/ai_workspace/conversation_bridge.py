@@ -324,6 +324,11 @@ class ChatClient(Protocol):
         """Replace only the in-memory model identifier."""
 
 
+class FaceExpressionSink(Protocol):
+    def send(self, contract: ExpressionStateContract) -> bool:
+        """Publish the latest expression."""
+
+
 class TtsEngine(Protocol):
     def synthesize(self, text: str, **kwargs: object) -> bytes:
         """Return encoded audio without persisting it."""
@@ -734,17 +739,43 @@ class LocalChatClient:
         return content
 
 
-def _json_candidates(value: str):
+def _escape_json_controls(value: str) -> str:
+    """Repair literal whitespace inside JSON strings, preserving existing escapes."""
+    in_string = escaped = False
+    parts = []
+    controls = {"\n": r"\n", "\r": r"\r", "\t": r"\t"}
+    for character in value:
+        if escaped:
+            escaped = False
+        elif character == '"':
+            in_string = not in_string
+        elif in_string and character == "\\":
+            escaped = True
+        elif in_string and character in controls:
+            character = controls[character]
+        parts.append(character)
+    return "".join(parts)
+
+
+def _json_candidates(value: str) -> Iterator[dict[str, object]]:
     decoder = json.JSONDecoder()
-    for index, character in enumerate(value):
-        if character != "{":
-            continue
+    start = value.find("{")
+    if start == -1:
+        return
+    structured = value[:start].strip().lower() in ("", "```", "```json")
+    value = _escape_json_controls(value[start:])
+    index = 0
+    while index != -1:
         try:
-            decoded, _ = decoder.raw_decode(value[index:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(decoded, dict):
-            yield decoded
+            decoded, end = decoder.raw_decode(value, index)
+        except (json.JSONDecodeError, RecursionError):
+            end = index + 1
+        else:
+            if isinstance(decoded, dict):
+                yield decoded
+        if structured:
+            return
+        index = value.find("{", end)
 
 
 def parse_assistant_reply(value: object) -> AssistantReply:
@@ -755,7 +786,7 @@ def parse_assistant_reply(value: object) -> AssistantReply:
             "invalid_local_llm_response", "local LLM returned no reply"
         )
     emotion: object = None
-    reply = text
+    reply = sanitize_text(text)
     for candidate in _json_candidates(text):
         candidate_reply = candidate.get("reply")
         if isinstance(candidate_reply, str) and candidate_reply.strip():
@@ -853,7 +884,7 @@ class LiveConversationBridge:
         self,
         chat_client: ChatClient,
         *,
-        face_client: FaceExpressionClient | None = None,
+        face_client: FaceExpressionSink | None = None,
         face_enabled: bool = True,
         voice_mode: str = "off",
         voice_config: str | Path = "config/voice.toml",
@@ -867,6 +898,7 @@ class LiveConversationBridge:
         skills_root: str | Path | None = None,
         profile_path: str | Path | None = None,
         notes_file: str | Path | None = None,
+        offline_voice: bool = False,
     ) -> None:
         self.chat_client = chat_client
         root = Path(workspace_root)
@@ -888,6 +920,7 @@ class LiveConversationBridge:
         self.face_enabled = bool(face_enabled and face_client is not None)
         self.voice_mode = _validate_voice_mode(voice_mode)
         self.voice_config = Path(voice_config)
+        self.offline_voice = offline_voice
         self.audio_player = audio_player or _default_audio_player
         self.tts_engine_factory = tts_engine_factory
         self._tts_engines: dict[str, TtsEngine] = {}
@@ -927,10 +960,14 @@ class LiveConversationBridge:
             raise ConversationBridgeError(
                 "invalid_skill", "La skill indicada no existe o no es válida."
             ) from None
+        if self.active_skill != document.metadata.name:
+            self.chat_client.reset()
         self.active_skill = document.metadata.name
         self._skill_instructions = instructions
 
     def deactivate_skill(self) -> None:
+        if self.active_skill is not None:
+            self.chat_client.reset()
         self.active_skill = None
         self._skill_instructions = ""
 
@@ -1049,6 +1086,10 @@ class LiveConversationBridge:
                 if configured
                 else self.voice_config.with_name("piper.onnx")
             )
+            if self.offline_voice and model_path.drive.startswith("\\\\"):
+                raise ConversationBridgeError(
+                    "local_voice_model_required", "Piper requiere un modelo local."
+                )
             return PiperTtsEngine(model_path)
         if mode == "v14":
             from .voice_pipeline import Qwen3TtsEngine
@@ -1056,8 +1097,16 @@ class LiveConversationBridge:
             config = _validate_v14_config(config)
             qwen = config.qwen_tts
             selected = qwen.selected
+            model = selected.model
+            if self.offline_voice:
+                model_dir = self.voice_config.parent / model
+                if model_dir.drive.startswith("\\\\") or not model_dir.is_dir():
+                    raise ConversationBridgeError(
+                        "local_voice_model_required", "V14 requiere un directorio de modelo local."
+                    )
+                model = str(model_dir.resolve())
             return Qwen3TtsEngine(
-                selected.model,
+                model,
                 device=qwen.device,
                 dtype=qwen.dtype,
                 attn_implementation=qwen.attn_implementation,
@@ -1102,6 +1151,7 @@ class LiveConversationBridge:
         stop: Event | None = None,
         cancel: Event | None = None,
         on_started: Callable[[], None] | None = None,
+        before_transcription: Callable[[], bool] | None = None,
         output_func: Callable[[str], None] = print,
     ) -> ConversationTurn | None:
         """Capture and transcribe one explicitly requested voice turn in RAM."""
@@ -1130,7 +1180,9 @@ class LiveConversationBridge:
             self._emit("error", "concerned", speaking=False)
             raise ConversationBridgeError("mic_unavailable", MIC_UNAVAILABLE) from None
 
-        if cancel is not None and cancel.is_set():
+        if (cancel is not None and cancel.is_set()) or (
+            before_transcription is not None and not before_transcription()
+        ):
             self._emit("idle", "neutral", speaking=False)
             return None
         if not has_audio:
@@ -1301,6 +1353,7 @@ def build_live_bridge(
     skill_name: str | None = None,
     profile_path: str | Path | None = None,
     notes_file: str | Path | None = None,
+    offline_voice: bool = False,
 ) -> LiveConversationBridge:
     """Build a session without opening a socket until the first turn."""
     memory_context = (
@@ -1325,6 +1378,7 @@ def build_live_bridge(
         skills_root=skills_root,
         profile_path=profile_path,
         notes_file=notes_file,
+        offline_voice=offline_voice,
     )
     if skill_name is not None:
         bridge.activate_skill(skill_name)
