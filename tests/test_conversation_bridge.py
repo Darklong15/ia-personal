@@ -225,6 +225,29 @@ class LiveContextTests(unittest.TestCase):
             for request in self.transport.request.call_args_list
         ]
 
+    def test_skill_transitions_clear_history_only_when_context_changes(self) -> None:
+        skills = self.root / ".agents" / "skills"
+        _write_skill(skills, "first-skill", "Use the first format.")
+        _write_skill(skills, "second-skill", "Use the second format.")
+        bridge = self.bridge()
+        bridge.process_turn("Contexto sin skill")
+        bridge.activate_skill("first-skill")
+        self.assertEqual(bridge.chat_client.history, ())
+        bridge.process_turn("Contexto inicial de la skill")
+        bridge.activate_skill("first-skill")
+        self.assertEqual(len(bridge.chat_client.history), 2)
+        with self.assertRaises(ConversationBridgeError):
+            bridge.activate_skill("missing-skill")
+        self.assertEqual(len(bridge.chat_client.history), 2)
+        bridge.activate_skill("second-skill")
+        self.assertEqual(bridge.chat_client.history, ())
+        bridge.process_turn("Otro contexto")
+        bridge.deactivate_skill()
+        self.assertEqual(bridge.chat_client.history, ())
+        bridge.process_turn("Contexto nuevo sin skill")
+        bridge.deactivate_skill()
+        self.assertEqual(len(bridge.chat_client.history), 2)
+
     def test_skill_repl_discovery_activation_and_recovery(self) -> None:
         skills_root = self.root / ".agents" / "skills"
         instructions = "Label all connections. " + "x" * 4_000 + " beyond the limit"
@@ -440,6 +463,24 @@ class ConversationBridgeTests(unittest.TestCase):
         )
         self.assertEqual(unknown.emotion, "neutral")
         self.assertTrue(unknown.fallback_applied)
+
+    def test_parse_fenced_json_repairs_only_literal_string_whitespace(self) -> None:
+        fence = chr(96) * 3
+        answer = (
+            'Lista:\n- uno\r\n- dos\n\n' + fence + 'python\n'
+            + '\tprint(\\"hola\\")\n' + fence + '\nRuta lógica: C:\\\\demo'
+        )
+        raw = fence + 'json\r\n{\n\t"emotion": "happy",\n"reply": "' + answer + '"\n}\n' + fence
+        parsed = parse_assistant_reply(raw)
+        self.assertEqual(parsed.reply, answer.replace('\\"', '"').replace('\\\\', '\\'))
+        self.assertEqual(parsed.emotion, "happy")
+        self.assertFalse(parsed.fallback_applied)
+
+        invalid = '{"emotion":"happy","reply":null,"next":{"emotion":"happy","reply":"nested"}}'
+        fallback = parse_assistant_reply(invalid)
+        self.assertEqual(fallback.reply, invalid)
+        self.assertEqual(fallback.emotion, "neutral")
+        self.assertTrue(fallback.fallback_applied)
 
     def test_exact_face_state_sequence_and_llm_error(self) -> None:
         with _ServerContext(_ExpressionServer()) as server:

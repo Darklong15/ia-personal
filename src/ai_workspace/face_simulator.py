@@ -223,17 +223,20 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
 
 
     def _send_style(self, style: FaceStyleConfig) -> None:
+        self._json(200, self._style_payload(style))
+
+    def _style_payload(self, style: FaceStyleConfig) -> dict[str, object]:
         packs = self.server.packs.list_packs()
         if style.render_mode == "pack" and all(pack.pack_id != style.pack_id for pack in packs):
             style = replace(style, render_mode="eyes", pack_id=None)
-        self._json(200, {
+        return {
             "style": style.to_dict(),
             "presets": list(FACE_STYLE_PRESETS),
             "shapes": EYE_SHAPES,
             "eyewear_styles": EYEWEAR_STYLES,
             "headwear_styles": HEADWEAR_STYLES,
             "packs": [pack.to_dict() for pack in packs],
-        })
+        }
 
     def _serve_pack(self, path: str) -> None:
         pack_id, *parts = path.split("/")
@@ -279,6 +282,8 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
 class FaceSimulatorServer(ThreadingHTTPServer):
     """Serve the face and its current expression on literal loopback only."""
 
+    request_handler = _FaceRequestHandler
+
     def __init__(self, config: FaceSimulatorConfig) -> None:
         self.config = config
         self.expression = config.expression
@@ -288,7 +293,7 @@ class FaceSimulatorServer(ThreadingHTTPServer):
         if config.host == "::1":
             self.address_family = socket.AF_INET6
         try:
-            super().__init__((config.host, config.port), _FaceRequestHandler)
+            super().__init__((config.host, config.port), self.request_handler)
         except OSError:
             raise FaceSimulatorError("could not bind the local simulator") from None
 
@@ -308,7 +313,7 @@ class FaceSimulatorServer(ThreadingHTTPServer):
         return f"http://{self.config.url_host}{suffix}"
 
 
-_HTML = (
+_FACE_TEMPLATE = (
     """<!doctype html>
 <html lang="en">
 <head>
@@ -353,12 +358,14 @@ select { color: inherit; background: #1a272d; border: 1px solid #43606b;
 #pack-note { color: #b9ccd3; }
 #style-status { color: #ffb295; }
 #status { min-height: 1.3em; margin: 8px 0; color: #ffb295; }
+__EXTRA_CSS__
 </style>
 </head>
 <body>
 <main>
 <h1>Digital eyes</h1>
 <div class="layout">
+__AVATAR_START__
 <figure class="screen">
 <div class="viewport"><canvas width="240" height="240" aria-label="Digital eyes"></canvas></div>
 <figcaption><span>240 × 240 px</span><button id="zoom" aria-pressed="false">Zoom 1x / 2x</button></figcaption>
@@ -403,6 +410,7 @@ select { color: inherit; background: #1a272d; border: 1px solid #43606b;
 <span id="style-status" role="status"></span></div>
 </section>
 </aside>
+__AVATAR_END__
 </div>
 </main>
 <script>
@@ -1501,8 +1509,9 @@ function render(now) {
   }
 }
 
+__EXTRA_SCRIPT__
 apply(initial);
-poll();
+__START_POLL__
 requestAnimationFrame(render);
 </script>
 </body>
@@ -1515,5 +1524,24 @@ requestAnimationFrame(render);
     .replace("__INITIAL__", json.dumps(_DEFAULT_EXPRESSION.to_dict()))
     .replace("__DEFAULT_STYLE__", json.dumps(FACE_STYLE_PRESETS["cyber_cyan"].to_dict()))
     .replace("__STYLE_RANGES__", json.dumps(dict(STYLE_RANGES)))
-    .encode("utf-8")
 )
+
+
+def render_face_page(
+    *, css: str = "", avatar_start: str = "", avatar_end: str = "",
+    script: str = "", start_poll: str = "poll();", title: str = "Digital eyes",
+) -> bytes:
+    """Compose the shared canvas and its controls using trusted page fragments."""
+    return (
+        _FACE_TEMPLATE.replace("Digital eyes | IA Personal", f"{title} | IA Personal")
+        .replace("<h1>Digital eyes</h1>", f"<h1>{title}</h1>")
+        .replace("__EXTRA_CSS__", css)
+        .replace("__AVATAR_START__", avatar_start)
+        .replace("__AVATAR_END__", avatar_end)
+        .replace("__EXTRA_SCRIPT__", script)
+        .replace("__START_POLL__", start_poll)
+        .encode("utf-8")
+    )
+
+
+_HTML = render_face_page()
