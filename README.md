@@ -3,9 +3,9 @@
 </p>
 
 <p align="center">
-  <img alt="release v0.2.0" src="https://img.shields.io/badge/release-v0.2.0-0F766E?style=flat-square">
+  <img alt="release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-0F766E?style=flat-square">
   <img alt="Python 3.11, 3.12 and 3.13" src="https://img.shields.io/badge/Python-3.11%20%7C%203.12%20%7C%203.13-2563EB?style=flat-square&logo=python&logoColor=white">
-  <img alt="197 tests passing" src="https://img.shields.io/badge/tests-197%20passing-10B981?style=flat-square">
+  <img alt="300 tests passing" src="https://img.shields.io/badge/tests-300%20passing-10B981?style=flat-square">
   <img alt="zero external dependencies" src="https://img.shields.io/badge/dependencies-0%20external%20%2F%20stdlib-334155?style=flat-square">
   <img alt="HMAC-SHA-256 fail-closed security" src="https://img.shields.io/badge/security-HMAC--SHA--256%20%C2%B7%20fail--closed-0F766E?style=flat-square">
   <a href="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml"><img alt="policy-ci status" src="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml/badge.svg?branch=develob"></a>
@@ -47,7 +47,7 @@ la privacidad de los contextos locales y permite integrar herramientas remotas
 > no prompts completos, respuestas privadas ni secretos. Los contextos
 > `private-context` y `local-only` nunca se envían a proveedores remotos.
 
-### Qué ofrece `v0.2.0`
+### Qué ofrece `v0.3.0`
 
 - CLI unificada para clasificación, planificación, ejecución, diagnóstico,
   resúmenes, memoria, aprobaciones, auditoría y validación.
@@ -58,8 +58,16 @@ la privacidad de los contextos locales y permite integrar herramientas remotas
 - Memoria local reconstruible desde Markdown mediante SQLite + FTS5.
 - Nodo central con API interna Fail-Safe, consultas de contexto de solo lectura
   y aprobaciones HMAC remotas con protección anti-replay.
-- Pipeline de voz local Push-to-Talk, sin persistencia de audio ni
-  transcripciones y con intents de solo lectura.
+- Voz local Push-to-Talk en RAM, con Piper por defecto, voz neuronal GPU
+  opcional mediante `[voice-gpu]` y Contrato Emocional y Estados Operativos
+  v1.0 con 15 emociones y 10 estados independientes.
+- Simulador offline de ojos digitales de 240×240 a 60 FPS, con presets,
+  accesorios animados y Character Packs 2D locales.
+- Chat con Ollama en loopback mediante `chat-live` y `chat-ui`, con rostro,
+  voz, micrófono Push-to-Talk, activación de skills, perfil local y memoria
+  auditable que se administra desde la sesión.
+- Catálogo de siete Agent Skills portables validadas y organizador de archivos
+  `organize` con vista previa, cuarentena de duplicados y reversión por lote.
 - Núcleo construido sólo con la biblioteca estándar de Python: **cero
   dependencias externas obligatorias**; API y voz se instalan mediante extras
   opcionales independientes.
@@ -207,6 +215,36 @@ Tailscale/WireGuard válida. El Push-to-Talk procesa audio y transcripciones só
 en memoria. Consulta [`docs/operations.md`](docs/operations.md) antes de exponer
 el nodo por un túnel privado.
 
+### Chat, rostro y expresión
+
+Con Ollama y el modelo disponibles localmente, inicia la consola web o el chat
+de terminal. La voz está desactivada en estos ejemplos.
+
+```bash
+python -m ai_workspace.cli chat-ui --host 127.0.0.1 --port 8766 --voice off
+python -m ai_workspace.cli chat-live --voice off --no-face
+```
+
+Usa el simulador por separado en el puerto 8765 para evitar colisiones. Para
+vincularlo a la terminal, sustituye `--no-face` por
+`--face-url http://127.0.0.1:8765`.
+
+```bash
+python -m ai_workspace.cli face-simulate --host 127.0.0.1 --port 8765
+python -m ai_workspace.cli voice-expression --state idle --emotion neutral
+```
+
+### Organizador de archivos
+
+Indica dos carpetas existentes. Revisa el plan y confirma cada lote que desees
+aplicar. El último comando solicita revertir el último lote activo.
+
+```bash
+python -m ai_workspace.cli organize --source ./incoming --target ./organized --dry-run
+python -m ai_workspace.cli organize --source ./incoming --target ./organized --interactive
+python -m ai_workspace.cli organize --undo
+```
+
 ### Validación del repositorio
 
 ```bash
@@ -272,11 +310,13 @@ de Git.
 - **Fase 3 — Nodo central y voz local (`v0.2.0`):** cerrada con API interna
   Fail-Safe en `127.0.0.1` o túnel privado Tailscale/WireGuard, aprobaciones HMAC
   remotas anti-replay y pipeline de voz local Push-to-Talk sin persistencia.
-- **Fase 4+ — Hardware y distribución:** cliente físico push-to-talk,
-  empaquetado modular por extras y panel local ligero.
-
-Los elementos de la Fase 4 son planificación futura; no forman parte de las
-garantías de `v0.2.0`.
+- **Fase 4 — Experiencia local en PC (`v0.3.0`):** completada con voz
+  neuronal opcional, contrato emocional, simulador, chat local, catálogo de
+  skills y organización reversible de archivos.
+- **Siguiente horizonte — Pulido interno (`v0.4.0`):** consolidación operativa
+  y refinamiento de la experiencia en PC.
+- **Fases posteriores — Hardware y distribución:** prototipo físico ESP32-S3
+  con pantalla y Push-to-Talk, seguido de trabajo de distribución.
 
 <a id="contributing"></a>
 
