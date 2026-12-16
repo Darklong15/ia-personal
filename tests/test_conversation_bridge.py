@@ -225,6 +225,40 @@ class LiveContextTests(unittest.TestCase):
             for request in self.transport.request.call_args_list
         ]
 
+    def test_system_prompt_tracks_session_capabilities(self) -> None:
+        skills = self.root / ".agents" / "skills"
+        _write_skill(skills, "sample-skill", "Use a short reply.")
+        bridge = self.bridge(
+            face_client=Mock(), voice_mode="piper", voice_config=VOICE_CONFIG,
+            mic_recorder=Mock(), stt_engine=Mock(),
+            tts_engine_factory=Mock(side_effect=RuntimeError("sin audio de prueba")),
+        )
+        bridge.activate_skill("sample-skill")
+        bridge.process_turn("¿Tienes voz o micrófono?")
+
+        bridge.set_face_enabled(False)
+        bridge.set_voice_mode("v14")
+        bridge.deactivate_skill()
+        bridge.voice_config = self.root / "missing.toml"
+        bridge.process_turn("¿Y ahora?")
+
+        bridge.set_voice_mode("off")
+        bridge.process_turn("¿Cuál es el modo de voz?")
+        first, second, third = self.system_prompts()
+        for text in (
+            "Capacidades de esta sesión.", "Rostro digital integrado de 240×240: sí.",
+            "Modo de voz: piper (CPU).", "Micrófono Push-to-Talk disponible: sí",
+            "Skill activa: sample-skill.", "La aplicación local (chat-live o chat-ui)",
+            "responde según este estado",
+        ):
+            self.assertIn(text, first)
+        for text in (
+            "Rostro digital integrado de 240×240: no.", "Modo de voz: v14 (GPU).",
+            "Micrófono Push-to-Talk disponible: no", "Skill activa: ninguna.",
+        ):
+            self.assertIn(text, second)
+        self.assertIn("Modo de voz: off.", third)
+
     def test_skill_transitions_clear_history_only_when_context_changes(self) -> None:
         skills = self.root / ".agents" / "skills"
         _write_skill(skills, "first-skill", "Use the first format.")
@@ -288,7 +322,8 @@ class LiveContextTests(unittest.TestCase):
         self.assertNotIn("Label all connections.", third)
         self.assertIn("skill=off", output)
         self.assertIsNone(json.loads(output[-2])["active"])
-        self.assertNotIn("Skill activa", fourth)
+        self.assertIn("Skill activa: ninguna.", fourth)
+        self.assertNotIn("Prefer plain diagrams.", fourth)
 
         (skills_root / "other-skill" / "SKILL.md").write_text("Invalid", encoding="utf-8")
         output = self.repl(bridge, "/skill other-skill", "La sesión continúa")
@@ -481,6 +516,41 @@ class ConversationBridgeTests(unittest.TestCase):
         self.assertEqual(fallback.reply, invalid)
         self.assertEqual(fallback.emotion, "neutral")
         self.assertTrue(fallback.fallback_applied)
+
+    def test_parse_pseudo_json_recovers_svg_and_sanitizes_contacts(self) -> None:
+        svg = '<svg viewBox="0 0 240 240" width="240"><title>Ejemplo</title></svg>'
+        for raw in (
+            '{"emotion":"focused","reply":"' + svg + '"}',
+            '{"reply":"' + svg + '","emotion":"focused"}',
+            chr(96) * 3 + 'json\n{"emotion":"focused","reply":"' + svg + '"}\n' + chr(96) * 3,
+        ):
+            with self.subTest(raw=raw):
+                parsed = parse_assistant_reply(raw)
+                self.assertEqual(parsed.reply, svg)
+                self.assertEqual(parsed.emotion, "focused")
+                self.assertFalse(parsed.fallback_applied)
+
+        contact = "Contacto demo@example.test / +52 55 1234 5678 / Bearer " + "secretfixture"
+        parsed = parse_assistant_reply(
+            '{"emotion":"invented","reply":"' + svg + '\n0 0 240 240\n' + contact + '"}'
+        )
+        self.assertEqual(
+            parsed.reply, svg + "\n0 0 240 240\nContacto [REDACTED] / [REDACTED] / [REDACTED]"
+        )
+        self.assertEqual(parsed.emotion, "neutral")
+        self.assertTrue(parsed.fallback_applied)
+
+        valid = parse_assistant_reply(json.dumps({"emotion": "focused", "reply": contact}))
+        self.assertEqual(valid.reply, "Contacto [REDACTED] / [REDACTED] / [REDACTED]")
+
+        self.assertEqual(
+            parse_assistant_reply('<svg viewBox="+52 55 1234 5678">').reply,
+            '<svg viewBox="[REDACTED]">',
+        )
+        self.assertEqual(
+            parse_assistant_reply('<svg viewBox="0 0 1920 1080">').reply,
+            '<svg viewBox="0 0 1920 1080">',
+        )
 
     def test_exact_face_state_sequence_and_llm_error(self) -> None:
         with _ServerContext(_ExpressionServer()) as server:

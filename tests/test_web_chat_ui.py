@@ -144,6 +144,7 @@ class WebChatHttpTests(unittest.TestCase):
         self.assertEqual(turn["emotion"], "happy")
         self.assertEqual(turn["operational_state"], "idle")
         self.assertFalse(turn["voice_played"])
+        self.assertIsNone(turn["voice_warning"])
         self.assertEqual(turn["expression"], self.api("GET", "/api/expression"))
         events = self.api("GET", "/api/expression/events")["events"]
         self.assertEqual(
@@ -163,6 +164,41 @@ class WebChatHttpTests(unittest.TestCase):
         self.api("POST", "/api/chat", {"text": "Contexto antes de limpiar"})
         self.api("POST", "/api/chat/reset", {})
         self.assertEqual(self.chat.history, [])
+
+    def test_voice_failure_returns_mode_specific_warning_without_exception_details(self):
+        private_error = r"Traceback: C:\Users\private\voice.onnx /home/private/model"
+        factory = Mock(side_effect=RuntimeError(private_error))
+        self.server.session.bridge.tts_engine_factory = factory
+
+        warnings = {}
+        for mode in ("piper", "v14"):
+            with self.subTest(mode=mode):
+                self.api("POST", "/api/config", {"voice": mode})
+                turn = self.api("POST", "/api/chat", {"text": "Prueba de voz"})
+                self.assertFalse(turn["voice_played"])
+                self.assertIn("Hola", turn["reply"])
+                warning = warnings[mode] = turn["voice_warning"]
+                self.assertNotRegex(warning, r"Traceback|private|[A-Za-z]:\\|/home/")
+
+        self.assertIn("[voice]", warnings["piper"])
+        self.assertIn("ONNX", warnings["piper"])
+        self.assertIn("[voice-gpu]", warnings["v14"])
+        self.assertIn("referencia de voz", warnings["v14"])
+        self.assertIn("VRAM", warnings["v14"])
+        self.assertIn("qwen2.5:7b", warnings["v14"])
+        self.assertIn("Piper en CPU", warnings["v14"])
+        self.assertEqual([call.args for call in factory.call_args_list], [("piper",), ("v14",)])
+
+        self.api("POST", "/api/mic/start", {})
+        turn = self.api("POST", "/api/mic/stop", {})
+        self.assertEqual(turn["voice_warning"], warnings["v14"])
+
+    def test_chat_keeps_svg_coordinates_in_reply(self):
+        svg = '<svg viewBox="0 0 240 240" width="240"></svg>'
+        with patch.object(self.chat, "chat", return_value='{"emotion":"focused","reply":"' + svg + '"}'):
+            turn = self.api("POST", "/api/chat", {"text": "Genera SVG"})
+        self.assertEqual(turn["reply"], svg)
+        self.assertEqual(turn["emotion"], "focused")
 
     def test_memory_audit_and_secret_rejection(self):
         store = "/api/memory"
