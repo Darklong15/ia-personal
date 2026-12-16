@@ -14,31 +14,38 @@ Ninguna acción sensible se ejecuta de manera directa: toda solicitud atraviesa 
 
 ```mermaid
 flowchart TD
-    U[Usuario / CLI / Voz futura] --> CLI[CLI: src/ai_workspace/cli.py]
-    CLI --> CLS[Clasificador y Modos<br/>fast / balanced / quality]
-    CLS --> MEM[(Memoria Local<br/>Markdown + SQLite FTS5)]
-    CLS --> GATE{Frontera de Seguridad<br/>Bloqueo en main · Revalidación<br/>Firma HMAC-SHA-256}
+    U[Usuario] --> CLI[CLI]
+    U --> UI[Consola web local · chat-ui]
+    U --> API[API interna · api_server.py]
+    CLI --> CLS[Clasificador y modos]
+    CLS --> GATE{Políticas · rama y presupuesto<br/>Aprobación HMAC cuando corresponde}
+    GATE -->|Permitido| ORCH[Orquestador de ejecución]
+    GATE -->|Rechazado| LOG[(Bitácora encadenada v2)]
+    ORCH --> AD[Adaptadores<br/>Proceso local · LLM local · Gemini CLI · ChatGPT]
+    AD --> LOG
 
-    GATE -->|Aprobado / Permitido| ORCH[Orquestador de Ejecución]
-    GATE -->|Rechazado| LOG[(Bitácora Encadenada v2<br/>Metadatos y hashes)]
-
-    ORCH --> A1[Adaptador Local<br/>shell=False · Implementado]
-    ORCH --> A2[Adaptador Gemini CLI<br/>stdin seguro · Implementado]
-    ORCH --> A3[Adaptador ChatGPT / OpenAI API<br/>HTTPS seguro · Implementado]
-    ORCH --> A4[Backend Local LLM<br/>Ollama / Jan · private-context]
-
-    A1 & A2 & A3 & A4 --> LOG
-
-    subgraph Fase 3 y Hardware
-        API[API Interna FastAPI<br/>Regla Fail-Safe: 127.0.0.1]
-        VPN[Túnel Privado<br/>Tailscale / WireGuard]
-        VOICE[Voz Local<br/>faster-whisper + Piper TTS]
-        HW[Compañero Físico 2 en 1<br/>ESP32 / App Puente Android]
-    end
-
-    HW <--> VPN <--> API <--> CLI
-    API <--> VOICE
+    API --> GUARD[network_guard.py · loopback o túnel privado validado]
+    GUARD --> APPROVAL[remote_approvals.py · firma y protección anti-replay]
+    GUARD --> MEM[(Memoria local y resúmenes<br/>Markdown · SQLite FTS5)]
+    CLI --> MEM
+    CLI --> FACE[Simulador y estilos · 240×240]
+    CLI --> CHAT[Puente conversacional · chat-live]
+    UI --> CHAT
+    CHAT --> FACE
+    CHAT -->|Consulta de solo lectura| MEM
+    CHAT --> NOTES[(Perfil y notas locales)]
+    CHAT --> LLM[Ollama · loopback]
+    CHAT --> VOICE[Voz en RAM · Piper o V14 opcional]
+    API --> VOICE
+    VOICE --> EMOTION[Contrato emocional v1.0]
+    EMOTION --> FACE
+    CLI --> FILES[Organizador · plan, cuarentena y reversión]
 ```
+
+La API interna valida la interfaz antes de iniciar y gestiona las aprobaciones
+remotas con firma, caducidad y nonces. El simulador y la consola web operan
+estrictamente en loopback. El perfil y las notas durables del chat viven en
+estado local separado de la bitácora v2.
 
 ---
 
@@ -72,18 +79,20 @@ ia-personal/
 
 ## 3. Capas del núcleo
 
-| Capa                                    | Responsabilidad                                                                                                                                                     | Estado actual |
-| :-------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :------------ |
-| **CLI (`src/ai_workspace/cli.py`)**     | Comandos `classify`, `plan`, `dry-run`, `local-run`, `local-llm-run`, `gemini-run`, `chatgpt-run`, `audit`, `approvals`, `providers` y `skills`.                    | Implementado  |
-| **Clasificador y Modos**                | Evalúa riesgo, alcance, profundidad y criticidad para asignar modo (`fast`, `balanced`, `quality`) con soporte para selección manual.                               | Implementado  |
-| **Motor de Políticas**                  | Bloquea cualquier ejecución sobre `main`, controla límites presupuestarios y hace cumplir `allow_remote`, `private-context` y `local-only`.                         | Implementado  |
-| **Aprobaciones Firmadas**               | Genera y verifica registros de autorización humana firmados con **HMAC-SHA-256**, alcance exacto y expiración (TTL).                                                | Implementado  |
-| **Bitácora Encadenada v2**              | Registra ciclo de vida, duración, códigos de salida, métricas y hashes encadenados. **Prohibido persistir prompts completos, respuestas privadas o secretos.**      | Implementado  |
-| **Adaptador Local (`local-run`)**       | Ejecución aislada con lista blanca explícita, `shell=False`, entrada por `stdin`, `cwd` acotado, entorno sanitizado, `timeout`, cancelación y límites de E/S.       | Implementado  |
-| **Adaptador Gemini CLI (`gemini-run`)** | Integración segura detrás de la frontera de adaptadores con detección de binario, validación de versión, entrada por `stdin`, métricas y pruebas con proceso falso. | Implementado  |
-| **Adaptador ChatGPT (`chatgpt-run`)**   | Cliente HTTPS Responses con credencial efímera, revalidación HMAC, timeout total, reintentos acotados, métricas y transporte falso.                                | Implementado  |
-| **Backend LLM local (`local-llm-run`)** | Cliente OpenAI Chat Completions limitado a loopback, sin proxy, redirecciones o credenciales; acepta contexto privado y registra costo `$0.00`.                    | Implementado  |
-| **Validación y Calidad**                | Suite `unittest`, `scripts/check_repository.py`, `skills validate` y `providers validate`.                                                                          | Implementado  |
+| Capa | Responsabilidad | Estado |
+| :--- | :--- | :--- |
+| CLI (`cli.py`) | Entrada a clasificación, ejecución, diagnóstico, validación y utilidades locales. | Implementado |
+| Clasificador y políticas | Selección de `fast`, `balanced` o `quality`, bloqueo de `main`, presupuesto, `allow_remote` y aislamiento de contexto privado. | Implementado |
+| Aprobaciones firmadas | Autorizaciones HMAC-SHA-256 con alcance exacto y caducidad. | Implementado |
+| Orquestador y adaptadores | Fallback explícito entre proceso local aislado, backend LLM en loopback, Gemini CLI por `stdin` y API HTTPS compatible con OpenAI. | Implementado |
+| Bitácora encadenada v2 | Trazabilidad de eventos, métricas y hashes con metadatos sanitizados. | Implementado |
+| API interna (`api_server.py`, `network_guard.py`, `remote_approvals.py`) | Consultas de solo lectura y verificación de aprobaciones remotas. Enlace Fail-Safe en loopback o interfaz privada validada, token de dispositivo y protección anti-replay. | Implementado |
+| Voz (`voice_pipeline.py`, `voice_emotion.py`) | STT Push-to-Talk y síntesis en RAM, Piper por defecto, V14 en GPU opcional y contrato v1.0 de 15 emociones y 10 estados operativos. | Implementado |
+| Interfaz visual (`face_simulator.py`, `face_style.py`) | Rostro 240×240 a 60 FPS, estilos y Character Packs 2D locales en loopback. | Implementado |
+| Conversación (`conversation_bridge.py`, `web_chat_ui.py`) | `chat-live` y `chat-ui` con Ollama en loopback, voz y micrófono opcionales, skills, perfil y notas auditables. | Implementado |
+| Organizador (`file_organizer.py`) | Plan de solo lectura, confirmación explícita en modo interactivo, cuarentena SHA-256 y reversión verificada por lote. | Implementado |
+| Memoria (`local_memory.py`, `context_summaries.py`) | Resúmenes sanitizados, índice Markdown con SQLite/FTS5, búsqueda offline y reanudación por workspace. | Implementado |
+| Validación | `unittest`, `scripts/check_repository.py`, `skills validate` y `providers validate`. | Implementado |
 
 ---
 
@@ -135,20 +144,33 @@ Las pruebas automáticas de CI no dependen de servicios de pago ni credenciales 
 - **Adaptadores Local, Gemini CLI y ChatGPT (`local-run` / `gemini-run` / `chatgpt-run`):** Completados.
 - **Backend Local LLM (`local-llm-run`):** Integración OpenAI-compatible para Ollama/Jan, restringida a loopback, a costo $0 y apta para modo `fast`, `private-context` y `local-only`.
 
-### Fase 2 — Cerebro estable (`v0.1.0`)
+### Fase 2 — Cerebro estable (`v0.1.0`, completada)
 
 - **Orquestador (`feature/execution-orchestrator`):** Enrutamiento por modo y roles (`explore` local → `implementer` → `planner`) más revisión independiente con contexto limpio.
 - **Aprobación interactiva HMAC en CLI:** Resumen legible en terminal con firma al vuelo tras confirmación humana.
 - **Memoria local (`SQLite + FTS5`) y `ai resume`:** Indexación offline de archivos Markdown por espacio de trabajo.
 - **Diagnóstico (`ai doctor`):** Verificación de entorno, Git, modelos locales, presupuesto e integridad de la bitácora v2.
 
-### Fase 3 — Nodo Central y Voz Local
+### Fase 3 — Nodo central y voz local (`v0.2.0`, completada)
 
 - **API interna (FastAPI):** Endpoints acotados para consultas, resúmenes (`ai brief`) y aprobaciones HMAC con TTL corto y _nonce_.
 - **Túnel privado + regla _Fail-Safe_:** Acceso remoto exclusivamente vía **Tailscale o WireGuard** (_zero port-forwarding_); si el túnel no está activo y autenticado, la API escucha únicamente en `127.0.0.1`.
 - **Motor de voz local:** `faster-whisper` (STT) y `Piper TTS` (TTS) sin persistir audios privados.
 
-### Fase 4 y posteriores — Hardware y Distribución
+### Fase 4 — Experiencia local en PC (`v0.3.0`, completada)
 
-- **Compañero Físico 2 en 1:** Cliente ligero (ESP32-S3 / M5Stack con pantalla 240×240 y botón _Push-to-Talk_) acoplable a base de escritorio y desmontable con app puente Android (audio por audífonos TWS y cola _store-and-forward_ offline).
-- **Empaquetado modular y panel local:** Instalación por _extras_ en `pyproject.toml` (`[files]`, `[local,voice,avatar]`, `[web-bots]`, `[all]`) e interfaz de escritorio ligera (Tauri) sobre la API local.
+- Voz neuronal GPU opcional, referencia V14 verificada por SHA-256 y contrato
+  emocional v1.0.
+- Simulador 240×240 y chat local en terminal y navegador, con Push-to-Talk,
+  skills, perfil y memoria durable auditable.
+- Catálogo de siete Agent Skills y organizador de archivos con cuarentena y
+  reversión verificable.
+
+### Siguiente horizonte — Pulido interno (`v0.4.0`)
+
+- Consolidación operativa y refinamiento de la experiencia en PC.
+
+### Fases posteriores — Hardware y distribución
+
+- Prototipo físico ESP32-S3 con pantalla 240×240 y botón Push-to-Talk.
+- Trabajo posterior de empaquetado y distribución.

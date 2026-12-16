@@ -71,6 +71,63 @@ Audio y transcripciones existen sólo en memoria durante el procesamiento: no
 actives volcados, registros crudos ni archivos temporales que los persistan. Los
 comandos de voz aceptados por la API se limitan a intents de solo lectura.
 
+## Operación local de v0.3.0
+
+### Voz neuronal opcional
+
+Instala `[voice-gpu]` en un entorno con GPU compatible y modelos preparados
+localmente. Para usar también el micrófono Push-to-Talk, instala `[voice]`,
+que incluye `sounddevice` y `faster-whisper`.
+
+```bash
+python -m pip install -e ".[voice-gpu]"
+python -m ai_workspace.cli voice-status
+```
+
+Conserva la referencia V14 en almacenamiento local fuera de Git. Configura la
+ruta y el SHA-256 esperado de esa copia en la configuración local de voz y
+verifícalos antes de seleccionar `--voice v14`. Una referencia ausente o con
+hash distinto bloquea la clonación. Audio, transcripciones y procesamiento
+DSP se mantienen en RAM. Piper sigue siendo el backend predeterminado.
+
+### Simulador, chat y archivos locales
+
+Enlaza `face-simulate` y `chat-ui` estrictamente a `127.0.0.1`. Usa puertos
+distintos si corres ambos a la vez. Mantén ambos servicios fuera de túneles,
+proxies inversos y redirecciones de puertos.
+
+```bash
+python -m ai_workspace.cli face-simulate --host 127.0.0.1 --port 8765
+python -m ai_workspace.cli chat-ui --host 127.0.0.1 --port 8766 --voice off
+```
+
+- Crea `.ai-workspace/USER_PROFILE.md` a partir de
+  [la plantilla de perfil](templates/USER_PROFILE.md) y mantén esa copia fuera
+  de Git. Las notas de chat se guardan en `.ai-workspace/chat_memory.json`;
+  consérvalas también fuera de Git y revísalas desde el panel de memoria o
+  con `/memory` en `chat-live`. Usa `/forget` para retirar notas en terminal.
+- Coloca los Character Packs 2D de confianza en `.ai-workspace/face/packs/`
+  o señala un directorio local con `--packs-dir`. Mantén los packs fuera de
+  Git y revisa su procedencia antes de cargarlos.
+- Prepara localmente los modelos de Ollama y, si se usa el micrófono, los
+  modelos de transcripción antes de operar offline. Inicia Ollama por separado
+  en loopback.
+
+### Organización reversible
+
+Ejecuta una vista previa de solo lectura antes de aplicar un lote. Revisa
+las rutas y confirma el plan con `--interactive`. Conserva los manifiestos
+locales y la cuarentena de duplicados identificados por SHA-256. Para revertir,
+indica el identificador del lote en `--undo --batch-id`; la herramienta
+verifica los hashes antes de restaurar. Si moviste los manifiestos a un
+directorio alternativo, indica el mismo `--manifests-dir` al revertir.
+
+```bash
+python -m ai_workspace.cli organize --source ./incoming --target ./organized --dry-run
+python -m ai_workspace.cli organize --source ./incoming --target ./organized --interactive
+python -m ai_workspace.cli organize --undo --batch-id ID_DEL_LOTE
+```
+
 ## Actualización segura
 
 El directorio `.ai-workspace/` contiene estado local y debe permanecer intacto
