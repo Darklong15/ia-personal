@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 from importlib.util import find_spec
 import json
 from pathlib import Path
+import sys
 import tomllib
 from typing import Sequence
 
@@ -49,6 +50,15 @@ from .execution_audit import (
     ExecutionAuditLedger,
 )
 from .execution_plan import ExecutionPlan, ExecutionPlanner, ExecutionRequirements
+from .file_organizer import (
+    DEFAULT_MANIFESTS_DIR,
+    DEFAULT_ORGANIZE_CONFIG,
+    FileOrganizerError,
+    apply_organization_plan,
+    plan_organization,
+    review_plan_interactively,
+    undo_organization_batch,
+)
 from .execution_orchestrator import (
     AdapterAttempt,
     ExecutionOrchestrator,
@@ -392,6 +402,26 @@ def build_parser() -> argparse.ArgumentParser:
             "--config", type=Path, default=DEFAULT_PROVIDERS_CONFIG
         )
 
+    organize = subparsers.add_parser(
+        "organize",
+        help="organiza archivos locales con vista previa y reversión",
+        description=(
+            "La vista previa es el modo predeterminado. Para escanear, indica "
+            "--source y --target como directorios existentes."
+        ),
+    )
+    organize.add_argument("--source", type=Path, help="carpeta de entrada, sin recursión")
+    organize.add_argument("--target", type=Path, help="carpeta raíz de destino existente")
+    organize.add_argument("--config", type=Path, default=DEFAULT_ORGANIZE_CONFIG)
+    organize.add_argument("--manifests-dir", type=Path, default=DEFAULT_MANIFESTS_DIR)
+    organize.add_argument("--batch-id", help="identificador del lote para --undo")
+    organize.add_argument("--json", action="store_true", help="emite el resultado como JSON")
+    organize_mode = organize.add_mutually_exclusive_group()
+    organize_mode.add_argument("--dry-run", action="store_true", help="muestra el plan sin escribir")
+    organize_mode.add_argument("--apply", action="store_true", help="aplica sin pedir confirmación")
+    organize_mode.add_argument("--interactive", action="store_true", help="revisa el plan antes de aplicar")
+    organize_mode.add_argument("--undo", action="store_true", help="revierte el lote indicado o el último activo")
+
     skills = subparsers.add_parser("skills", help="descubre y valida Agent Skills")
     skill_commands = skills.add_subparsers(dest="skills_command", required=True)
     for command in ("list", "validate", "show"):
@@ -609,6 +639,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_approvals(args)
     if args.command == "audit":
         return _run_audit(args)
+    if args.command == "organize":
+        return _run_organize(args)
     if args.command == "skills":
         return _run_skills(args)
     if args.command == "providers":
@@ -1335,6 +1367,56 @@ def _run_voice_simulate(args: argparse.Namespace) -> int:
         )
     )
     return 0
+
+
+def _run_organize(args: argparse.Namespace) -> int:
+    preview = None
+    try:
+        if args.undo:
+            if args.source is not None or args.target is not None:
+                raise FileOrganizerError("--undo obtiene el origen y destino del manifiesto")
+            result = undo_organization_batch(args.manifests_dir, args.batch_id)
+        else:
+            if args.batch_id is not None:
+                raise FileOrganizerError("--batch-id requiere --undo")
+            if args.source is None or args.target is None:
+                raise FileOrganizerError("El escaneo requiere --source y --target existentes")
+            plan = plan_organization(args.source, args.target, args.config)
+            if args.interactive:
+                plan = review_plan_interactively(
+                    plan, input_fn=input, output_stream=sys.stderr if args.json else sys.stdout
+                )
+            if plan is None:
+                result = {"status": "cancelled"}
+            elif args.apply or args.interactive:
+                result = apply_organization_plan(plan, args.manifests_dir)
+            else:
+                preview = plan
+                result = {"status": "preview", **plan.to_dict()}
+    except FileOrganizerError as error:
+        if args.json:
+            print(json.dumps({"status": "error", "error": str(error)}, indent=2))
+        else:
+            print(f"Error de organización. {str(error)!r}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+    elif preview is not None:
+        print(preview.to_table())
+    else:
+        print(f"Estado del organizador: {result['status']}")
+        if result.get("batch_id"):
+            print(f"Lote: {result['batch_id']}")
+        if "operations" in result:
+            print(f"Archivos movidos: {len(result['operations'])}")
+        if "restored" in result:
+            print(f"Archivos restaurados: {len(result['restored'])}")
+        for operation in result.get("skipped", []):
+            print(f"Omitido {operation['destination']!r}. {operation['reason']!r}")
+        if "error" in result:
+            print(f"Error de organización. {result['error']!r}", file=sys.stderr)
+    return int(result["status"] in {"apply_partial", "undo_partial", "cancelled"})
 
 
 def _run_skills(args: argparse.Namespace) -> int:

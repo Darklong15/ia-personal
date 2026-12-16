@@ -115,6 +115,15 @@ from .skill_registry import (
     SkillRegistryError,
     SkillValidationIssue,
 )
+from .file_organizer import (
+    FileOrganizerError,
+    OrganizationOperation,
+    OrganizationPlan,
+    apply_organization_plan,
+    plan_organization,
+    review_plan_interactively,
+    undo_organization_batch,
+)
 from .face_simulator import FaceSimulatorConfig, FaceSimulatorError, FaceSimulatorServer
 from .face_style import (
     EYE_SHAPES,
@@ -232,6 +241,13 @@ __all__ = [
     "SkillRegistry",
     "SkillRegistryError",
     "SkillValidationIssue",
+    "FileOrganizerError",
+    "OrganizationOperation",
+    "OrganizationPlan",
+    "apply_organization_plan",
+    "plan_organization",
+    "review_plan_interactively",
+    "undo_organization_batch",
     "FaceSimulatorConfig",
     "FaceSimulatorError",
     "FaceSimulatorServer",

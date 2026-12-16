@@ -1,0 +1,28 @@
+version = "1.0"
+max_files_per_batch = 500
+quarantine_folder = "quarantine"
+normalize_filenames = true
+
+[categories.documents]
+extensions = [".pdf", ".doc", ".docx", ".odt", ".txt", ".rtf", ".md"]
+
+[categories.spreadsheets]
+extensions = [".xls", ".xlsx", ".ods", ".csv", ".tsv"]
+
+[categories.presentations]
+extensions = [".ppt", ".pptx", ".odp"]
+
+[categories.images]
+extensions = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".heic", ".tif", ".tiff"]
+
+[categories.archives]
+extensions = [".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz"]
+
+[categories.media]
+extensions = [".mp3", ".wav", ".flac", ".m4a", ".mp4", ".mov", ".mkv", ".webm"]
+
+[categories.code]
+extensions = [".py", ".js", ".ts", ".html", ".css", ".sh", ".ps1", ".json", ".toml", ".yaml", ".yml"]
+
+[categories.other]
+extensions = []
