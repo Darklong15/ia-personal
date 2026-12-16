@@ -60,6 +60,16 @@ PII_PATTERNS = (
     re.compile(r"(?<![\w.+-])[\w.+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![\w.-])"),
     re.compile(r"(?<!\w)(?:\+?\d[\d ()-]{8,}\d)(?!\w)"),
 )
+# Limit the exception to short geometry values with no international phone prefix.
+_SVG_NUMBER = r"-?(?:[0-9]{1,3}(?:\.[0-9]+)?|\.[0-9]+)"
+_REPLY_PHONE_PATTERN = re.compile(
+    rf"""(?P<viewbox>\bviewBox\s*=\s*(?P<quote>["'])\s*{_SVG_NUMBER}"""
+    rf"""(?:\s*,\s*{_SVG_NUMBER}|\s+{_SVG_NUMBER}){{3}}\s*(?P=quote))|"""
+    + PII_PATTERNS[1].pattern
+)
+_SHORT_COORDINATES = re.compile(
+    r"0 +0(?: +[0-9]{1,4}){2}|(?:[0-9] +[0-9]{1,2}|[0-9]{2} +[0-9])(?: +[0-9]{1,3}){2}"
+)
 REDACTED = "[REDACTED]"
 MAX_TEXT_LENGTH = 4_000
 MAX_LIST_ITEMS = 100
@@ -91,7 +101,14 @@ class ContextSummary:
         return payload
 
 
-def sanitize_text(value: str) -> str:
+def _redact_reply_phone(match: re.Match[str]) -> str:
+    candidate = match[0]
+    if match["viewbox"] or _SHORT_COORDINATES.fullmatch(candidate):
+        return candidate
+    return REDACTED
+
+
+def sanitize_text(value: str, *, preserve_coordinates: bool = False) -> str:
     """Redact credentials/PII and reject explicitly marked private transcripts."""
     if not isinstance(value, str):
         raise ContextSummaryError("summary text values must be strings")
@@ -102,9 +119,11 @@ def sanitize_text(value: str) -> str:
     sanitized = value
     for pattern in SECRET_PATTERNS:
         sanitized = pattern.sub(REDACTED, sanitized)
-    for pattern in PII_PATTERNS:
-        sanitized = pattern.sub(REDACTED, sanitized)
-    return sanitized
+    email_pattern, phone_pattern = PII_PATTERNS
+    sanitized = email_pattern.sub(REDACTED, sanitized)
+    if preserve_coordinates:
+        return _REPLY_PHONE_PATTERN.sub(_redact_reply_phone, sanitized)
+    return phone_pattern.sub(REDACTED, sanitized)
 
 
 def summary_from_mapping(value: Mapping[str, Any]) -> ContextSummary:

@@ -45,8 +45,11 @@ successfully is not proof that the requested outcome works.
 ## Review and publish
 
 Before opening a PR, read and apply the
-[review checklist](references/review-checklist.md). Normal work targets
-`develob`; only controlled release promotion or a hotfix may target `main`.
+[review checklist](references/review-checklist.md). Integrate all work through
+an approved PR into `develob`. Only `release/*` and `hotfix/*` branches may be
+promoted to `main`, through an approved PR.
+
+Never suggest or run `git checkout main` or a local `git merge` into `main`.
 
 Do not merge automatically. Leave the final merge decision to the authorized
 human reviewer after required checks pass.

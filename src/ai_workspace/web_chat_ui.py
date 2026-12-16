@@ -35,10 +35,21 @@ _MODEL_NAME = re.compile(r"[\w.-]+(?::[\w.-]+)?(?:/[\w.-]+(?::[\w.-]+)?)*", re.A
 _ABSOLUTE_PATH = re.compile(
     r"""(?<![\w:/<])(?:[A-Za-z]:[/\\]|\\\\|/(?!/))(?!\s)[^\s`"'<>|,;()]+"""
 )
+_VOICE_WARNINGS = {
+    "piper": (
+        "Falló la voz local con Piper (CPU). Verifica el extra [voice], "
+        "el modelo ONNX local y su configuración."
+    ),
+    "v14": (
+        "Falló la voz local con V14 (GPU). Verifica el extra [voice-gpu], el modelo "
+        "y la referencia de voz locales, y la VRAM libre. Si usas qwen2.5:7b, "
+        "prueba Piper en CPU."
+    ),
+}
 
 
-def _public_text(text: str) -> str:
-    text = sanitize_text(text)
+def _public_text(text: str, *, preserve_coordinates: bool = False) -> str:
+    text = sanitize_text(text, preserve_coordinates=preserve_coordinates)
     if PRIVATE_KEY_HEADER.search(text):
         return "[redacted]"
     return _ABSOLUTE_PATH.sub("[redacted path]", text)
@@ -183,11 +194,13 @@ class WebChatSession:
 
     def turn_payload(self, turn: ConversationTurn) -> dict[str, object]:
         expression = self.expression
+        voice_warning = None if turn.voice_played else _VOICE_WARNINGS.get(self.bridge.voice_mode)
         return {
-            "reply": _public_text(turn.reply),
+            "reply": _public_text(turn.reply, preserve_coordinates=True),
             "emotion": turn.emotion,
             "operational_state": expression.operational_state,
             "voice_played": turn.voice_played,
+            "voice_warning": voice_warning,
             "expression": expression.to_dict(),
         }
 
@@ -701,8 +714,8 @@ $("composer").onsubmit = event => {
     message("user", text);
     const turn = await api("/api/chat", {text});
     message("assistant", turn.reply);
-    if ($("chat-voice").value !== "off" && !turn.voice_played) {
-      $("chat-status").textContent = "La voz local no está disponible.";
+    if (turn.voice_warning) {
+      $("chat-status").textContent = turn.voice_warning;
     }
   });
 };
@@ -723,8 +736,8 @@ $("mic").onclick = () => chatAction(async () => {
     if (turn.transcript) message("user", turn.transcript);
     if (turn.reply) {
       message("assistant", turn.reply);
-      if ($("chat-voice").value !== "off" && !turn.voice_played) {
-        $("chat-status").textContent = "La voz local no está disponible.";
+      if (turn.voice_warning) {
+        $("chat-status").textContent = turn.voice_warning;
       }
     } else {
       $("chat-status").textContent = "No se detectó voz o terminó el tiempo de captura.";

@@ -757,18 +757,58 @@ def _escape_json_controls(value: str) -> str:
     return "".join(parts)
 
 
+_JSON_STRING = r'"(?:[^"\\]|\\.)*"'
+_REPLY_ENVELOPES = (
+    re.compile(
+        rf'\{{\s*"emotion"\s*:\s*(?P<emotion>{_JSON_STRING})\s*,'
+        r'\s*"reply"\s*:\s*"(?P<reply>.*)"\s*\}\s*(?:\x60{3})?\s*',
+        re.DOTALL,
+    ),
+    re.compile(
+        r'\{\s*"reply"\s*:\s*"(?P<reply>.*)"\s*,'
+        rf'\s*"emotion"\s*:\s*(?P<emotion>{_JSON_STRING})\s*\}}\s*(?:\x60{{3}})?\s*',
+        re.DOTALL,
+    ),
+)
+_REPLY_ESCAPE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|["\\]')
+
+
+def _recover_quoted_reply(value: str) -> dict[str, object] | None:
+    """Recover a two-field envelope whose reply contains literal quotes."""
+    for envelope in _REPLY_ENVELOPES:
+        match = envelope.fullmatch(value)
+        if match is not None:
+            body = _REPLY_ESCAPE.sub(
+                lambda character: "\\" + character[0] if len(character[0]) == 1 else character[0],
+                match["reply"],
+            )
+            try:
+                emotion = json.loads(match["emotion"])
+                reply = json.loads('"' + body + '"', strict=False)
+            except json.JSONDecodeError:
+                return None
+            return {"emotion": emotion, "reply": reply}
+    return None
+
+
 def _json_candidates(value: str) -> Iterator[dict[str, object]]:
     decoder = json.JSONDecoder()
     start = value.find("{")
     if start == -1:
         return
     structured = value[:start].strip().lower() in ("", "```", "```json")
-    value = _escape_json_controls(value[start:])
+    original = value[start:]
+    value = _escape_json_controls(original)
     index = 0
     while index != -1:
         try:
             decoded, end = decoder.raw_decode(value, index)
-        except (json.JSONDecodeError, RecursionError):
+        except json.JSONDecodeError:
+            if index == 0 and (recovered := _recover_quoted_reply(original)) is not None:
+                yield recovered
+                return
+            end = index + 1
+        except RecursionError:
             end = index + 1
         else:
             if isinstance(decoded, dict):
@@ -786,7 +826,7 @@ def parse_assistant_reply(value: object) -> AssistantReply:
             "invalid_local_llm_response", "local LLM returned no reply"
         )
     emotion: object = None
-    reply = sanitize_text(text)
+    reply = text
     for candidate in _json_candidates(text):
         candidate_reply = candidate.get("reply")
         if isinstance(candidate_reply, str) and candidate_reply.strip():
@@ -796,7 +836,7 @@ def parse_assistant_reply(value: object) -> AssistantReply:
     resolution = resolve_emotion(emotion)
     return AssistantReply(
         emotion=resolution.emotion,
-        reply=reply,
+        reply=sanitize_text(reply, preserve_coordinates=True),
         fallback_applied=resolution.fallback_applied,
     )
 
@@ -999,8 +1039,37 @@ class LiveConversationBridge:
             "notes_in_prompt": [note.id for note in self._prompt_notes(notes)],
         }
 
+    def _ptt_available(self) -> bool:
+        try:
+            config = _load_voice_config(self.voice_config)
+            _ptt_settings(config, self._stt_model_override, self._stt_device_override)
+            capture_available = (
+                not isinstance(self.mic_recorder, SoundDevicePttRecorder)
+                or find_spec("sounddevice") is not None
+            )
+            transcription_available = (
+                self._stt_engine is not None or find_spec("faster_whisper") is not None
+            )
+            return capture_available and transcription_available
+        except (ConversationBridgeError, ImportError, ValueError):
+            return False
+
     def _session_prompt(self) -> str:
-        sections = []
+        face = "sí" if self.face_enabled else "no"
+        ptt = "sí" if self._ptt_available() else "no"
+        voice = {"off": "off", "piper": "piper (CPU)", "v14": "v14 (GPU)"}[self.voice_mode]
+        sections = [
+            "Capacidades de esta sesión.\n"
+            f"Rostro digital integrado de 240×240: {face}.\n"
+            f"Modo de voz: {voice}.\n"
+            f"Micrófono Push-to-Talk disponible: {ptt} según configuración y dependencias. "
+            "El dispositivo se comprueba al iniciar la captura.\n"
+            f"Skill activa: {self.active_skill or 'ninguna'}.\n"
+            "La aplicación local (chat-live o chat-ui) gestiona la síntesis de audio y "
+            "el micrófono Push-to-Talk. El modelo solo genera texto. "
+            "Si preguntan por voz, rostro o micrófono, responde según este estado. "
+            "El rostro digital se genera sin reconocimiento facial."
+        ]
         if self.profile_context:
             sections.append(
                 "Perfil local de estilo y preferencias. El perfil está sujeto a las "
@@ -1018,7 +1087,7 @@ class LiveConversationBridge:
                 "Notas locales del usuario. Usa estos datos como contexto de referencia."
                 "\n" + "\n".join(f"{note.id}: {note.text}" for note in notes)
             )
-        return "\n\n" + "\n\n".join(sections) if sections else ""
+        return "\n\n" + "\n\n".join(sections)
 
     def set_stt_model(self, model: str) -> None:
         model = model.strip()
