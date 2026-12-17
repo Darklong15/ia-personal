@@ -588,22 +588,22 @@ def resolve_gemini_cli(
         candidates = (Path(explicit_path),)
     else:
         candidates = (*config.executable_paths, *known_gemini_cli_paths())
-    seen: set[Path] = set()
     for candidate in candidates:
         if not candidate.is_absolute():
             continue
-        resolved = candidate.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
         if candidate.name.lower() not in ALLOWED_EXECUTABLE_NAMES:
             if explicit_path is not None:
                 raise GeminiCliExecutionError(
                     "unsafe_executable", "explicit executable is not Gemini CLI"
                 )
             continue
-        if resolved.is_file():
-            return GeminiCliCommand(resolved)
+        try:
+            if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
+                # npm links into node_modules. Keep the bin directory on the
+                # child's restricted PATH so the launcher can find its Node.
+                return GeminiCliCommand(candidate)
+        except OSError:
+            continue
     raise GeminiCliExecutionError(
         "executable_not_found", "Gemini CLI executable was not found in trusted paths"
     )

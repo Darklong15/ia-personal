@@ -715,6 +715,10 @@ class LocalChatClient:
                 response, self.config.limits.max_output_bytes
             )
             if response.status != 200:
+                if response.status == 404 and _ollama_model_missing(response_body):
+                    raise ConversationBridgeError(
+                        "local_llm_model_not_found", "Ollama did not find the selected model"
+                    )
                 raise ConversationBridgeError(
                     "local_llm_rejected", "local LLM rejected the chat request"
                 )
@@ -741,6 +745,21 @@ class LocalChatClient:
         self._history.extend((pending, {"role": "assistant", "content": content}))
         del self._history[:-self.history_limit]
         return content
+
+
+def _ollama_model_missing(body: bytes) -> bool:
+    try:
+        payload = json.loads(body)
+    except (ValueError, RecursionError):
+        return False
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(error, dict):
+        if error.get("code") == "model_not_found":
+            return True
+        error = error.get("message")
+    return isinstance(error, str) and re.match(
+        r"""^model (?:'[^']+'|"[^"]+") not found\b""", error, re.IGNORECASE
+    ) is not None
 
 
 def _escape_json_controls(value: str) -> str:
@@ -1008,7 +1027,8 @@ class LiveConversationBridge:
 
     def _ensure_remote_allowed(self) -> None:
         workspace = self.active_workspace
-        if workspace is not None and self._workspace_policy is not None:
+        # A new grant requires selecting the workspace again to reload its context.
+        if workspace is not None and self.remote_allowed and self._workspace_policy is not None:
             try:
                 settings = self._workspace_policy(workspace.settings.name)
             except WorkspaceError:

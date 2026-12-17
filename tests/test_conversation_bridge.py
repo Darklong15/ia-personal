@@ -294,6 +294,18 @@ class LiveContextTests(unittest.TestCase):
         self.assertEqual(bridge.active_provider, "local_llm")
         executors["chatgpt"].assert_not_called()
 
+        manifest = manager.root / "compartido" / "workspace.json"
+        manifest.write_text(json.dumps({
+            "name": "compartido", "tone": "personal",
+            "privacy_level": "public", "allow_remote": True,
+        }), encoding="utf-8")
+        with self.assertRaises(ConversationBridgeError) as error:
+            bridge.set_provider("chatgpt")
+        self.assertEqual(error.exception.code, "remote_provider_blocked")
+        bridge.set_workspace(manager.read_context("compartido"))
+        bridge.set_provider("chatgpt")
+        self.assertEqual(bridge.process_turn("permiso renovado").reply, "chatgpt")
+
     def test_system_prompt_tracks_session_capabilities(self) -> None:
         skills = self.root / ".agents" / "skills"
         _write_skill(skills, "sample-skill", "Use a short reply.")
