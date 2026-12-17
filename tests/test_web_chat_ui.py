@@ -121,8 +121,13 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
         self.assertIn(b'<canvas width="240" height="240"', html)
         self.assertIn(b"Micr", html)
-        for control in (b"chat-workspace", b"workspace-form", b"workspace-reindex", b"chat-provider"):
+        for control in (
+            b"chat-workspace", b"workspace-form", b"workspace-reindex", b"chat-provider",
+            b"troko-view", b"troko-configure", b"troko-today", b"troko-add-habit",
+            b"troko-add-reminder",
+        ):
             self.assertIn(b'id="' + control + b'"', html)
+        self.assertIn(b"if (renderTroko()) return;", html)
         self.assertNotRegex(html, rb"https?://|<script\s+src=|innerHTML")
         if node := shutil.which("node"):
             script, = re.findall(rb"<script>(.*?)</script>", html, flags=re.S)
@@ -130,6 +135,79 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             path.write_bytes(script)
             checked = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_troko_endpoints_and_active_workspace(self):
+        snapshot = self.api("GET", "/api/troko")
+        self.assertEqual(snapshot["view"], "face")
+        self.assertFalse(snapshot["today"]["workspace_selected"])
+        self.assertEqual(snapshot["pomodoro"]["remaining_seconds"], 1500)
+        self.assertEqual(snapshot["habits"], [])
+        self.assertEqual(snapshot["reminders"], [])
+        for view in ("pomodoro", "today", "habits", "reminders", "face"):
+            self.assertEqual(self.api("POST", "/api/troko/view", {"view": view})["view"], view)
+        for data, expected in (
+            ({"action": "configure", "work_minutes": 30, "break_minutes": 8}, "idle"),
+            ({"action": "start"}, "running"),
+            ({"action": "pause"}, "paused"),
+            ({"action": "reset"}, "idle"),
+        ):
+            timer = self.api("POST", "/api/troko/pomodoro", data)["pomodoro"]
+            self.assertEqual(timer["state"], expected)
+            self.assertEqual(timer["work_minutes"], 30)
+            self.assertEqual(timer["break_minutes"], 8)
+
+        for section, extra in (("habits", {}), ("reminders", {"time": "07:45"})):
+            path = "/api/troko/" + section
+            title = "<img src=x onerror=alert(1)> prueba@example.test"
+            item, = self.api("POST", path, {"action": "add", "title": title, **extra})[section]
+            self.assertEqual(item["title"], "<img src=x onerror=alert(1)> [REDACTED]")
+            key = item["id"]
+            marked, = self.api("POST", path, {"action": "toggle", "id": key})[section]
+            self.assertTrue(marked["completed"])
+            self.assertEqual(marked.get("streak" if section == "habits" else "time"),
+                             1 if section == "habits" else "07:45")
+            self.assertEqual(
+                self.api("POST", path, {"action": "delete", "id": key})[section], [],
+            )
+
+        for name, title in (("primero", "Preparar lista"), ("segundo", "Revisar informe")):
+            self.api("POST", "/api/workspaces", {
+                "name": name, "tone": "work", "privacy_level": "local-only", "allow_remote": False,
+            })
+            tasks = self.manager.root / name / "TASKS.md"
+            tasks.write_text(f"- [ ] {title}\n- [x] Hecho\n", encoding="utf-8")
+            self.api("POST", "/api/workspaces/select", {"name": name})
+            today = self.api("GET", "/api/troko")["today"]
+            self.assertEqual((today["open"], today["completed"]), (1, 1))
+            self.assertEqual(today["items"][0]["title"], title)
+        self.api("POST", "/api/workspaces/select", {"name": None})
+        self.assertEqual(self.api("GET", "/api/troko")["today"]["items"], [])
+        self.assertTrue((self.root / "troko_state.json").is_file())
+        self.assertEqual(self.chat.history, [])
+        for execute in self.executors.values():
+            execute.assert_not_called()
+
+    def test_troko_rejects_invalid_payloads_and_cross_origin_mutations(self):
+        before = self.api("GET", "/api/troko")
+        for section, data in (
+            ("view", {"view": "invalida"}),
+            ("view", {"view": "today", "extra": True}),
+            ("pomodoro", {"action": "unknown"}),
+            ("pomodoro", {"action": "configure", "work_minutes": 91, "break_minutes": 5}),
+            ("habits", {"action": "unknown"}),
+            ("habits", {"action": "toggle", "id": "0" * 32}),
+            ("reminders", {"action": "unknown"}),
+            ("reminders", {"action": "add", "title": "Ejemplo", "time": "25:00"}),
+        ):
+            with self.subTest(section=section, data=data):
+                self.api("POST", "/api/troko/" + section, data, status=400)
+        self.assertEqual(self.request(
+            "POST", "/api/troko/view", {"view": "today"}, headers={"Origin": "null"},
+        )[0], 400)
+        self.assertEqual(self.request(
+            "GET", "/api/troko", headers={"Host": "untrusted.invalid"},
+        )[0], 400)
+        self.assertEqual(self.api("GET", "/api/troko"), before)
 
     def test_workspaces_and_remote_provider_endpoints(self):
         def create(name, privacy, allow_remote=True):

@@ -186,6 +186,13 @@ class WorkspaceManager:
             raise WorkspaceError("workspace_context_unavailable") from None
         return WorkspaceContext(settings, "\n\n".join(sections))
 
+    def read_tasks(self, name: str) -> str | None:
+        """Read the selected project's bounded TASKS.md, if available."""
+        try:
+            return _read(self._workspace_dir(name) / "TASKS.md")
+        except (OSError, ValueError):
+            return None
+
     def create(
         self, name: str, tone: str, privacy_level: str, allow_remote: bool
     ) -> WorkspaceSettings:
