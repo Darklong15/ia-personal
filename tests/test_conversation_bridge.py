@@ -26,6 +26,7 @@ from ai_workspace.conversation_bridge import (
 )
 from ai_workspace.local_memory import LocalMemory
 from ai_workspace.voice_emotion import ExpressionStateContract
+from ai_workspace.workspace_manager import WorkspaceManager
 
 
 VOICE_CONFIG = Path(__file__).resolve().parents[1] / "config" / "voice.toml"
@@ -224,6 +225,74 @@ class LiveContextTests(unittest.TestCase):
             json.loads(request.kwargs["body"])["messages"][0]["content"]
             for request in self.transport.request.call_args_list
         ]
+
+    def test_workspace_switch_resets_local_history_and_updates_the_system_prompt(self):
+        manager = WorkspaceManager(self.root)
+        manager.create("curso", "academic", "private-context", True)
+        manager.create("taller", "work", "internal", False)
+        (manager.root / "curso" / "PROJECT_CONTEXT.md").write_text(
+            "# Entrega de Álgebra\n", encoding="utf-8"
+        )
+        bridge = self.bridge()
+        bridge.process_turn("historial previo")
+        bridge.set_workspace(manager.read_context("curso"))
+        self.assertEqual(bridge.chat_client.history, ())
+        bridge.process_turn("primer turno del curso")
+        prompt = self.system_prompts()[-1]
+        for detail in ("curso", "academic", "private-context", "allow_remote: false", "Álgebra"):
+            self.assertIn(detail, prompt)
+        bridge.set_workspace(manager.read_context("taller"))
+        self.assertEqual(bridge.chat_client.history, ())
+        bridge.process_turn("nuevo proyecto")
+        self.assertNotIn("Álgebra", self.system_prompts()[-1])
+        bridge.set_workspace(None)
+        self.assertEqual(bridge.chat_client.history, ())
+
+    def test_remote_routing_and_fail_closed_policy_with_injected_executors(self):
+        manager = WorkspaceManager(self.root)
+        manager.create("compartido", "personal", "public", True)
+        for name, privacy, consent in (
+            ("privado", "private-context", True), ("aislado", "local-only", True),
+            ("sin-permiso", "internal", False),
+        ):
+            manager.create(name, "work", privacy, consent)
+        executors = {
+            provider: Mock(return_value=json.dumps({"emotion": "neutral", "reply": provider}))
+            for provider in ("gemini_cli", "chatgpt")
+        }
+        bridge = self.bridge(
+            workspace_summary="memoria local privada",
+            provider_executors=executors, workspace_policy=manager.read_settings,
+        )
+        for name in ("privado", "aislado", "sin-permiso"):
+            for provider, execute in executors.items():
+                with self.subTest(name=name, provider=provider):
+                    bridge.set_workspace(manager.read_context("compartido"))
+                    bridge.set_provider(provider)
+                    self.assertEqual(bridge.process_turn("consulta").reply, provider)
+                    system, prompt = execute.call_args.args
+                    self.assertEqual(prompt, "consulta")
+                    self.assertIn("personal", system)
+                    self.assertNotIn("memoria local privada", system)
+                    execute.reset_mock()
+                    bridge.set_workspace(manager.read_context(name))
+                    self.assertEqual(bridge.active_provider, "local_llm")
+                    with self.assertRaises(ConversationBridgeError) as error:
+                        bridge.set_provider(provider)
+                    self.assertEqual(error.exception.code, "remote_provider_blocked")
+                    self.assertEqual(bridge.process_turn("solo local").reply, "Listo")
+                    execute.assert_not_called()
+
+        bridge.set_workspace(manager.read_context("compartido"))
+        bridge.set_provider("chatgpt")
+        (manager.root / "compartido" / "workspace.json").write_text(
+            "{}", encoding="utf-8"
+        )
+        with self.assertRaises(ConversationBridgeError) as error:
+            bridge.process_turn("permiso revocado")
+        self.assertEqual(error.exception.code, "remote_provider_blocked")
+        self.assertEqual(bridge.active_provider, "local_llm")
+        executors["chatgpt"].assert_not_called()
 
     def test_system_prompt_tracks_session_capabilities(self) -> None:
         skills = self.root / ".agents" / "skills"

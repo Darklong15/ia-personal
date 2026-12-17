@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from importlib.util import find_spec
 import json
 from pathlib import Path
 import sys
 import tomllib
 from typing import Sequence
+from uuid import uuid4
 
 from .api_server import (
     ApiConfigurationError,
@@ -76,6 +78,7 @@ from .local_execution import (
     LocalExecutionBoundary,
     LocalExecutionCatalog,
     LocalExecutionError,
+    current_git_branch,
 )
 from .local_llm_execution import (
     LocalLlmConfig,
@@ -102,6 +105,7 @@ from .face_simulator import (
 )
 from .face_style import DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
 from .web_chat_ui import WebChatServer, WebChatSession
+from .workspace_manager import WorkspaceManager
 from .voice_emotion import (
     EMOTION_CATALOG,
     EMOTION_CONTRACT_VERSION,
@@ -1213,6 +1217,72 @@ def _run_chat_live(args: argparse.Namespace) -> int:
         return 2
 
 
+def _chat_remote_turn(provider: str, system: str, prompt: str) -> str:
+    label = {"gemini_cli": "Gemini CLI", "chatgpt": "ChatGPT"}[provider]
+    try:
+        branch = current_git_branch(ROOT)
+        if branch == "main":
+            raise ConversationBridgeError(
+                "remote_provider_main_forbidden",
+                f"{label} está bloqueado en la rama main.",
+            )
+        policy = AutomaticPolicy.from_file(DEFAULT_CONFIG)
+        providers = ProviderRegistry.from_file(DEFAULT_PROVIDERS_CONFIG)
+        ledger = ExecutionAuditLedger(DEFAULT_AUDIT_LEDGER)
+        if provider == "gemini_cli":
+            config = GeminiCliConfig.from_file(DEFAULT_GEMINI_CONFIG, workspace_root=ROOT)
+            boundary = GeminiCliExecutionBoundary(
+                policy=policy, providers=providers, config=config, audit_ledger=ledger
+            )
+            output_tokens = 512
+        else:
+            config = ChatGptConfig.from_file(DEFAULT_CHATGPT_CONFIG, workspace_root=ROOT)
+            boundary = ChatGptExecutionBoundary(
+                policy=policy, providers=providers, config=config, audit_ledger=ledger
+            )
+            output_tokens = config.limits.max_output_tokens
+        text = f"{system}\n\nMensaje del usuario:\n{prompt}"
+        result = boundary.execute(
+            task=TaskProfile(risk="low", scope="small", depth="basic", branch=branch),
+            usage=BudgetUsage(
+                estimated_input_tokens=len(text.encode("utf-8")),
+                estimated_output_tokens=output_tokens,
+                estimated_cost_usd=0.10 if provider == "chatgpt" else 0.0,
+            ),
+            request=ExecutionRequest(task_id=f"chat-{uuid4().hex}", prompt=text),
+        )
+        if result.succeeded and result.response is not None:
+            return result.response
+        reason = result.reason_code
+    except (ChatGptExecutionError, GeminiCliExecutionError) as error:
+        reason = error.code
+    except (OSError, ValueError, LocalExecutionError):
+        reason = "invalid_configuration"
+
+    if reason == "main_forbidden":
+        raise ConversationBridgeError(
+            "remote_provider_main_forbidden", f"{label} está bloqueado en la rama main."
+        )
+    if reason in {
+        "approval_invalid", "approval_required", "branch_mismatch", "no_chatgpt_provider",
+        "no_gemini_provider", "plan_hard_stop",
+    }:
+        raise ConversationBridgeError(
+            "remote_provider_policy_denied", f"La política de ejecución bloqueó {label}."
+        )
+    if reason in {
+        "credential_invalid", "credential_missing", "credential_rejected", "executable_not_found",
+        "invalid_chatgpt_config", "invalid_configuration", "invalid_gemini_config",
+    }:
+        raise ConversationBridgeError(
+            "remote_provider_unconfigured", f"Revisa la configuración y credenciales de {label}."
+        )
+    raise ConversationBridgeError(
+        "remote_provider_unavailable",
+        f"{label} no completó el turno. Revisa su configuración o sesión de acceso.",
+    )
+
+
 def _run_chat_ui(args: argparse.Namespace) -> int:
     from .web_chat_ui import _model_name
 
@@ -1248,9 +1318,22 @@ def _run_chat_ui(args: argparse.Namespace) -> int:
             result["browser_opened"] = result["microphone_opened"] = False
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
-        bridge = build_live_bridge(**options, offline_voice=True)
+        manager = WorkspaceManager(DEFAULT_MEMORY_ROOT, ROOT / "docs" / "templates")
+        # Managed context follows workspace selection rather than the original local client.
+        options["workspace"] = None
+        bridge = build_live_bridge(
+            **options,
+            offline_voice=True,
+            provider_executors={
+                provider: partial(_chat_remote_turn, provider) for provider in ("gemini_cli", "chatgpt")
+            },
+            workspace_policy=manager.read_settings,
+        )
+        if args.workspace is not None:
+            bridge.set_workspace(manager.read_context(args.workspace))
         session = WebChatSession(
             bridge, model=bridge.chat_client.config.model, expression=config.expression,
+            workspace_manager=manager,
         )
         with WebChatServer(config, session) as server:
             print(json.dumps({"url": server.url}), flush=True)
