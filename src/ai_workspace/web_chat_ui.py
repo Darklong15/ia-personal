@@ -28,11 +28,15 @@ from .face_simulator import (
     render_face_page,
 )
 from .face_style import FaceStyleConfig
+from .troko_views import MAX_TITLE, VIEWS, TrokoStore, summarize_today
 from .voice_emotion import ExpressionStateContract, create_expression_state
 from .workspace_manager import WorkspaceError, WorkspaceManager
 
 
 MAX_REQUEST_BYTES = 16 * 1024
+_TROKO_POSTS = {"/api/troko/" + section: section for section in (
+    "view", "pomodoro", "habits", "reminders",
+)}
 _MODEL_NAME = re.compile(r"[\w.-]+(?::[\w.-]+)?(?:/[\w.-]+(?::[\w.-]+)?)*", re.ASCII)
 _ABSOLUTE_PATH = re.compile(
     r"""(?<![\w:/<])(?:[A-Za-z]:[/\\]|\\\\|/(?!/))(?!\s)[^\s`"'<>|,;()]+"""
@@ -118,6 +122,7 @@ class WebChatSession:
         self.bridge = bridge
         self.model = _model_name(model)
         self.workspace_manager = workspace_manager or WorkspaceManager()
+        self.troko = TrokoStore(self.workspace_manager.memory_root)
         self._expressions = deque([(0, expression)], maxlen=24)
         self._expression_lock = Lock()
         self.operation = Lock()
@@ -201,6 +206,12 @@ class WebChatSession:
         workspace = self.workspace_manager.read_context(name) if name is not None else None
         self.bridge.set_workspace(workspace)
         return self.workspaces()
+
+    def troko_snapshot(self, section: str | None = None, data: dict | None = None) -> dict:
+        snapshot = self.troko.update(section, data)
+        active = self.bridge.active_workspace
+        tasks = self.workspace_manager.read_tasks(active.settings.name) if active else None
+        return snapshot | {"today": summarize_today(tasks, selected=active is not None)}
 
     def reindex_workspace(self) -> dict[str, object]:
         workspace = self.bridge.active_workspace
@@ -424,6 +435,8 @@ class _WebChatHandler(_FaceRequestHandler):
             self._run(self.server.session.memory)
         elif self.path == "/api/workspaces":
             self._run(self.server.session.workspaces)
+        elif self.path == "/api/troko":
+            self._run(self.server.session.troko_snapshot)
         else:
             super().do_GET()
 
@@ -433,6 +446,11 @@ class _WebChatHandler(_FaceRequestHandler):
             return
         if self.path in {"/api/style", "/api/expression"}:
             super().do_POST()
+            return
+        if self.path in _TROKO_POSTS:
+            self._run(lambda: self.server.session.troko_snapshot(
+                _TROKO_POSTS[self.path], self._read_object(),
+            ))
             return
         if self.path not in {
             "/api/chat", "/api/chat/reset", "/api/config", "/api/memory/remember",
@@ -543,6 +561,22 @@ h1 { font-size: 1.65rem; letter-spacing: -.025em; }
 .avatar section { margin: 16px 0 0; }
 .avatar .viewport { max-width: calc(100% - 8px); margin: auto; }
 .avatar .style-grid { grid-template-columns: 1fr; }
+.avatar.troko-open aside { display: none; }
+#troko-controls { margin: 10px auto; max-width: 330px; }
+#troko-controls label { color: var(--muted); font-size: 13px; }
+.troko-form, .troko-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; }
+.troko-form { margin-top: 8px; }
+.troko-form label { display: grid; gap: 4px; }
+.troko-form input[type="number"] { width: 64px; }
+.troko-form input:not([type]) { width: 100%; min-width: 0; }
+#troko-controls [hidden] { display: none; }
+#troko-controls ul { list-style: none; padding: 0; }
+#troko-controls li { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
+#troko-controls li label { flex: 1; overflow-wrap: anywhere; }
+#troko-status { color: #ffbcaa; margin: 6px 0; }
+#troko-status:empty { display: none; }
+.troko-readable { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; }
 .badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
 .badge { border: 1px solid #42617b; background: #1d3046; border-radius: 100px;
   padding: 4px 10px; font: 13px system-ui, sans-serif; }
@@ -593,6 +627,47 @@ _AVATAR_START = """
 <div class="avatar">
 <div class="badges" aria-label="Estado del avatar">
 <span class="badge" id="live-state"></span><span class="badge" id="live-emotion"></span>
+</div>
+"""
+
+_TROKO_LABELS = ("Rostro", "Pomodoro", "Hoy", "Hábitos", "Recordatorios")
+_TROKO_CONTROLS = f"""
+<div id="troko-controls">
+  <label>Vista <select id="troko-view" disabled>
+    {''.join(f'<option value="{view}">{label}</option>' for view, label in zip(VIEWS, _TROKO_LABELS))}
+  </select></label>
+  <div id="troko-pomodoro" hidden>
+    <div class="troko-actions">
+      <button type="button" id="troko-start">Iniciar</button>
+      <button type="button" id="troko-pause">Pausar</button>
+      <button type="button" id="troko-reset">Reiniciar</button>
+    </div>
+    <form id="troko-configure" class="troko-form">
+      <label>Trabajo (min) <input id="troko-work" type="number" min="1" max="90" required></label>
+      <label>Descanso (min) <input id="troko-break" type="number" min="1" max="30" required></label>
+      <button type="submit">Aplicar</button>
+    </form>
+  </div>
+  <div id="troko-today" hidden>
+    <button type="button" id="troko-refresh">Actualizar</button>
+    <p class="troko-readable" id="troko-tasks"></p>
+  </div>
+  <div id="troko-habits" hidden>
+    <form id="troko-add-habit" class="troko-form">
+      <label>Nuevo hábito <input id="troko-habit-title" maxlength="{MAX_TITLE}" required></label>
+      <button type="submit">Añadir</button>
+    </form>
+    <ul id="troko-habit-list" aria-label="Hábitos"></ul>
+  </div>
+  <div id="troko-reminders" hidden>
+    <form id="troko-add-reminder" class="troko-form">
+      <label>Nuevo recordatorio <input id="troko-reminder-title" maxlength="{MAX_TITLE}" required></label>
+      <label>Hora opcional <input id="troko-reminder-time" type="time"></label>
+      <button type="submit">Añadir</button>
+    </form>
+    <ul id="troko-reminder-list" aria-label="Recordatorios"></ul>
+  </div>
+  <p id="troko-status" role="status"></p>
 </div>
 """
 
@@ -682,6 +757,243 @@ async function api(path, data) {
   if (!response.ok) throw new Error(result.message || result.error || "La operación falló.");
   return result;
 }
+
+let trokoState = null;
+let trokoFrame = null;
+let trokoBusy = false;
+let trokoPolling = false;
+let trokoRevision = 0;
+let trokoLastPoll = 0;
+const trokoViews = Array.from($("troko-view").options);
+
+function trokoText(text, x, y, size, color = "#eff5ff", width = 204) {
+  ctx.font = "600 " + size + "px system-ui, sans-serif";
+  ctx.fillStyle = color;
+  if (ctx.measureText(text).width > width) {
+    const chars = Array.from(text);
+    while (chars.length && ctx.measureText(chars.join("") + "…").width > width) chars.pop();
+    text = chars.join("") + "…";
+  }
+  ctx.fillText(text, x, y);
+}
+
+function trokoTime(seconds) {
+  const pad = number => String(number).padStart(2, "0");
+  return pad(Math.floor(seconds / 60)) + ":" + pad(seconds % 60);
+}
+
+function trokoTimerLabel(timer) {
+  if (timer.state === "idle") return "Listo";
+  if (timer.state === "paused") return timer.phase === "break" ? "Descanso en pausa" : "En pausa";
+  return timer.phase === "break" ? "Descanso" : "Enfoque";
+}
+
+function trokoTodayLabel(today) {
+  return today.workspace_selected
+    ? today.open + " abiertas · " + today.completed + " hechas"
+    : "Selecciona un proyecto";
+}
+
+function renderTroko() {
+  const data = trokoState;
+  if (!data || data.view === "face") {
+    trokoFrame = null;
+    return false;
+  }
+  if (data === trokoFrame) return true;
+  trokoFrame = data;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = "#0b1622";
+  ctx.fillRect(0, 0, 240, 240);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  const view = data.view;
+  const title = view === "today" ? "Lo de hoy" : trokoViews.find(option => option.value === view).text;
+  trokoText(title, 18, 27, 21);
+  if (view === "pomodoro") {
+    const timer = data.pomodoro;
+    const duration = timer[timer.phase + "_minutes"] * 60;
+    const ratio = Math.min(1, timer.remaining_seconds / duration);
+    const top = -Math.PI / 2;
+    ctx.lineWidth = 8;
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "#33475c";
+    ctx.beginPath();
+    ctx.arc(120, 116, 57, 0, 2 * Math.PI);
+    ctx.stroke();
+    ctx.strokeStyle = timer.phase === "break" ? "#ffdb87" : "#67e4ef";
+    ctx.beginPath();
+    ctx.arc(120, 116, 57, top, top + 2 * Math.PI * ratio);
+    ctx.stroke();
+    ctx.textAlign = "center";
+    trokoText(trokoTime(timer.remaining_seconds), 120, 108, 29, "#eff5ff", 100);
+    trokoText(trokoTimerLabel(timer), 120, 136, 13, "#cad8e8", 104);
+    trokoText(timer.completed_sessions + " sesiones completas", 120, 204, 14, "#cad8e8");
+  } else {
+    const items = view === "today" ? data.today.items : data[view];
+    let summary = items.length
+      ? items.filter(item => item.completed).length + " de " + items.length + " completados"
+      : (view === "habits" ? "Añade un hábito" : "Añade un recordatorio");
+    if (view === "today") summary = trokoTodayLabel(data.today);
+    trokoText(summary, 18, 55, 13, "#cad8e8");
+    items.slice(0, 4).forEach((item, index) => {
+      const y = 82 + index * 34;
+      ctx.fillStyle = "#192b3d";
+      ctx.fillRect(14, y - 12, 212, 29);
+      trokoText(item.completed ? "✓" : "□", 21, y + 2, 16, "#67e4ef");
+      const detail = view === "habits" ? item.streak + " d" : item.time || "";
+      trokoText(item.title, 42, y + 2, 13, "#eff5ff", detail ? 118 : 171);
+      if (detail) trokoText(detail, 164, y + 2, 12, "#cad8e8", 55);
+    });
+    const more = view === "today" ? data.today.open + data.today.completed : items.length;
+    if (more > items.length || items.length > 4) {
+      trokoText("+" + (more - 4) + (view === "today" ? " tareas" : " en la lista"), 18, 218, 13, "#cad8e8");
+    }
+  }
+  ctx.restore();
+  return true;
+}
+
+function trokoList(view, items) {
+  const habits = view === "habits";
+  const list = $(habits ? "troko-habit-list" : "troko-reminder-list");
+  const focused = document.activeElement;
+  const focusId = list.contains(focused) ? focused.id : null;
+  const rows = items.map(item => {
+    const row = element("li");
+    const label = element("label");
+    const check = element("input");
+    check.id = "troko-check-" + item.id;
+    check.type = "checkbox";
+    check.checked = item.completed;
+    check.onchange = () => {
+      check.checked = item.completed;
+      trokoAction(view, {action: "toggle", id: item.id});
+    };
+    const detail = habits ? " · " + item.streak + " d de racha" : (item.time ? " · " + item.time : "");
+    label.append(check, element("span", " " + item.title + detail));
+    const remove = element("button", "Eliminar");
+    remove.id = "troko-delete-" + item.id;
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Eliminar " + item.title);
+    remove.onclick = () => trokoAction(view, {action: "delete", id: item.id});
+    row.append(label, remove);
+    return row;
+  });
+  list.replaceChildren(...rows);
+  if (focusId) ($(focusId) ?? $(habits ? "troko-habit-title" : "troko-reminder-title")).focus();
+}
+
+function showTroko(data) {
+  const previous = trokoState;
+  trokoState = data;
+  $("troko-view").value = data.view;
+  $("troko-view").disabled = false;
+  canvas.closest(".avatar").classList.toggle("troko-open", data.view !== "face");
+  for (const option of trokoViews) {
+    if (option.value !== "face") $("troko-" + option.value).hidden = option.value !== data.view;
+  }
+  let canvasLabel = trokoViews.find(option => option.value === data.view).text;
+  if (data.view === "pomodoro") {
+    const timer = data.pomodoro;
+    const live = timer.state === "running" || timer.state === "break";
+    $("troko-start").disabled = live;
+    $("troko-start").textContent = timer.state === "paused" ? "Continuar" : "Iniciar";
+    $("troko-pause").disabled = !live;
+    if (previous?.view !== "pomodoro" || previous.pomodoro.work_minutes !== timer.work_minutes
+        || previous.pomodoro.break_minutes !== timer.break_minutes) {
+      $("troko-work").value = timer.work_minutes;
+      $("troko-break").value = timer.break_minutes;
+    }
+    canvasLabel += " · " + trokoTime(timer.remaining_seconds) + " · " + trokoTimerLabel(timer)
+      + " · " + timer.completed_sessions + " sesiones completas";
+  } else if (data.view === "today") {
+    $("troko-tasks").textContent = data.today.items.map(
+      item => (item.completed ? "Hecha " : "Pendiente ") + item.title,
+    ).join(". ");
+    canvasLabel = "Lo de hoy · " + trokoTodayLabel(data.today);
+  } else if (data.view === "habits" || data.view === "reminders") {
+    if (previous?.view !== data.view || JSON.stringify(previous[data.view]) !== JSON.stringify(data[data.view])) {
+      trokoList(data.view, data[data.view]);
+    }
+  }
+  canvas.setAttribute("aria-label", canvasLabel);
+}
+
+async function refreshTroko() {
+  if (trokoBusy || trokoPolling) return;
+  trokoPolling = true;
+  trokoLastPoll = performance.now();
+  const revision = trokoRevision;
+  try {
+    const data = await api("/api/troko");
+    if (revision === trokoRevision) {
+      showTroko(data);
+      if ($("troko-status").textContent === "Troko no está disponible.") {
+        $("troko-status").textContent = "";
+      }
+    }
+  } catch {
+    if (revision === trokoRevision) $("troko-status").textContent = "Troko no está disponible.";
+  } finally {
+    trokoPolling = false;
+  }
+}
+
+async function trokoAction(section, data) {
+  if (trokoBusy) return false;
+  trokoBusy = true;
+  trokoRevision++;
+  $("troko-status").textContent = "";
+  try {
+    showTroko(await api("/api/troko/" + section, data));
+    return true;
+  } catch {
+    $("troko-view").value = trokoState.view;
+    $("troko-status").textContent = "No se pudo aplicar el cambio. Revisa los datos o el límite de la lista.";
+    return false;
+  } finally {
+    trokoBusy = false;
+  }
+}
+
+$("troko-view").onchange = event => {
+  const view = event.target.value;
+  event.target.value = trokoState.view;
+  trokoAction("view", {view});
+};
+for (const action of ["start", "pause", "reset"]) {
+  $("troko-" + action).onclick = () => trokoAction("pomodoro", {action});
+}
+$("troko-configure").onsubmit = event => {
+  event.preventDefault();
+  trokoAction("pomodoro", {
+    action: "configure", work_minutes: $("troko-work").valueAsNumber,
+    break_minutes: $("troko-break").valueAsNumber
+  });
+};
+$("troko-refresh").onclick = refreshTroko;
+$("troko-add-habit").onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (await trokoAction("habits", {action: "add", title: $("troko-habit-title").value})) {
+    form.reset();
+  }
+};
+$("troko-add-reminder").onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (await trokoAction("reminders", {
+    action: "add", title: $("troko-reminder-title").value, time: $("troko-reminder-time").value || null
+  })) form.reset();
+};
+refreshTroko();
+setInterval(() => {
+  const interval = ["pomodoro", "today"].includes(trokoState?.view) ? 1000 : 5000;
+  if (performance.now() - trokoLastPoll >= interval) refreshTroko();
+}, 500);
 
 function showExpression(expression) {
   apply(expression);
@@ -851,6 +1163,7 @@ function workspaceFields(data) {
   if (before !== activeRoute().workspace) {
     $("messages").replaceChildren();
     $("prompt").value = "";
+    if (trokoState?.view === "today") refreshTroko();
   }
 }
 
@@ -1011,4 +1324,5 @@ chatAction(async () => {
 _HTML = render_face_page(
     title="Chat local", css=_CSS, avatar_start=_AVATAR_START, avatar_end=_AVATAR_END,
     script=_SCRIPT, start_poll="document.documentElement.lang = 'es'; chatFacePoll();",
+    canvas_controls=_TROKO_CONTROLS, before_face="  if (renderTroko()) return;",
 )
