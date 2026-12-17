@@ -48,6 +48,20 @@ _VOICE_WARNINGS = {
         "prueba Piper en CPU."
     ),
 }
+_LOCAL_CHAT_ERRORS = {
+    "local_llm_unavailable": (
+        "No se pudo conectar con Ollama. Verifica que esté en ejecución y accesible "
+        "en la dirección configurada (por defecto, 127.0.0.1:11434)."
+    ),
+    "local_llm_model_not_found": (
+        "Ollama no encontró el modelo seleccionado. Instálalo con ollama pull "
+        "o selecciona uno que ya esté instalado."
+    ),
+    "local_llm_rejected": (
+        "Ollama rechazó el turno. Revisa que el modelo esté disponible y que el "
+        "servicio admita la API de chat."
+    ),
+}
 
 
 def _public_text(text: str, *, preserve_coordinates: bool = False) -> str:
@@ -364,15 +378,23 @@ class _WebChatHandler(_FaceRequestHandler):
             self._json(status, {"error": error.code})
         except ConversationBridgeError as error:
             if error.code == "remote_provider_blocked":
-                self._json(403, {"error": error.code})
+                self._json(403, {
+                    "error": error.code,
+                    "message": "Este proyecto bloquea proveedores remotos. Usa Ollama.",
+                })
+                return
+            if error.code in _LOCAL_CHAT_ERRORS:
+                self._json(503, {"error": _LOCAL_CHAT_ERRORS[error.code], "code": error.code})
                 return
             if error.code in {
                 "remote_provider_unavailable", "remote_provider_unconfigured",
                 "remote_provider_main_forbidden", "remote_provider_policy_denied",
+                "chatgpt_credential_missing", "gemini_executable_not_found",
+                "gemini_version_too_old", "gemini_version_check_failed", "gemini_execution_failed",
             }:
                 self._json(503, {"error": str(error), "code": error.code})
                 return
-            unavailable = {"mic_unavailable", "stt_unavailable", "local_llm_unavailable"}
+            unavailable = {"mic_unavailable", "stt_unavailable"}
             self._json(
                 503 if error.code in unavailable else 400,
                 {"error": "El servicio local no está disponible." if error.code in unavailable
@@ -657,7 +679,7 @@ async function api(path, data) {
     })
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || "La operación falló.");
+  if (!response.ok) throw new Error(result.message || result.error || "La operación falló.");
   return result;
 }
 

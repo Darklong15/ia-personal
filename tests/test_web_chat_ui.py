@@ -1,26 +1,35 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+from dataclasses import replace
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
+import os
 from pathlib import Path
+from queue import Queue
 import re
 import shutil
+import socket
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
 from ai_workspace import FaceSimulatorConfig, FaceSimulatorError, WebChatServer, WebChatSession
-from ai_workspace import cli
+from ai_workspace import chatgpt_execution, cli, gemini_cli_execution
+from ai_workspace.chatgpt_execution import ChatGptHttpResponse
 from ai_workspace.conversation_bridge import (
     ConversationBridgeError, LiveConversationBridge, SoundDevicePttRecorder,
 )
 from ai_workspace.workspace_manager import WorkspaceManager
 
-from test_conversation_bridge import VOICE_CONFIG, _pcm_wav, _write_skill
+from test_conversation_bridge import (
+    VOICE_CONFIG, _ServerContext, _pcm_wav, _write_llm_config, _write_skill,
+)
 
 
 class FakeChat:
@@ -39,7 +48,31 @@ class FakeChat:
         self.model = model
 
 
-class WebChatHttpTests(unittest.TestCase):
+class _HttpClient:
+    def request(self, method, path, data=None, *, headers=None):
+        default_headers = {"Content-Type": "application/json"} if data is not None else {}
+        if isinstance(data, dict):
+            data = json.dumps(data).encode("utf-8")
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.request(method, path, body=data, headers=default_headers | (headers or {}))
+            response = connection.getresponse()
+            return response.status, response.headers, response.read()
+        finally:
+            connection.close()
+
+    def api(self, method, path, body=None, status=200):
+        actual, headers, response = self.request(method, path, body)
+        self.assertEqual(actual, status, response)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        decoded = response.decode("utf-8")
+        self.assertNotIn(json.dumps(str(self.root))[1:-1], decoded)
+        self.assertNotIn("perfil privado de prueba", decoded)
+        return json.loads(decoded)
+
+
+class WebChatHttpTests(_HttpClient, unittest.TestCase):
     def setUp(self):
         temp = self.enterContext(TemporaryDirectory())
         self.root = Path(temp)
@@ -81,27 +114,6 @@ class WebChatHttpTests(unittest.TestCase):
         self.addCleanup(worker.join, 2)
         self.addCleanup(self.server.shutdown)
         self.addCleanup(session.close)
-
-    def request(self, method, path, data=None, *, headers=None):
-        default_headers = {"Content-Type": "application/json"} if data is not None else {}
-        if isinstance(data, dict):
-            data = json.dumps(data).encode("utf-8")
-        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
-        try:
-            connection.request(method, path, body=data, headers=default_headers | (headers or {}))
-            response = connection.getresponse()
-            return response.status, response.headers, response.read()
-        finally:
-            connection.close()
-
-    def api(self, method, path, body=None, status=200):
-        actual, headers, response = self.request(method, path, body)
-        self.assertEqual(actual, status, response)
-        self.assertEqual(headers["Cache-Control"], "no-store")
-        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
-        self.assertNotIn(str(self.root), response.decode("utf-8"))
-        self.assertNotIn("perfil privado de prueba", response.decode("utf-8"))
-        return json.loads(response)
 
     def test_offline_html_and_javascript_syntax(self):
         status, headers, html = self.request("GET", "/")
@@ -153,8 +165,8 @@ class WebChatHttpTests(unittest.TestCase):
                     self.assertFalse(selection["remote_allowed"])
                     self.assertEqual(selection["active_provider"], "local_llm")
                     self.assertEqual(
-                        self.api("POST", "/api/provider", {"provider": provider}, status=403),
-                        {"error": "remote_provider_blocked"},
+                        self.api("POST", "/api/provider", {"provider": provider}, status=403)["error"],
+                        "remote_provider_blocked",
                     )
                     self.api("POST", "/api/chat", {"text": "turno local"})
                     self.assertEqual(self.chat.history, ["turno local"])
@@ -299,7 +311,314 @@ class WebChatHttpTests(unittest.TestCase):
         self.assertEqual(self.api("GET", "/api/expression")["operational_state"], "error")
 
 
+class _OllamaHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        self.server.requests.append((
+            self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+        ))
+        status, payload = self.server.chat_response
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.memory_root = self.root / ".ai-workspace"
+        self.audit = self.memory_root / "audit.jsonl"
+        self.ollama = self.enterContext(_ServerContext(
+            ThreadingHTTPServer(("127.0.0.1", 0), _OllamaHandler),
+        ))
+        self.ollama.requests = []
+        self.ollama.chat_response = (200, {"choices": [{"message": {"content": json.dumps({
+            "emotion": "neutral", "reply": "Respuesta local",
+        })}}]})
+        config_path = self.root / "ollama.toml"
+        _write_llm_config(config_path, self.ollama.server_port)
+        self.env = self.enterContext(patch.dict(os.environ))
+        for name in gemini_cli_execution.PROVIDER_ENVIRONMENT_NAMES:
+            self.env.pop(name, None)
+        self.credential = "-".join(("fixture", "offline", "only"))
+        self.env["OPENAI_API_KEY"] = self.credential
+
+        self.transport = Mock(spec=["send"])
+        self.transport.send.return_value = ChatGptHttpResponse(200, {}, json.dumps({
+            "output_text": json.dumps({"emotion": "neutral", "reply": "Respuesta ChatGPT"}),
+        }).encode())
+        self.gemini_command = gemini_cli_execution.GeminiCliCommand(
+            Path(sys._base_executable),
+            (str(Path(__file__).resolve().with_name("fake_gemini_cli.py")), "success", "1.0.0"),
+        )
+        self.minimum_version = None
+        self.gemini_paths = ()
+
+        def chatgpt_boundary(**options):
+            config = options["config"]
+            options["config"] = replace(config, workdir=self.memory_root / "chatgpt")
+            return chatgpt_execution.ChatGptExecutionBoundary(**options, transport=self.transport)
+
+        def gemini_boundary(**options):
+            config = options["config"]
+            options["config"] = replace(
+                config, workspace_root=self.root, workdir=self.memory_root / "gemini",
+                executable_paths=self.gemini_paths,
+                minimum_version=self.minimum_version or config.minimum_version,
+            )
+            return gemini_cli_execution.GeminiCliExecutionBoundary(
+                **options, command=self.gemini_command,
+            )
+
+        self.branch = self.enterContext(patch.object(cli, "current_git_branch", return_value="develob"))
+        for module in (chatgpt_execution, gemini_cli_execution):
+            self.enterContext(patch.object(module, "current_git_branch", side_effect=self.branch))
+        self.enterContext(patch.multiple(
+            cli, DEFAULT_MEMORY_ROOT=self.memory_root, DEFAULT_AUDIT_LEDGER=self.audit,
+            ChatGptExecutionBoundary=chatgpt_boundary, GeminiCliExecutionBoundary=gemini_boundary,
+        ))
+        self.gemini_process = self.enterContext(patch.object(
+            gemini_cli_execution, "run_bounded_process",
+            wraps=gemini_cli_execution.run_bounded_process,
+        ))
+        ready = Queue()
+        exit_codes = []
+
+        def start_server(config, session):
+            server = WebChatServer(config, session)
+            ready.put(server)
+            return server
+
+        self.enterContext(patch.object(cli, "WebChatServer", side_effect=start_server))
+        self.enterContext(patch.object(cli, "print", create=True))
+        profile = self.root / "profile.md"
+        profile.write_text("perfil privado de prueba", encoding="utf-8")
+        (self.root / "skills").mkdir()
+        args = [
+            "chat-ui", "--host", "127.0.0.1", "--port", "0", "--no-browser",
+            "--local-llm-config", str(config_path), "--voice-config", str(VOICE_CONFIG),
+            "--packs-dir", str(self.root / "packs"), "--profile", str(profile),
+            "--notes-file", str(self.root / "notes.json"),
+            "--skills-root", str(self.root / "skills"),
+        ]
+        worker = Thread(target=lambda: exit_codes.append(cli.main(args)), daemon=True)
+        worker.start()
+        self.server = ready.get(timeout=5)
+
+        def stop_chat():
+            self.server.shutdown()
+            worker.join(5)
+            self.assertEqual(exit_codes, [0])
+
+        self.addCleanup(stop_chat)
+
+    def _select(self, name):
+        return self.api("POST", "/api/workspaces/select", {"name": name})
+
+    def _provider(self, name, *, status=200):
+        return self.api("POST", "/api/provider", {"provider": name}, status=status)
+
+    def _turn(self, workspace, provider, *, status=200):
+        return self.api("POST", "/api/chat", {
+            "text": "turno simulado",
+            "route": {"workspace": workspace, "provider": provider},
+        }, status=status)
+
+    def test_real_boundaries_and_workspace_switches(self):
+        for name, privacy, consent, allowed in (
+            ("publico", "public", True, True),
+            ("sin-red", "local-only", False, False),
+            ("privado", "private-context", True, False),
+            ("sin-consentimiento", "public", False, False),
+        ):
+            with self.subTest(workspace=name):
+                created = self.api("POST", "/api/workspaces", {
+                    "name": name, "tone": "academic", "privacy_level": privacy,
+                    "allow_remote": consent,
+                })["created"]
+                self.assertEqual(created["allow_remote"], allowed)
+                self._select(name)
+                self.assertEqual(self.api("POST", "/api/workspaces/reindex", {})["indexed"], 4)
+        for workspace, branch in ((None, "develob"), ("publico", "feature/chat-audit")):
+            self.branch.return_value = branch
+            self._select(workspace)
+            for provider in ("chatgpt", "gemini_cli"):
+                with self.subTest(workspace=workspace, provider=provider):
+                    self._provider(provider)
+                    turn = self._turn(workspace, provider)
+                    self.assertTrue(turn["reply"])
+                    if provider == "chatgpt":
+                        self.assertEqual(turn["reply"], "Respuesta ChatGPT")
+                        request = self.transport.send.call_args.args[0]
+                        self.assertEqual(request.headers["Authorization"], "Bearer " + self.credential)
+                        payload = json.loads(request.body)
+                        self.assertEqual(payload["max_output_tokens"], 4000)
+                        self.assertFalse(payload["store"])
+                        prompt = payload["input"]
+                    else:
+                        args, prompt_bytes = self.gemini_process.call_args.args
+                        self.assertIn("--approval-mode", args)
+                        self.assertIn("plan", args)
+                        prompt = prompt_bytes.decode()
+                    self.assertIn("turno simulado", prompt)
+                    self.assertNotIn("perfil privado de prueba", prompt)
+                    if workspace is None:
+                        self.assertNotIn("Proyecto activo", prompt)
+                    else:
+                        self.assertIn("Proyecto activo: publico", prompt)
+        for name in ("sin-red", "privado", "sin-consentimiento"):
+            for provider in ("chatgpt", "gemini_cli"):
+                self._select("publico")
+                self._provider(provider)
+                self.assertEqual(self._select(name)["active_provider"], "local_llm")
+                blocked = self._provider(provider, status=403)
+                self.assertEqual(blocked["error"], "remote_provider_blocked")
+                self.assertIn("bloquea proveedores remotos", blocked["message"])
+                self.assertEqual(self._turn(name, "local_llm")["reply"], "Respuesta local")
+        self.assertEqual(self.transport.send.call_count, 2)
+        self.assertEqual(self.gemini_process.call_count, 4)
+        self.assertEqual(len(self.ollama.requests), 6)
+        audit = self.audit.read_text(encoding="utf-8")
+        for marker in ("gemini_execution_succeeded", "chatgpt_execution_succeeded"):
+            self.assertIn(marker, audit)
+        for private in (self.credential, "turno simulado", "perfil privado de prueba"):
+            self.assertNotIn(private, audit)
+
+        self._select("publico")
+        self._provider("gemini_cli")
+        manifest = self.memory_root / "workspaces" / "publico" / "workspace.json"
+        manifest.write_text("{}", encoding="utf-8")
+        blocked = self._turn("publico", "gemini_cli", status=403)
+        self.assertEqual(blocked["error"], "remote_provider_blocked")
+        self.assertEqual(self.api("GET", "/api/workspaces")["active_provider"], "local_llm")
+        self.assertEqual(self._turn("publico", "local_llm")["reply"], "Respuesta local")
+        self.assertEqual(self.gemini_process.call_count, 4)
+
+    def test_local_diagnostics_use_http_status_and_discard_response_body(self):
+        private = "fixture private detail"
+        message = f"model '{self.root / private}' not found"
+        for details in (message, {"message": message}, {"code": "model_not_found"}):
+            with self.subTest(details=details):
+                self.ollama.chat_response = (404, {"error": details})
+                error = self._turn(None, "local_llm", status=503)
+                self.assertEqual(error["code"], "local_llm_model_not_found")
+                self.assertIn("ollama pull", error["error"])
+                self.assertNotIn(private, error["error"])
+        self.ollama.chat_response = (404, {"error": "unknown route"})
+        error = self._turn(None, "local_llm", status=503)
+        self.assertEqual(error["code"], "local_llm_rejected")
+
+    def test_ollama_unreachable(self):
+        with socket.socket() as offline:
+            offline.bind(("127.0.0.1", 0))
+            chat_client = self.server.session.bridge.chat_client
+            chat_client.config = replace(chat_client.config, port=offline.getsockname()[1])
+            error = self._turn(None, "local_llm", status=503)
+        self.assertEqual(error["code"], "local_llm_unavailable")
+        self.assertIn("127.0.0.1:11434", error["error"])
+
+    def test_credential_and_main_diagnostics_fail_closed(self):
+        self._provider("chatgpt")
+        del self.env["OPENAI_API_KEY"]
+        error = self._turn(None, "chatgpt", status=503)
+        self.assertEqual(error["code"], "chatgpt_credential_missing")
+        self.assertIn("Falta OPENAI_API_KEY", error["error"])
+        self.env["OPENAI_API_KEY"] = self.credential
+        self.branch.return_value = "main"
+        for provider in ("chatgpt", "gemini_cli"):
+            self._provider(provider)
+            error = self._turn(None, provider, status=503)
+            self.assertEqual(error["code"], "remote_provider_main_forbidden")
+            self.assertIn("rama main", error["error"])
+            self.assertNotIn(self.credential, error["error"])
+        self.branch.return_value = "develob"
+        with patch.object(chatgpt_execution, "current_git_branch", return_value="main"):
+            self._provider("chatgpt")
+            error = self._turn(None, "chatgpt", status=503)
+            self.assertEqual(error["code"], "remote_provider_main_forbidden")
+        self.transport.send.assert_not_called()
+        self.gemini_process.assert_not_called()
+        self.assertFalse(self.audit.exists())
+
+    def test_gemini_missing_executable_version_and_execution_diagnostics(self):
+        self._provider("gemini_cli")
+        command, self.gemini_command = self.gemini_command, None
+        with patch.object(gemini_cli_execution, "known_gemini_cli_paths", return_value=()):
+            error = self._turn(None, "gemini_cli", status=503)
+        self.assertEqual(error["code"], "gemini_executable_not_found")
+        self.assertIn("ejecutable gemini", error["error"])
+        self.gemini_process.assert_not_called()
+        self.gemini_command = command
+        self.minimum_version = (999, 0, 0)
+        error = self._turn(None, "gemini_cli", status=503)
+        self.assertEqual(error["code"], "gemini_version_too_old")
+        self.assertIn("versión", error["error"])
+        self.assertEqual(self.gemini_process.call_count, 1)
+        self.minimum_version = None
+        script = self.root / "gemini_failure.py"
+        script.write_text(
+            "import sys\nif '--version' in sys.argv:\n    print('1.0.0')\n"
+            "else:\n    sys.stderr.write(__file__ + ' fixture auth detail')\n    sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        self.gemini_command = replace(command, launcher_arguments=(str(script),))
+        error = self._turn(None, "gemini_cli", status=503)
+        self.assertEqual(error["code"], "gemini_execution_failed")
+        self.assertIn("autenticación", error["error"])
+        self.assertNotIn("fixture auth detail", error["error"])
+
+
 class WebChatConfigTests(unittest.TestCase):
+    def test_gemini_resolves_and_runs_known_and_configured_launchers(self):
+        gemini = gemini_cli_execution
+        root = Path(self.enterContext(TemporaryDirectory()))
+        workdir = root / ".ai-workspace"
+        workdir.mkdir()
+        self.enterContext(patch.dict(os.environ, {"APPDATA": str(root)}))
+        self.enterContext(patch.object(Path, "home", return_value=root))
+        if os.name == "nt":
+            launcher = root / "npm" / "gemini.cmd"
+            launcher.parent.mkdir()
+            launcher.write_text("@echo off\necho 1.2.3\n", encoding="ascii")
+            configured = root / "gemini.cmd"
+            configured.write_text("@echo off\necho 1.2.4\n", encoding="ascii")
+        else:
+            launcher = root / ".local" / "bin" / "gemini"
+            launcher.parent.mkdir(parents=True)
+            target = root / "gemini-entry"
+            target.write_text("#!/usr/bin/env node\n", encoding="ascii")
+            target.chmod(0o700)
+            launcher.symlink_to(target)
+            node = launcher.parent / "node"
+            node.write_text("#!/bin/sh\nprintf '1.2.3\\n'\n", encoding="ascii")
+            node.chmod(0o700)
+            configured = root / "gemini"
+            configured.write_text("#!/bin/sh\nprintf '1.2.4\\n'\n", encoding="ascii")
+            configured.chmod(0o700)
+            # Limit discovery to this user's simulated install.
+            self.enterContext(patch.object(
+                gemini, "known_gemini_cli_paths",
+                return_value=tuple(path for path in gemini.known_gemini_cli_paths()
+                                   if path.is_relative_to(root)),
+            ))
+        config = gemini.GeminiCliConfig(
+            "1.0", (1, 2, 0), root, workdir,
+            gemini.GeminiCliLimits(3000, 3000, 4096, 4096, 10), (),
+        )
+        for settings, expected, version in (
+            (config, launcher, "1.2.3"),
+            (replace(config, executable_paths=(configured,)), configured, "1.2.4"),
+        ):
+            with self.subTest(version=version):
+                command = gemini.resolve_gemini_cli(settings)
+                self.assertEqual(command.executable, expected)
+                environment = gemini._sanitized_environment(command.executable, include_credentials=False)
+                self.assertEqual(gemini.validate_gemini_cli_version(command, settings, environment), version)
+
     def test_remote_cli_adapters_keep_boundaries_and_use_sanitized_diagnostics(self):
         for provider, boundary_name in (
             ("gemini_cli", "GeminiCliExecutionBoundary"), ("chatgpt", "ChatGptExecutionBoundary"),

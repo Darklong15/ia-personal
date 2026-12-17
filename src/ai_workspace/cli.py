@@ -1237,10 +1237,15 @@ def _chat_remote_turn(provider: str, system: str, prompt: str) -> str:
             output_tokens = 512
         else:
             config = ChatGptConfig.from_file(DEFAULT_CHATGPT_CONFIG, workspace_root=ROOT)
+            # A low/small/basic chat runs in fast mode. Budget and request the
+            # same output cap so provider defaults cannot exceed that policy.
+            output_tokens = min(
+                config.limits.max_output_tokens, policy.config["modes"]["fast"]["max_output_tokens"]
+            )
+            config = replace(config, limits=replace(config.limits, max_output_tokens=output_tokens))
             boundary = ChatGptExecutionBoundary(
                 policy=policy, providers=providers, config=config, audit_ledger=ledger
             )
-            output_tokens = config.limits.max_output_tokens
         text = f"{system}\n\nMensaje del usuario:\n{prompt}"
         result = boundary.execute(
             task=TaskProfile(risk="low", scope="small", depth="basic", branch=branch),
@@ -1250,6 +1255,8 @@ def _chat_remote_turn(provider: str, system: str, prompt: str) -> str:
                 estimated_cost_usd=0.10 if provider == "chatgpt" else 0.0,
             ),
             request=ExecutionRequest(task_id=f"chat-{uuid4().hex}", prompt=text),
+            capabilities=(),
+            allow_remote=True,
         )
         if result.succeeded and result.response is not None:
             return result.response
@@ -1265,17 +1272,46 @@ def _chat_remote_turn(provider: str, system: str, prompt: str) -> str:
         )
     if reason in {
         "approval_invalid", "approval_required", "branch_mismatch", "no_chatgpt_provider",
-        "no_gemini_provider", "plan_hard_stop",
+        "no_gemini_provider", "plan_hard_stop", "adapter_mismatch", "remote_required",
     }:
         raise ConversationBridgeError(
             "remote_provider_policy_denied", f"La política de ejecución bloqueó {label}."
         )
+    if reason == "credential_missing":
+        raise ConversationBridgeError(
+            "chatgpt_credential_missing", "Falta OPENAI_API_KEY. Configúrala antes de iniciar chat-ui."
+        )
+    if reason in {"credential_invalid", "credential_rejected"}:
+        raise ConversationBridgeError(
+            "remote_provider_unconfigured", "Revisa que OPENAI_API_KEY sea válida y esté activa."
+        )
+    if reason == "executable_not_found":
+        raise ConversationBridgeError(
+            "gemini_executable_not_found",
+            "No se encontró el ejecutable gemini. Instala Gemini CLI o configura executable_paths.",
+        )
+    if reason == "version_too_old":
+        raise ConversationBridgeError(
+            "gemini_version_too_old",
+            "La versión de Gemini CLI es insuficiente. Actualízala a minimum_version o posterior.",
+        )
+    if reason in {"invalid_version", "version_check_failed"}:
+        raise ConversationBridgeError(
+            "gemini_version_check_failed",
+            "No se pudo verificar la versión de Gemini CLI. Comprueba que gemini --version funcione.",
+        )
     if reason in {
-        "credential_invalid", "credential_missing", "credential_rejected", "executable_not_found",
         "invalid_chatgpt_config", "invalid_configuration", "invalid_gemini_config",
+        "unsafe_executable", "unsafe_workdir",
     }:
         raise ConversationBridgeError(
-            "remote_provider_unconfigured", f"Revisa la configuración y credenciales de {label}."
+            "remote_provider_unconfigured", f"Revisa la configuración de {label}."
+        )
+    if provider == "gemini_cli":
+        raise ConversationBridgeError(
+            "gemini_execution_failed",
+            "Gemini CLI falló durante el turno. Verifica la autenticación y que la ejecución "
+            "en modo no interactivo funcione.",
         )
     raise ConversationBridgeError(
         "remote_provider_unavailable",
