@@ -15,7 +15,10 @@ from unittest.mock import Mock, patch
 
 from ai_workspace import FaceSimulatorConfig, FaceSimulatorError, WebChatServer, WebChatSession
 from ai_workspace import cli
-from ai_workspace.conversation_bridge import LiveConversationBridge, SoundDevicePttRecorder
+from ai_workspace.conversation_bridge import (
+    ConversationBridgeError, LiveConversationBridge, SoundDevicePttRecorder,
+)
+from ai_workspace.workspace_manager import WorkspaceManager
 
 from test_conversation_bridge import VOICE_CONFIG, _pcm_wav, _write_skill
 
@@ -44,6 +47,11 @@ class WebChatHttpTests(unittest.TestCase):
         self.profile = self.root / "USER_PROFILE.md"
         self.profile.write_text("perfil privado de prueba", encoding="utf-8")
         self.chat = FakeChat()
+        self.manager = WorkspaceManager(self.root)
+        self.executors = {
+            provider: Mock(return_value=json.dumps({"emotion": "neutral", "reply": provider}))
+            for provider in ("gemini_cli", "chatgpt")
+        }
         self.stt = Mock(**{"transcribe.return_value": "Mensaje del micrófono"})
         self.mic = Mock()
 
@@ -58,9 +66,13 @@ class WebChatHttpTests(unittest.TestCase):
         bridge = LiveConversationBridge(
             self.chat, workspace_root=self.root, profile_path=self.profile,
             voice_config=VOICE_CONFIG, mic_recorder=self.mic, stt_engine=self.stt,
+            provider_executors=self.executors, workspace_policy=self.manager.read_settings,
         )
         config = FaceSimulatorConfig(port=0, packs_dir=self.root / "packs")
-        session = WebChatSession(bridge, model=self.chat.model, expression=config.expression)
+        session = WebChatSession(
+            bridge, model=self.chat.model, expression=config.expression,
+            workspace_manager=self.manager,
+        )
         self.server = self.enterContext(WebChatServer(config, session))
         worker = Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": .02}, daemon=True,
@@ -97,6 +109,8 @@ class WebChatHttpTests(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
         self.assertIn(b'<canvas width="240" height="240"', html)
         self.assertIn(b"Micr", html)
+        for control in (b"chat-workspace", b"workspace-form", b"workspace-reindex", b"chat-provider"):
+            self.assertIn(b'id="' + control + b'"', html)
         self.assertNotRegex(html, rb"https?://|<script\s+src=|innerHTML")
         if node := shutil.which("node"):
             script, = re.findall(rb"<script>(.*?)</script>", html, flags=re.S)
@@ -104,6 +118,58 @@ class WebChatHttpTests(unittest.TestCase):
             path.write_bytes(script)
             checked = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_workspaces_and_remote_provider_endpoints(self):
+        def create(name, privacy, allow_remote=True):
+            return self.api("POST", "/api/workspaces", {
+                "name": name, "tone": "academic", "privacy_level": privacy,
+                "allow_remote": allow_remote,
+            })["created"]
+
+        self.assertEqual(self.api("GET", "/api/workspaces")["active_provider"], "local_llm")
+        self.assertTrue(create("curso", "public")["allow_remote"])
+        self.api("POST", "/api/chat", {"text": "historial anterior"})
+        selection = self.api("POST", "/api/workspaces/select", {"name": "curso"})
+        self.assertEqual(selection["active_workspace"]["tone"], "academic")
+        self.assertEqual(self.chat.history, [])
+        self.assertEqual(self.api("POST", "/api/workspaces/reindex", {})["indexed"], 4)
+        for name, privacy, consent in (
+            ("privado", "private-context", True), ("aislado", "local-only", True),
+            ("sin-consentimiento", "internal", False),
+        ):
+            self.assertFalse(create(name, privacy, consent)["allow_remote"])
+            for provider, execute in self.executors.items():
+                with self.subTest(name=name, provider=provider):
+                    self.api("POST", "/api/workspaces/select", {"name": "curso"})
+                    self.api("POST", "/api/provider", {"provider": provider})
+                    turn = self.api("POST", "/api/chat", {"text": "prueba remota"})
+                    self.assertEqual(turn["reply"], provider)
+                    prompt = execute.call_args.args[0]
+                    self.assertIn("curso", prompt)
+                    self.assertIn("academic", prompt)
+                    self.assertNotIn("perfil privado de prueba", prompt)
+                    execute.reset_mock()
+                    selection = self.api("POST", "/api/workspaces/select", {"name": name})
+                    self.assertFalse(selection["remote_allowed"])
+                    self.assertEqual(selection["active_provider"], "local_llm")
+                    self.assertEqual(
+                        self.api("POST", "/api/provider", {"provider": provider}, status=403),
+                        {"error": "remote_provider_blocked"},
+                    )
+                    self.api("POST", "/api/chat", {"text": "turno local"})
+                    self.assertEqual(self.chat.history, ["turno local"])
+                    execute.assert_not_called()
+        selection = self.api("POST", "/api/workspaces/select", {"name": None})
+        self.assertIsNone(selection["active_workspace"])
+        self.assertEqual(self.chat.history, [])
+
+    def test_stale_browser_cannot_send_a_turn_to_the_new_route(self):
+        self.api("POST", "/api/provider", {"provider": "chatgpt"})
+        route = {"workspace": None, "provider": "local_llm"}
+        self.api("POST", "/api/chat", {"text": "consulta local", "route": route}, status=409)
+        self.api("POST", "/api/mic/start", {"route": route}, status=409)
+        self.executors["chatgpt"].assert_not_called()
+        self.mic.record.assert_not_called()
 
     def test_rejects_invalid_headers_and_payloads_without_touching_chat(self):
         path = "/api/chat"
@@ -234,10 +300,39 @@ class WebChatHttpTests(unittest.TestCase):
 
 
 class WebChatConfigTests(unittest.TestCase):
+    def test_remote_cli_adapters_keep_boundaries_and_use_sanitized_diagnostics(self):
+        for provider, boundary_name in (
+            ("gemini_cli", "GeminiCliExecutionBoundary"), ("chatgpt", "ChatGptExecutionBoundary"),
+        ):
+            with self.subTest(provider=provider), patch.object(
+                cli, "current_git_branch", return_value="feature/chat"
+            ) as branch, patch.object(cli, boundary_name) as boundary:
+                execute = boundary.return_value.execute
+                execute.return_value = Mock(succeeded=True, response="respuesta")
+                self.assertEqual(cli._chat_remote_turn(provider, "sistema", "pregunta"), "respuesta")
+                self.assertIn("sistema", execute.call_args.kwargs["request"].prompt)
+                execute.reset_mock()
+                branch.return_value = "main"
+                with self.assertRaises(ConversationBridgeError) as blocked:
+                    cli._chat_remote_turn(provider, "sistema", "pregunta")
+                self.assertEqual(blocked.exception.code, "remote_provider_main_forbidden")
+                execute.assert_not_called()
+                branch.return_value = "feature/chat"
+                execute.return_value = Mock(
+                    succeeded=False, reason_code="credential_rejected",
+                    response="información privada del proveedor",
+                )
+                with self.assertRaises(ConversationBridgeError) as missing:
+                    cli._chat_remote_turn(provider, "sistema", "pregunta")
+                self.assertEqual(missing.exception.code, "remote_provider_unconfigured")
+                self.assertNotIn("información privada", str(missing.exception))
+
     def test_nonloopback_hosts_are_rejected(self):
         for host in ("0.0.0.0", "192.0.2.10", "::", "localhost"):
             with self.subTest(host=host), self.assertRaises(FaceSimulatorError):
                 FaceSimulatorConfig(host=host)
+        with self.assertRaises(FaceSimulatorError):
+            WebChatServer(FaceSimulatorConfig(host="::1"), Mock())
 
     def test_cli_dry_run_is_deterministic_without_private_paths_or_side_effects(self):
         with TemporaryDirectory() as temp:

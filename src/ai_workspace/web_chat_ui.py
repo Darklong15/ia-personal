@@ -21,6 +21,7 @@ from .conversation_bridge import (
 )
 from .face_simulator import (
     FaceSimulatorConfig,
+    FaceSimulatorError,
     FaceSimulatorServer,
     _FaceRequestHandler,
     _unique_fields,
@@ -28,6 +29,7 @@ from .face_simulator import (
 )
 from .face_style import FaceStyleConfig
 from .voice_emotion import ExpressionStateContract, create_expression_state
+from .workspace_manager import WorkspaceError, WorkspaceManager
 
 
 MAX_REQUEST_BYTES = 16 * 1024
@@ -92,10 +94,16 @@ class WebChatSession:
     """An in-process expression sink and one serialized local conversation."""
 
     def __init__(
-        self, bridge: LiveConversationBridge, *, model: str, expression: ExpressionStateContract
+        self,
+        bridge: LiveConversationBridge,
+        *,
+        model: str,
+        expression: ExpressionStateContract,
+        workspace_manager: WorkspaceManager | None = None,
     ) -> None:
         self.bridge = bridge
         self.model = _model_name(model)
+        self.workspace_manager = workspace_manager or WorkspaceManager()
         self._expressions = deque([(0, expression)], maxlen=24)
         self._expression_lock = Lock()
         self.operation = Lock()
@@ -166,6 +174,36 @@ class WebChatSession:
             "notes_in_prompt": snapshot["notes_in_prompt"],
         }
 
+    def workspaces(self) -> dict[str, object]:
+        active = self.bridge.active_workspace
+        return {
+            "workspaces": [asdict(item) for item in self.workspace_manager.list_workspaces()],
+            "active_workspace": asdict(active.settings) if active is not None else None,
+            "active_provider": self.bridge.active_provider,
+            "remote_allowed": self.bridge.remote_allowed,
+        }
+
+    def select_workspace(self, name: str | None) -> dict[str, object]:
+        workspace = self.workspace_manager.read_context(name) if name is not None else None
+        self.bridge.set_workspace(workspace)
+        return self.workspaces()
+
+    def reindex_workspace(self) -> dict[str, object]:
+        workspace = self.bridge.active_workspace
+        if workspace is None:
+            raise WorkspaceError("no_active_workspace")
+        name = workspace.settings.name
+        indexed = self.workspace_manager.reindex(name)
+        return self.select_workspace(name) | {"indexed": len(indexed)}
+
+    def check_route(self, route: object) -> None:
+        workspace = self.bridge.active_workspace
+        if route != {
+            "workspace": workspace.settings.name if workspace is not None else None,
+            "provider": self.bridge.active_provider,
+        }:
+            raise _RequestError(409, "El proyecto o proveedor cambió. Revisa la selección.")
+
     def configure(self, change: dict[str, object]) -> dict[str, object]:
         if not change or change.keys() - {"skill", "model", "voice"}:
             raise ValueError("invalid configuration keys")
@@ -208,10 +246,16 @@ class WebChatSession:
         self.send(create_expression_state(operational_state="listening", emotion="curious"))
         return self.turn_payload(self.bridge.process_turn(prompt))
 
-    def start_mic(self) -> dict[str, bool]:
+    def start_mic(self, *, route: object = None) -> dict[str, bool]:
         with self._capture_lock:
             if self._closed or not self.operation.acquire(blocking=False):
                 raise _RequestError(409, "Ya hay una operación en curso.")
+            if route is not None:
+                try:
+                    self.check_route(route)
+                except _RequestError:
+                    self.operation.release()
+                    raise
             capture = self._capture = _Capture()
             try:
                 Thread(target=self._voice_turn, args=(capture,), daemon=True).start()
@@ -315,7 +359,19 @@ class _WebChatHandler(_FaceRequestHandler):
             result = action()
         except _RequestError as error:
             self._json(error.status, {"error": str(error)})
+        except WorkspaceError as error:
+            status = {"workspace_exists": 409, "workspace_not_found": 404}.get(error.code, 400)
+            self._json(status, {"error": error.code})
         except ConversationBridgeError as error:
+            if error.code == "remote_provider_blocked":
+                self._json(403, {"error": error.code})
+                return
+            if error.code in {
+                "remote_provider_unavailable", "remote_provider_unconfigured",
+                "remote_provider_main_forbidden", "remote_provider_policy_denied",
+            }:
+                self._json(503, {"error": str(error), "code": error.code})
+                return
             unavailable = {"mic_unavailable", "stt_unavailable", "local_llm_unavailable"}
             self._json(
                 503 if error.code in unavailable else 400,
@@ -344,6 +400,8 @@ class _WebChatHandler(_FaceRequestHandler):
             self._run(self.server.session.expression_events)
         elif self.path == "/api/memory":
             self._run(self.server.session.memory)
+        elif self.path == "/api/workspaces":
+            self._run(self.server.session.workspaces)
         else:
             super().do_GET()
 
@@ -357,6 +415,8 @@ class _WebChatHandler(_FaceRequestHandler):
         if self.path not in {
             "/api/chat", "/api/chat/reset", "/api/config", "/api/memory/remember",
             "/api/memory/forget", "/api/mic/start", "/api/mic/stop",
+            "/api/workspaces", "/api/workspaces/select", "/api/workspaces/reindex",
+            "/api/provider",
         }:
             self.send_error(404)
             return
@@ -365,21 +425,40 @@ class _WebChatHandler(_FaceRequestHandler):
     def _post(self) -> dict[str, object]:
         data = self._read_object()
         session = self.server.session
-        if self.path in {"/api/chat/reset", "/api/mic/start", "/api/mic/stop"} and data:
+        route = data.pop("route", None) if self.path in {"/api/chat", "/api/mic/start"} else None
+        if self.path in {
+            "/api/chat/reset", "/api/mic/start", "/api/mic/stop", "/api/workspaces/reindex",
+        } and data:
             raise ValueError("expected an empty object")
         if self.path == "/api/mic/start":
-            return session.start_mic()
+            return session.start_mic(route=route)
         if self.path == "/api/mic/stop":
             return session.stop_mic()
         if not session.operation.acquire(blocking=False):
             raise _RequestError(409, "Ya hay una operación en curso.")
         try:
+            if self.path == "/api/workspaces":
+                if data.keys() != {"name", "tone", "privacy_level", "allow_remote"}:
+                    raise WorkspaceError("invalid_workspace_policy")
+                workspace = session.workspace_manager.create(**data)
+                return session.workspaces() | {"created": asdict(workspace)}
+            if self.path == "/api/workspaces/select":
+                if data.keys() != {"name"}:
+                    raise WorkspaceError("invalid_workspace_name")
+                return session.select_workspace(data["name"])
+            if self.path == "/api/workspaces/reindex":
+                return session.reindex_workspace()
+            if self.path == "/api/provider":
+                session.bridge.set_provider(self._required_text(data, "provider"))
+                return session.workspaces()
             if self.path == "/api/config":
                 return session.configure(data)
             if self.path == "/api/chat/reset":
                 session.bridge.reset()
                 return {"reset": True}
             if self.path == "/api/chat":
+                if route is not None:
+                    session.check_route(route)
                 prompt = self._required_text(data, "text")
                 return session.text_turn(prompt)
             if self.path == "/api/memory/remember":
@@ -405,6 +484,8 @@ class WebChatServer(FaceSimulatorServer):
     request_handler = _WebChatHandler
 
     def __init__(self, config: FaceSimulatorConfig, session: WebChatSession) -> None:
+        if config.host != "127.0.0.1":
+            raise FaceSimulatorError("chat-ui requires 127.0.0.1")
         self.session = session
         super().__init__(config)
 
@@ -447,7 +528,9 @@ h1 { font-size: 1.65rem; letter-spacing: -.025em; }
 .conversation { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .chat-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .chat-controls label { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
-.chat-controls input { width: 150px; }
+.chat-controls input:not([type]) { width: 150px; }
+#workspace-fields { margin: 8px 0 0; padding: 8px; border: 1px solid var(--edge); }
+#workspace-fields .remote-consent { display: flex; align-items: center; }
 input:not([type]), textarea { color: inherit; background: #101622; border: 1px solid #4b586f;
   border-radius: 7px; font: inherit; padding: 7px 9px; box-sizing: border-box; }
 button { border-radius: 7px; min-height: 30px; }
@@ -496,6 +579,35 @@ _AVATAR_END = """
 <div class="chat-column">
 <section class="conversation" aria-label="Conversación">
 <div class="chat-controls">
+  <label>Proyecto <select id="chat-workspace"><option value="">Sin proyecto</option></select></label>
+  <button type="button" id="workspace-reindex" disabled>Reindexar</button>
+  <label>Proveedor <select id="chat-provider">
+    <option value="local_llm">Ollama local ($0)</option>
+    <option value="gemini_cli">Gemini CLI</option>
+    <option value="chatgpt">ChatGPT</option>
+  </select></label>
+  <span class="badge" id="workspace-badge" aria-live="polite"></span>
+</div>
+<details id="workspace-new">
+  <summary>+ Nuevo</summary>
+  <form id="workspace-form">
+    <fieldset id="workspace-fields" class="chat-controls">
+      <legend>Nuevo proyecto</legend>
+      <label>Nombre <input id="workspace-name" required pattern="[a-z0-9][a-z0-9_&#92;-]{0,47}"
+        maxlength="48" placeholder="mi-proyecto" autocomplete="off"></label>
+      <label>Tono <select id="workspace-tone"><option>work</option><option>academic</option>
+        <option>personal</option></select></label>
+      <label>Privacidad <select id="workspace-privacy">
+        <option>local-only</option><option>private-context</option>
+        <option>internal</option><option>public</option>
+      </select></label>
+      <label class="remote-consent"><input type="checkbox" id="workspace-remote" disabled>
+        Permitir proveedores remotos</label>
+      <button type="submit">Crear y activar</button>
+    </fieldset>
+  </form>
+</details>
+<div class="chat-controls">
   <label>Skill <select id="chat-skill"><option value="">Off</option></select></label>
   <label>Voz <select id="chat-voice"><option>off</option><option>piper</option><option>v14</option></select></label>
   <form id="model-form" class="chat-controls">
@@ -528,9 +640,11 @@ _AVATAR_END = """
 """
 
 _SCRIPT = r"""
-const chatControls = ["chat-skill", "chat-voice", "chat-model", "chat-reset", "send"];
+const chatControls = ["chat-skill", "chat-voice", "chat-model", "chat-reset", "send",
+  "chat-workspace", "chat-provider", "workspace-fields"];
 let chatBusy = false;
 let micActive = false;
+let workspaceState = null;
 let lastSequence = null;
 const animations = [];
 let animating = false;
@@ -658,6 +772,9 @@ function message(role, text) {
 
 function syncControls() {
   for (const id of chatControls) $(id).disabled = chatBusy || micActive;
+  $("chat-provider").disabled ||= !workspaceState;
+  $("chat-workspace").disabled ||= !workspaceState;
+  $("workspace-reindex").disabled = chatBusy || micActive || !workspaceState?.active_workspace;
   $("model-form").querySelector("button").disabled = chatBusy || micActive;
   $("mic").disabled = chatBusy;
   $("mic").textContent = micActive ? "Detener y enviar" : "Micrófono PTT";
@@ -673,6 +790,7 @@ async function chatAction(action) {
     await action();
   } catch (error) {
     $("chat-status").textContent = error.message;
+    try { workspaceFields(await api("/api/workspaces")); } catch { /* Keep the original error. */ }
   } finally {
     chatBusy = false;
     syncControls();
@@ -684,6 +802,70 @@ function configFields(data) {
   $("chat-voice").value = data.voice;
   $("chat-model").value = data.model;
 }
+
+function activeRoute() {
+  return {
+    workspace: workspaceState?.active_workspace?.name ?? null,
+    provider: workspaceState?.active_provider ?? "local_llm"
+  };
+}
+
+function workspaceFields(data) {
+  const before = activeRoute().workspace;
+  workspaceState = data;
+  const active = data.active_workspace;
+  $("chat-workspace").replaceChildren(option("", "Sin proyecto"),
+    ...data.workspaces.map(workspace => option(workspace.name)));
+  if (active && !data.workspaces.some(workspace => workspace.name === active.name)) {
+    $("chat-workspace").append(option(active.name));
+  }
+  $("chat-workspace").value = active?.name ?? "";
+  for (const entry of $("chat-provider").options) {
+    entry.disabled = entry.value !== "local_llm" && !data.remote_allowed;
+  }
+  $("chat-provider").value = data.active_provider;
+  const provider = $("chat-provider").selectedOptions[0].textContent;
+  $("workspace-badge").textContent = (active?.privacy_level ?? "Sin proyecto") + " · " + provider;
+  if (before !== activeRoute().workspace) {
+    $("messages").replaceChildren();
+    $("prompt").value = "";
+  }
+}
+
+function syncRemoteConsent() {
+  const limited = ["private-context", "local-only"].includes($("workspace-privacy").value);
+  $("workspace-remote").disabled = limited;
+  if (limited) $("workspace-remote").checked = false;
+}
+
+$("workspace-privacy").onchange = syncRemoteConsent;
+$("workspace-form").onsubmit = event => {
+  event.preventDefault();
+  chatAction(async () => {
+    const data = await api("/api/workspaces", {
+      name: $("workspace-name").value,
+      tone: $("workspace-tone").value,
+      privacy_level: $("workspace-privacy").value,
+      allow_remote: $("workspace-remote").checked
+    });
+    workspaceFields(data);
+    workspaceFields(await api("/api/workspaces/select", {name: data.created.name}));
+    event.target.reset();
+    syncRemoteConsent();
+    $("workspace-new").open = false;
+  });
+};
+$("chat-workspace").onchange = event => chatAction(async () => {
+  workspaceFields(await api("/api/workspaces/select", {name: event.target.value || null}));
+});
+$("workspace-reindex").onclick = () => chatAction(async () => {
+  const data = await api("/api/workspaces/reindex", {});
+  workspaceFields(data);
+  $("chat-status").textContent = "Archivos indexados: " + data.indexed;
+});
+$("chat-provider").onchange = event => chatAction(async () => {
+  workspaceFields(await api("/api/provider", {provider: event.target.value}));
+});
 
 async function configure(change) {
   const before = await api("/api/state");
@@ -712,7 +894,7 @@ $("composer").onsubmit = event => {
   chatAction(async () => {
     $("prompt").value = "";
     message("user", text);
-    const turn = await api("/api/chat", {text});
+    const turn = await api("/api/chat", {text, route: activeRoute()});
     message("assistant", turn.reply);
     if (turn.voice_warning) {
       $("chat-status").textContent = turn.voice_warning;
@@ -727,7 +909,7 @@ $("prompt").onkeydown = event => {
 };
 $("mic").onclick = () => chatAction(async () => {
   if (!micActive) {
-    await api("/api/mic/start", {});
+    await api("/api/mic/start", {route: activeRoute()});
     micActive = true;
     return;
   }
@@ -792,6 +974,7 @@ $("forget-all").onclick = () => {
 };
 
 chatAction(async () => {
+  workspaceFields(await api("/api/workspaces"));
   const data = await api("/api/state");
   $("chat-skill").replaceChildren(option("", "Off"),
     ...data.skills.map(skill => option(skill.name)));
