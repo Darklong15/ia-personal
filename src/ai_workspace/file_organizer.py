@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -28,7 +29,7 @@ DEFAULT_MANIFESTS_DIR = ROOT / ".ai-workspace" / "organize" / "manifests"
 
 _CATEGORIES = (
     "documents", "spreadsheets", "presentations", "images",
-    "archives", "media", "code", "other",
+    "archives", "media", "code", "installers", "databases", "other",
 )
 _PROTECTED = {".git", ".venv", ".ai-workspace"}
 _TEMP_SUFFIXES = {".crdownload", ".part", ".tmp"}
@@ -42,8 +43,62 @@ _BATCH_ID = re.compile(r"[a-zA-Z0-9_-]{1,100}")
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 
 
+_PROFILES = {"auto", "inbox", "media", "workspace", "project"}
+_MARKERS = {
+    "package.json": "node-web", "pyproject.toml": "python",
+    "composer.json": "php", "Cargo.toml": "rust", "go.mod": "go",
+    "pom.xml": "generic-project", "index.html": "static-web", ".git": "generic-project",
+}
+_IMAGE_VIDEO = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".heic", ".tif", ".tiff",
+    ".mp4", ".mov", ".mkv", ".webm",
+}
+_SENSITIVE_EXTENSIONS = (".pem", ".key", ".p12", ".pfx", ".kdbx")
+_SENSITIVE_WORDS = (
+    "recovery-codes", "recovery_codes", "id_rsa", "id_ed25519", "private_key",
+    "private-key", "wallet", "seed-phrase",
+)
+_SCREENSHOTS = ("screenshot", "captura", "screen_shot", "snip")
+_SCAN_EXCLUDED = _PROTECTED | {"node_modules"}
+
+
 class FileOrganizerError(ValueError):
     """An organizer operation could not proceed safely."""
+
+
+@dataclass(frozen=True)
+class DetectedProfile:
+    profile: str
+    confidence: float
+    reasons: tuple[str, ...]
+    detected_stack: str | None
+    git_repos_count: int
+    synced_cloud_hint: bool
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "reasons": list(self.reasons)}
+
+
+@dataclass(frozen=True)
+class AuditReport:
+    source_dir: str
+    detected_profile: DetectedProfile
+    max_depth: int
+    total_files: int
+    total_directories: int
+    total_size_bytes: int
+    top_directories: list[dict]
+    top_files: list[dict]
+    empty_directories: list[str]
+    zero_byte_files: list[str]
+    duplicate_groups: list[dict]
+    git_repositories: list[dict]
+    sensitive_files: list[str]
+    installers_or_large_files: list[dict]
+    recommendations: list[str]
+
+    def to_dict(self) -> dict:
+        return {**asdict(self), "detected_profile": self.detected_profile.to_dict()}
 
 
 @dataclass(frozen=True)
@@ -61,12 +116,20 @@ class OrganizationPlan:
     source_dir: str
     target_root: str
     operations: tuple[OrganizationOperation, ...]
+    profile: str = "inbox"
+    detected_profile: DetectedProfile | None = None
+    skipped_sensitive: tuple[str, ...] = ()
+    warnings: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         return {
             "source_dir": self.source_dir,
             "target_root": self.target_root,
             "operations": [asdict(operation) for operation in self.operations],
+            "profile": self.profile,
+            "detected_profile": self.detected_profile.to_dict() if self.detected_profile else None,
+            "skipped_sensitive": list(self.skipped_sensitive),
+            "warnings": list(self.warnings),
         }
 
     def to_json(self) -> str:
@@ -81,10 +144,13 @@ class OrganizationPlan:
                 ascii(str(Path(operation.destination).relative_to(self.target_root))),
             ))
         widths = [max(map(len, column)) for column in zip(*rows)]
-        return "\n".join(
+        table = "\n".join(
             " | ".join(value.ljust(width) for value, width in zip(row, widths)).rstrip()
             for row in rows
         )
+        notices = [f"Perfil: {self.profile}", *self.warnings]
+        notices.extend(f"Sensible omitido: {name!r}" for name in self.skipped_sensitive)
+        return "\n".join([table, *notices])
 
 
 def _filesystem_errors(function):
@@ -208,7 +274,7 @@ def _safe_filename(name: str) -> str:
     return f"{stem}.{suffix}" if suffix else stem
 
 
-def _load_config(path: Path) -> tuple[int, str, bool, dict, dict]:
+def _load_config(path: Path) -> tuple:
     try:
         with _safe_path(path).open("rb") as stream:
             data = tomllib.load(stream)
@@ -219,7 +285,7 @@ def _load_config(path: Path) -> tuple[int, str, bool, dict, dict]:
     normalize = data.get("normalize_filenames")
     rules = data.get("categories")
     if (
-        data.get("version") != "1.0"
+        data.get("version") not in {"1.0", "1.1"}
         or type(maximum) is not int or maximum < 1
         or not isinstance(quarantine, str)
         or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", quarantine)
@@ -246,7 +312,268 @@ def _load_config(path: Path) -> tuple[int, str, bool, dict, dict]:
                 raise FileOrganizerError(f"Regla inválida para {category}.{key}")
             for term in terms:
                 mapping.setdefault(term.casefold(), category)
-    return maximum, quarantine, normalize, extensions, keywords
+    sensitive = data.get("sensitive", {})
+    profiles = data.get("profiles", {})
+    if not isinstance(sensitive, dict) or not isinstance(profiles, dict):
+        raise FileOrganizerError("Invalid sensitive/profile configuration")
+
+    def terms(section, key, default, *, suffix=False):
+        values = section.get(key, list(default))
+        if not isinstance(values, list) or any(
+            not isinstance(value, str) or not value.strip()
+            or (suffix and not re.fullmatch(r"\.[a-zA-Z0-9]+", value))
+            for value in values
+        ):
+            raise FileOrganizerError(f"Invalid configuration: {key}")
+        return tuple(value.casefold() for value in values)
+
+    # Mandatory baseline protection also applies to legacy v1.0 configs.
+    sensitive_extensions = set(_SENSITIVE_EXTENSIONS) | set(
+        terms(sensitive, "extensions", _SENSITIVE_EXTENSIONS, suffix=True)
+    )
+    sensitive_words = set(_SENSITIVE_WORDS) | set(
+        terms(sensitive, "filename_keywords", _SENSITIVE_WORDS)
+    )
+    screenshots = terms(profiles, "screenshot_keywords", _SCREENSHOTS)
+    date_format = profiles.get("media_date_format", "%Y/%Y-%m")
+    top_n = profiles.get("audit_top_n", 10)
+    large_mb = profiles.get("large_file_mb", 100)
+    if (date_format != "%Y/%Y-%m" or type(top_n) is not int or top_n < 1
+            or type(large_mb) is not int or large_mb < 1):
+        raise FileOrganizerError("Invalid profile configuration")
+    return (maximum, quarantine, normalize, extensions, keywords,
+            sensitive_extensions, sensitive_words, screenshots, top_n, large_mb)
+
+
+def _sensitive(name: str, extensions=_SENSITIVE_EXTENSIONS, words=_SENSITIVE_WORDS) -> bool:
+    lowered = name.casefold()
+    return any(lowered.endswith(ext) for ext in extensions) or any(word in lowered for word in words)
+
+
+def _cloud_hint(path: Path) -> bool:
+    return any(part.casefold() in {"onedrive", "dropbox", "icloud", "google drive"}
+               for part in path.parts)
+
+
+def _entries(path: Path) -> list[tuple[Path, os.stat_result]]:
+    _safe_path(path)
+    with os.scandir(path) as entries:
+        result = []
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if _is_link(info):
+                if entry.name.casefold() in {name.casefold() for name in _MARKERS}:
+                    raise FileOrganizerError("Linked project marker is unsafe")
+                continue
+            result.append((Path(entry.path), info))
+    return sorted(result, key=lambda pair: (pair[0].name.casefold(), pair[0].name))
+
+
+def _scan(root: Path, max_depth: int):
+    """Yield each inspected directory and its immediate entries, never following links."""
+    if type(max_depth) is not int or max_depth < 1:
+        raise FileOrganizerError("max_depth must be a positive integer")
+    pending = [(root, 0)]
+    while pending:
+        directory, depth = pending.pop()
+        entries = _entries(directory)
+        yield directory, depth, entries
+        if depth < max_depth:
+            pending.extend(
+                (path, depth + 1) for path, info in reversed(entries)
+                if stat.S_ISDIR(info.st_mode) and path.name.casefold() not in _SCAN_EXCLUDED
+            )
+
+
+def _git_marker(entries):
+    return next((path for path, info in entries if path.name.casefold() == ".git"
+                 and (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))), None)
+
+
+def _profile(root: Path, direct, repos: list[Path]) -> DetectedProfile:
+    names = {path.name.casefold() for path, info in direct if stat.S_ISREG(info.st_mode)
+             or (path.name.casefold() == ".git" and stat.S_ISDIR(info.st_mode))}
+    files = [path for path, info in direct if stat.S_ISREG(info.st_mode)]
+    directories = [path for path, info in direct if stat.S_ISDIR(info.st_mode)
+                   and path.name.casefold() not in _SCAN_EXCLUDED]
+    markers = [(marker, stack) for marker, stack in _MARKERS.items()
+               if marker.casefold() in names]
+    if markers:
+        profile, confidence, reasons, stack = (
+            "project", 1.0, tuple(marker for marker, _ in markers), markers[0][1]
+        )
+    elif repos or (directories and len(directories) > len(files)):
+        profile, confidence, reasons, stack = (
+            "workspace", 0.95 if repos else 0.75,
+            ("Nested Git repositories" if repos else "Mostly subdirectories",), None
+        )
+    elif files and sum(path.suffix.casefold() in _IMAGE_VIDEO for path in files) / len(files) >= 0.7:
+        profile, confidence, reasons, stack = ("media", 0.95, ("At least 70% images/videos",), None)
+    else:
+        profile, confidence, reasons, stack = ("inbox", 0.7, ("Mixed loose files",), None)
+    return DetectedProfile(profile, confidence, reasons, stack, len(repos), _cloud_hint(root))
+
+
+@_filesystem_errors
+def detect_directory_profile(source_dir: str | Path, max_depth: int = 3) -> DetectedProfile:
+    root = _directory(source_dir)
+    repos = []
+    direct = []
+    for directory, depth, entries in _scan(root, max_depth):
+        if depth == 0:
+            direct = entries
+        elif _git_marker(entries) is not None:
+            repos.append(directory)
+    return _profile(root, direct, repos)
+
+
+def _git_details(directory: Path, marker: Path, root: Path) -> dict:
+    cloud = _cloud_hint(directory)
+    result = {"path": directory.relative_to(root).as_posix(), "has_git": True,
+              "branch": None, "changes_count": None, "synced_cloud_hint": cloud}
+    # Do not follow gitfiles to metadata outside the audited tree.
+    if not marker.is_dir() or _is_link(marker.lstat()):
+        return result
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    command = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
+               "--git-dir", str(marker), "--work-tree", str(directory)]
+    try:
+        branch = subprocess.run(
+            [*command, "branch", "--show-current"], cwd=directory, env=env,
+            shell=False, timeout=3, capture_output=True, text=True, errors="replace", check=True,
+        )
+        result["branch"] = branch.stdout.strip() or "(detached)"
+        settings = subprocess.run(
+            [*command, "config", "--list", "--name-only"], cwd=directory, env=env,
+            shell=False, timeout=3, capture_output=True, text=True, errors="replace", check=True,
+        )
+        # Status can execute configured clean/process filters. Skip it for such repos
+        # instead of invoking arbitrary programs as part of a read-only audit.
+        if any(key.casefold().startswith(("filter.", "core.attributesfile", "include."))
+               for key in settings.stdout.splitlines()):
+            return result
+        status = subprocess.run(
+            [*command, "status", "--porcelain=v1", "--untracked-files=normal",
+             "--ignore-submodules=all", "--no-renames"], cwd=directory, env=env,
+            shell=False, timeout=3, capture_output=True, text=True, errors="replace", check=True,
+        )
+        result["changes_count"] = len(status.stdout.splitlines())
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return result
+
+
+@_filesystem_errors
+def audit_directory(
+    source_dir: str | Path, config_path: str | Path = DEFAULT_ORGANIZE_CONFIG,
+    *, max_depth: int = 3,
+) -> AuditReport:
+    """Inventory bounded directory levels; hash only non-sensitive direct size matches."""
+    root = _directory(source_dir)
+    (_, _, _, extensions, _, sensitive_ext, sensitive_words, _, top_n, large_mb) = _load_config(Path(config_path))
+    files, directories, empty, zero, sensitive, large, repos = [], [], [], [], [], [], []
+    sizes = {}
+    direct_sizes = {}
+    direct = []
+    total_bytes = 0
+    for directory, depth, entries in _scan(root, max_depth):
+        if depth == 0:
+            direct = entries
+        else:
+            relative = directory.relative_to(root).as_posix()
+            directories.append(relative)
+            # An excluded or linked child does not make a directory physically empty.
+            with os.scandir(directory) as children:
+                if next(children, None) is None:
+                    empty.append(relative)
+            marker = _git_marker(entries)
+            if marker is not None:
+                repos.append(_git_details(directory, marker, root))
+        if depth >= max_depth:
+            continue
+        for path, info in entries:
+            if not stat.S_ISREG(info.st_mode) or path.name.casefold() in _SCAN_EXCLUDED:
+                continue
+            relative = path.relative_to(root).as_posix()
+            size = info.st_size
+            files.append({"path": relative, "size_bytes": size})
+            total_bytes += size
+            if depth > 0:
+                first = path.relative_to(root).parts[0]
+                sizes[first] = sizes.get(first, 0) + size
+            if size == 0:
+                zero.append(relative)
+            if _sensitive(path.name, sensitive_ext, sensitive_words):
+                sensitive.append(relative)
+            elif depth == 0:
+                direct_sizes.setdefault(size, []).append(path)
+            if extensions.get(path.suffix.casefold()) == "installers" or size > large_mb * 1024**2:
+                large.append({"path": relative, "size_bytes": size})
+        if depth == 0:
+            for path, info in entries:
+                if stat.S_ISDIR(info.st_mode) and path.name.casefold() not in _SCAN_EXCLUDED:
+                    sizes.setdefault(path.name, 0)
+
+    duplicates = []
+    for size, paths in direct_sizes.items():
+        if len(paths) < 2:
+            continue
+        groups = {}
+        for path in paths:
+            digest, actual_size = _fingerprint(_safe_path(path))
+            if actual_size != size:
+                raise FileOrganizerError("File size changed during audit")
+            groups.setdefault(digest, []).append(path.name)
+        duplicates.extend({"sha256": digest, "size_bytes": size, "paths": names}
+                          for digest, names in groups.items() if len(names) > 1)
+    profile = _profile(root, direct, [root / repo["path"] for repo in repos])
+    recommendations = ["Use a preview before moving files; audit data is depth-limited."]
+    if profile.profile == "project":
+        recommendations.append("Project detected: preserve its structure.")
+    if any(repo["synced_cloud_hint"] for repo in repos) or (
+        profile.synced_cloud_hint and _git_marker(direct) is not None
+    ):
+        recommendations.append("Git repository in synced cloud folder; consider a local non-synced clone.")
+    if duplicates:
+        recommendations.append("Review duplicate SHA-256 groups before quarantining.")
+    if empty or zero:
+        recommendations.append("Review empty folders and zero-byte files before any cleanup.")
+    if sensitive:
+        recommendations.append("Keep sensitive filenames protected; their contents were not hashed.")
+    if large:
+        recommendations.append("Review installers and large files for storage needs.")
+
+    def top(items):
+        return sorted(items, key=lambda item: (-item["size_bytes"], item["path"]))[:top_n]
+
+    return AuditReport(
+        str(root), profile, max_depth, len(files), len(directories), total_bytes,
+        top([{"path": name, "size_bytes": size} for name, size in sizes.items()]),
+        top(files), empty, zero, duplicates, repos, sensitive, large, recommendations,
+    )
+
+
+def format_audit_report(report: AuditReport) -> str:
+    data = report.to_dict()
+    lines = [
+        "Audit (read-only)",
+        f"Source: {report.source_dir!r}",
+        f"Profile: {report.detected_profile.profile} (confidence {report.detected_profile.confidence:.0%})",
+        f"Depth: {report.max_depth} | Files: {report.total_files} | "
+        f"Folders: {report.total_directories} | Bytes: {report.total_size_bytes}",
+    ]
+    for key in ("detected_profile", "top_directories", "top_files", "empty_directories",
+                "zero_byte_files", "duplicate_groups", "git_repositories", "sensitive_files",
+                "installers_or_large_files", "recommendations"):
+        lines.append(f"\n{key.replace('_', ' ').capitalize()}:")
+        values = data[key]
+        if isinstance(values, dict):
+            values = [values]
+        lines.extend(f"  - {json.dumps(value, ensure_ascii=True)}" for value in values)
+        if not values:
+            lines.append("  (none)")
+    return "\n".join(lines)
 
 
 def _destination_slot(
@@ -279,14 +606,31 @@ def plan_organization(
     source_dir: str | Path,
     target_root: str | Path,
     config_path: str | Path = DEFAULT_ORGANIZE_CONFIG,
+    *, profile: str = "auto",
 ) -> OrganizationPlan:
     """Read direct files and propose a deterministic batch without writing."""
     source = _directory(source_dir)
     target = _directory(target_root)
-    limit, quarantine, normalize, extensions, keywords = _load_config(Path(config_path))
+    if profile not in _PROFILES:
+        raise FileOrganizerError("Invalid organization profile")
+    (limit, quarantine, normalize, extensions, keywords,
+     sensitive_ext, sensitive_words, screenshots, _, _) = _load_config(Path(config_path))
+    detected = detect_directory_profile(source)
+    resolved = detected.profile if profile == "auto" else profile
+    warnings = ()
+    if resolved == "project":
+        warnings = ("Project protected: no moves. Use --audit or explicitly --profile inbox.",)
+    skipped_sensitive = []
     operations = []
     claimed: dict[Path, str] = {}
     for entry in sorted(source.iterdir(), key=lambda path: (path.name.casefold(), path.name)):
+        if _sensitive(entry.name, sensitive_ext, sensitive_words):
+            info = entry.lstat()
+            if stat.S_ISREG(info.st_mode) and not _is_link(info):
+                skipped_sensitive.append(entry.name)
+                continue
+        if resolved == "project":
+            continue
         if (
             entry.name.startswith(".") or entry.name.casefold() in _TEMP_NAMES
             or entry.suffix.casefold() in _TEMP_SUFFIXES
@@ -299,6 +643,8 @@ def plan_organization(
             getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN
         ):
             continue
+        if len(operations) >= limit:
+            continue
         entry = _safe_path(entry)
         category = next(
             (group for word, group in keywords.items() if word in entry.name.casefold()),
@@ -306,6 +652,11 @@ def plan_organization(
         )
         name = _safe_filename(entry.name) if normalize else entry.name
         directory = _destination(target / category, target)
+        if resolved == "media" and entry.suffix.casefold() in _IMAGE_VIDEO:
+            category = "images" if entry.suffix.casefold() not in {".mp4", ".mov", ".mkv", ".webm"} else "media"
+            date = datetime.fromtimestamp(info.st_mtime).strftime("%Y/%Y-%m")
+            base = target / "screenshots" if any(word in entry.name.casefold() for word in screenshots) else target
+            directory = _destination(base / date, target)
         if entry == directory / name or entry.parent == target / quarantine:
             continue
         digest, size = _fingerprint(entry)
@@ -321,9 +672,10 @@ def plan_organization(
         operations.append(
             OrganizationOperation(str(entry), str(destination), digest, size, action, category)
         )
-        if len(operations) == limit:
-            break
-    return OrganizationPlan(str(source), str(target), tuple(operations))
+    return OrganizationPlan(
+        str(source), str(target), tuple(operations), resolved, detected,
+        tuple(skipped_sensitive), warnings,
+    )
 
 
 def review_plan_interactively(
@@ -408,16 +760,26 @@ def _operation_paths(
 ) -> tuple[Path, Path]:
     source = _safe_path(operation.source)
     destination = _destination(operation.destination, target_root)
+    parent_parts = destination.parent.relative_to(target_root).parts
+    date_parts = parent_parts[1:] if parent_parts[:1] == ("screenshots",) else parent_parts
+    dated = (
+        len(date_parts) == 2 and re.fullmatch(r"[0-9]{4}", date_parts[0])
+        and re.fullmatch(re.escape(date_parts[0]) + r"-(0[1-9]|1[0-2])", date_parts[1])
+        and operation.category in {"images", "media"}
+        and source.suffix.casefold() in _IMAGE_VIDEO
+    )
+    ordinary = len(parent_parts) == 1 and (
+        (operation.action == "move" and parent_parts[0] == operation.category)
+        or (operation.action == "quarantine" and parent_parts[0] not in _CATEGORIES)
+    )
     if (
         not Path(operation.source).is_absolute()
         or not Path(operation.destination).is_absolute()
         or source.parent != source_dir
-        or destination.parent.parent != target_root
+        or not (ordinary or (operation.action == "move" and dated))
         or source == destination
         or operation.category not in _CATEGORIES
         or operation.action not in {"move", "quarantine"}
-        or (operation.action == "move" and destination.parent.name != operation.category)
-        or (operation.action == "quarantine" and destination.parent.name in _CATEGORIES)
         or not isinstance(operation.sha256, str) or not _DIGEST.fullmatch(operation.sha256)
         or type(operation.size_bytes) is not int or operation.size_bytes < 0
     ):
@@ -488,8 +850,16 @@ def apply_organization_plan(
     plan: OrganizationPlan, manifests_dir: str | Path = DEFAULT_MANIFESTS_DIR
 ) -> dict:
     """Execute approved moves with a durable intent record for each operation."""
+    context = {
+        "profile": plan.profile,
+        "detected_profile": plan.detected_profile.to_dict() if plan.detected_profile else None,
+        "skipped_sensitive": list(plan.skipped_sensitive),
+        "warnings": list(plan.warnings),
+    }
     if not plan.operations:
-        return {"batch_id": None, "status": "empty", "operations": []}
+        return {"batch_id": None, "status": "empty", "operations": [], **context}
+    if plan.profile == "project" or any(_sensitive(Path(op.source).name) for op in plan.operations):
+        raise FileOrganizerError("Protected project or sensitive file in plan")
     source = _directory(plan.source_dir)
     target = _directory(plan.target_root)
     manifests = _directory(manifests_dir, private=True, create=True)
@@ -530,13 +900,13 @@ def apply_organization_plan(
             except (OSError, FileOrganizerError) as error:
                 data["status"] = "apply_partial"
                 _write_manifest(path, data)
-                return {**data, "manifest": str(path), "error": str(error)}
+                return {**data, **context, "manifest": str(path), "error": str(error)}
             data["operations"].append(record)
             del data["pending_operation"]
             _write_manifest(path, data)
         data["status"] = "applied"
         _write_manifest(path, data)
-        return {**data, "manifest": str(path)}
+        return {**data, **context, "manifest": str(path)}
 
 
 def _read_manifest(path: Path) -> dict:

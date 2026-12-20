@@ -6,6 +6,9 @@ import errno
 import hashlib
 import io
 import json
+import os
+import subprocess
+from datetime import datetime
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,6 +16,9 @@ from unittest.mock import patch
 
 from ai_workspace import (
     FileOrganizerError,
+    audit_directory,
+    detect_directory_profile,
+    format_audit_report,
     apply_organization_plan,
     plan_organization,
     review_plan_interactively,
@@ -346,3 +352,183 @@ class FileOrganizerTests(unittest.TestCase):
         self.assertIn("[S]í / [O]mitir / [C]ancelar", output.getvalue())
         self.assertFalse(first.exists())
         self.assertTrue(second.exists())
+
+    def test_new_categories_and_sensitive_files_never_hashed_or_moved(self):
+        categories = {"setup.MSI": "installers", "backup.sqlite3": "databases", "voice.OGG": "media"}
+        for name in categories:
+            self.write_file(self.source / name, name.encode())
+        names = ("identity.PEM", "recovery_codes.txt", "id_ed25519.pub", "wallet.json")
+        for name in names:
+            self.write_file(self.source / name)
+        from ai_workspace.file_organizer import _fingerprint
+        with patch("ai_workspace.file_organizer._fingerprint", wraps=_fingerprint) as fingerprint:
+            plan = self.plan()
+            self.assertEqual(set(names), set(plan.skipped_sensitive))
+            self.assertEqual(categories, {Path(op.source).name: op.category for op in plan.operations})
+            self.assertEqual(set(categories), {call.args[0].name for call in fingerprint.call_args_list})
+        self.assertIn("Sensible omitido", plan.to_table())
+        code, applied = self.cli("--apply")
+        self.assertEqual(0, code)
+        self.assertEqual(set(names), set(applied["skipped_sensitive"]))
+        self.assertTrue(all((self.source / name).exists() for name in names))
+
+    def test_detect_profiles_and_project_override(self):
+        self.write_file(self.source / "readme.txt")
+        self.assertEqual("inbox", detect_directory_profile(self.source).profile)
+        for name in ("one.jpg", "two.mp4", "three.png"):
+            self.write_file(self.source / name)
+        self.assertEqual("media", detect_directory_profile(self.source).profile)
+        (self.source / "nested" / ".git").mkdir(parents=True)
+        detected = detect_directory_profile(self.source)
+        self.assertEqual(("workspace", 1), (detected.profile, detected.git_repos_count))
+        self.write_file(self.source / "package.json", b"{}")
+        self.write_file(self.source / "main.js")
+        detected = detect_directory_profile(self.source)
+        self.assertEqual(("project", "node-web"), (detected.profile, detected.detected_stack))
+        plan = self.plan()
+        self.assertEqual((), plan.operations)
+        self.assertIn("--audit", plan.to_table())
+        code, applied = self.cli("--apply")
+        self.assertEqual((0, "empty"), (code, applied["status"]))
+        self.assertFalse(self.manifests.exists())
+        self.assertTrue((self.source / "main.js").exists())
+        self.assertTrue(plan_organization(self.source, self.target, profile="inbox").operations)
+        self.assertTrue((self.source / "nested" / ".git").is_dir())
+
+    def test_media_dates_screenshots_quarantine_and_undo_cli(self):
+        date = datetime(2024, 3, 15, 12).timestamp()
+        originals = {}
+        for name in ("Photo!.JPG", "Photo+.JPG", "Captura 01.PNG", "Video.MP4"):
+            path = self.write_file(self.source / name, b"same image" if name.startswith("Photo") else name.encode())
+            os.utime(path, (date, date))
+            originals[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+        code, preview = self.cli("--profile", "media")
+        self.assertEqual((0, "media"), (code, preview["profile"]))
+        destinations = {Path(op["destination"]).relative_to(self.target).as_posix()
+                        for op in preview["operations"]}
+        self.assertEqual({"2024/2024-03/photo.jpg", "quarantine/photo.jpg",
+                          "screenshots/2024/2024-03/captura_01.png", "2024/2024-03/video.mp4"}, destinations)
+        code, applied = self.cli("--profile", "media", "--apply")
+        self.assertEqual((0, "applied"), (code, applied["status"]))
+        code, undone = self.cli("--undo", "--batch-id", applied["batch_id"], include_paths=False)
+        self.assertEqual((0, "undone"), (code, undone["status"]))
+        for name, digest in originals.items():
+            self.assertEqual(digest, hashlib.sha256((self.source / name).read_bytes()).hexdigest())
+        for path in destinations:
+            self.assertFalse((self.target / path).exists())
+
+    def test_audit_inventory_git_cloud_duplicates_and_sensitive(self):
+        cloud = self.root / "OneDrive"
+        cloud.mkdir()
+        self.write_file(cloud / "one.txt", b"same")
+        self.write_file(cloud / "two.txt", b"same")
+        self.write_file(cloud / "different.txt", b"diff")
+        self.write_file(cloud / "wallet.json", b"same")
+        self.write_file(cloud / "zero.txt", b"")
+        self.write_file(cloud / "setup.exe", b"installer")
+        self.write_file(cloud / "heavy" / "big.bin", b"x" * 40)
+        self.write_file(cloud / "light" / "small.bin", b"x")
+        (cloud / "empty").mkdir()
+        (cloud / "repo" / ".git").mkdir(parents=True)
+        self.write_file(cloud / "repo" / ".git" / "excluded.bin", b"x" * 99)
+        from ai_workspace.file_organizer import _fingerprint
+        with (
+            patch("ai_workspace.file_organizer._fingerprint", wraps=_fingerprint) as fingerprint,
+            patch("ai_workspace.file_organizer.subprocess.run", side_effect=[
+                subprocess.CompletedProcess([], 0, "develob\n", ""),
+                subprocess.CompletedProcess([], 0, "core.repositoryformatversion\n", ""),
+                subprocess.CompletedProcess([], 0, " M a.txt\n?? b.txt\n", ""),
+            ]) as git,
+        ):
+            report = audit_directory(cloud)
+            self.assertNotIn("wallet.json", {call.args[0].name for call in fingerprint.call_args_list})
+            self.assertTrue(all(call.kwargs["shell"] is False for call in git.call_args_list))
+        self.assertEqual(8, report.total_files)
+        self.assertEqual(4, report.total_directories)
+        self.assertEqual(66, report.total_size_bytes)
+        self.assertEqual("heavy", report.top_directories[0]["path"])
+        self.assertEqual("heavy/big.bin", report.top_files[0]["path"])
+        self.assertIn("empty", report.empty_directories)
+        self.assertEqual(["zero.txt"], report.zero_byte_files)
+        self.assertEqual(["wallet.json"], report.sensitive_files)
+        self.assertEqual(["one.txt", "two.txt"], report.duplicate_groups[0]["paths"])
+        self.assertEqual(hashlib.sha256(b"same").hexdigest(), report.duplicate_groups[0]["sha256"])
+        self.assertEqual("develob", report.git_repositories[0]["branch"])
+        self.assertEqual(2, report.git_repositories[0]["changes_count"])
+        self.assertTrue(report.detected_profile.synced_cloud_hint)
+        self.assertTrue(any("cloud" in message for message in report.recommendations))
+        self.assertEqual("setup.exe", report.installers_or_large_files[0]["path"])
+        self.assertIn("read-only", format_audit_report(report))
+        self.assertFalse(self.manifests.exists())
+        with patch("ai_workspace.file_organizer.subprocess.run", side_effect=FileNotFoundError):
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = main(["organize", "--audit", "--source", str(cloud), "--json"])
+            result = json.loads(output.getvalue())
+        self.assertEqual((0, "audit"), (code, result["status"]))
+        self.assertIsNone(result["git_repositories"][0]["branch"])
+        self.assertEqual(report.total_size_bytes, result["total_size_bytes"])
+
+    def test_audit_depth_and_invalid_paths_flags(self):
+        self.write_file(self.source / "nested" / "deep" / "file.txt")
+        self.assertEqual(0, audit_directory(self.source, max_depth=1).total_files)
+        self.assertEqual(1, audit_directory(self.source, max_depth=3).total_files)
+        for bad in (self.root / "missing", self.source / ".." / "inbox", Path(self.root.anchor)):
+            with self.subTest(bad=bad), self.assertRaises(FileOrganizerError):
+                audit_directory(bad)
+        for name in (".git", ".venv", ".ai-workspace"):
+            directory = self.root / name
+            directory.mkdir()
+            with self.assertRaises(FileOrganizerError):
+                audit_directory(directory)
+        with self.assertRaises(FileOrganizerError):
+            audit_directory(self.source, max_depth=0)
+        for flag in ("--apply", "--interactive", "--undo"):
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                main(["organize", "--audit", flag, "--source", str(self.source)])
+        link = self.root / "link"
+        try:
+            link.symlink_to(self.source, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            return
+        with self.assertRaises(FileOrganizerError):
+            audit_directory(link)
+
+    def test_workspace_only_moves_direct_files_and_stack_markers(self):
+        for marker, stack in (("pyproject.toml", "python"), ("composer.json", "php"),
+                              ("Cargo.toml", "rust"), ("go.mod", "go"), ("index.html", "static-web"),
+                              ("pom.xml", "generic-project")):
+            with self.subTest(marker=marker):
+                path = self.write_file(self.source / marker)
+                self.assertEqual(stack, detect_directory_profile(self.source).detected_stack)
+                path.unlink()
+        deep = self.write_file(self.source / "app" / "main.py")
+        (self.source / "app" / ".git").mkdir()
+        loose = self.write_file(self.source / "report.pdf")
+        plan = self.plan()
+        self.assertEqual("workspace", plan.profile)
+        self.assertEqual([str(loose)], [op.source for op in plan.operations])
+        apply_organization_plan(plan, self.manifests)
+        self.assertTrue(deep.exists())
+        self.assertTrue((self.source / "app" / ".git").exists())
+
+    def test_audit_large_threshold_and_top_n_from_configuration(self):
+        config = self.root / "audit.toml"
+        config.write_text(DEFAULT_ORGANIZE_CONFIG.read_text(encoding="utf-8")
+                          .replace("large_file_mb = 100", "large_file_mb = 1")
+                          .replace("audit_top_n = 10", "audit_top_n = 1"), encoding="utf-8")
+        self.write_file(self.source / "big.bin", b"x" * (1024**2 + 1))
+        self.write_file(self.source / "small.bin", b"x")
+        report = audit_directory(self.source, config)
+        self.assertEqual(1, len(report.top_files))
+        self.assertEqual("big.bin", report.installers_or_large_files[0]["path"])
+
+    def test_audit_git_filters_are_not_executed(self):
+        (self.source / "repo" / ".git").mkdir(parents=True)
+        with patch("ai_workspace.file_organizer.subprocess.run", side_effect=[
+            subprocess.CompletedProcess([], 0, "develob\n", ""),
+            subprocess.CompletedProcess([], 0, "filter.custom.clean\n", ""),
+        ]) as git:
+            report = audit_directory(self.source)
+        self.assertEqual(2, git.call_count)
+        self.assertIsNone(report.git_repositories[0]["changes_count"])
