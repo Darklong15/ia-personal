@@ -16,6 +16,8 @@ from unittest.mock import patch
 
 from ai_workspace import (
     FileOrganizerError,
+    LocalLlmConfig, LocalLlmLimits, LocalLlmHttpResponse,
+    LocalLlmExecutionError, LocalLlmTransportError,
     advise_project,
     audit_directory,
     detect_directory_profile,
@@ -27,6 +29,28 @@ from ai_workspace import (
 )
 from ai_workspace.cli import main
 from ai_workspace.file_organizer import DEFAULT_ORGANIZE_CONFIG, _write_manifest
+
+
+class FakeLocalLlmTransport:
+    def __init__(self, content=None, error=None):
+        self.content = content
+        self.error = error
+        self.requests = []
+
+    def send(self, request, **kwargs):
+        self.requests.append(request)
+        if self.error:
+            raise self.error
+        return LocalLlmHttpResponse(200, {}, json.dumps({
+            "choices": [{"message": {"content": self.content}}],
+        }).encode("utf-8"))
+
+    @classmethod
+    def assignments(cls, *assignments, fenced=False):
+        content = json.dumps({"assignments": [
+            {"source": source, "folder": folder, "reason": "test"} for source, folder in assignments
+        ]})
+        return cls("```json\n" + content + "\n```" if fenced else content)
 
 
 class FileOrganizerTests(unittest.TestCase):
@@ -649,3 +673,154 @@ class FileOrganizerTests(unittest.TestCase):
             report = audit_directory(self.source)
         self.assertEqual(2, git.call_count)
         self.assertIsNone(report.git_repositories[0]["changes_count"])
+
+
+    def test_smart_cli_grouping_collision_quarantine_and_verified_undo(self):
+        originals = {
+            "Report!.pdf": b"new report", "Report+.pdf": b"new report",
+            "Other.pdf": b"existing report", "Notes.txt": b"notes",
+        }
+        for name, content in originals.items():
+            self.write_file(self.source / name, content)
+        self.write_file(self.target / "documents/work/other.pdf", b"existing report")
+        self.write_file(self.target / "documents/work/report.pdf", b"different")
+        fake = FakeLocalLlmTransport.assignments(
+            *((name, "work") for name in originals), fenced=True)
+        with patch("ai_workspace.file_organizer.LoopbackHttpTransport", return_value=fake):
+            code, preview = self.cli("--smart", "--model", "qwen2.5:7b")
+            self.assertEqual(0, code)
+            self.assertTrue(preview["smart_used"])
+            self.assertEqual("qwen2.5:7b", preview["smart_model"])
+            self.assertEqual("qwen2.5:7b", json.loads(fake.requests[0].body)["model"])
+            code, applied = self.cli("--smart", "--apply")
+        self.assertEqual((0, "applied"), (code, applied["status"]))
+        destinations = {Path(op["source"]).name: Path(op["destination"]).relative_to(self.target).as_posix()
+                        for op in applied["operations"]}
+        self.assertEqual("documents/work/report_2.pdf", destinations["Report!.pdf"])
+        self.assertTrue(destinations["Report+.pdf"].startswith("quarantine/"))
+        self.assertEqual("quarantine/other.pdf", destinations["Other.pdf"])
+        self.assertEqual("documents/work/notes.txt", destinations["Notes.txt"])
+        code, undone = self.cli("--undo", "--batch-id", applied["batch_id"], include_paths=False)
+        self.assertEqual((0, "undone"), (code, undone["status"]))
+        for op in undone["restored"]:
+            original = Path(op["source"])
+            self.assertEqual(originals[original.name], original.read_bytes())
+            self.assertEqual(op["sha256"], hashlib.sha256(original.read_bytes()).hexdigest())
+
+    def test_smart_rejects_adversarial_folders_and_unknown_sources(self):
+        folders = ("../outside", r"C:\Windows", "/outside", ".git", ".ai-workspace",
+                   ".venv", "quarantine", "one/two/three", "x" * 41, "CON", "src")
+        assignments = []
+        for index, folder in enumerate(folders):
+            name = f"file{index}.pdf"
+            self.write_file(self.source / name)
+            assignments.append((name, folder))
+        self.write_file(self.source / "github-recovery-codes.txt")
+        deterministic = self.plan()
+        fake = FakeLocalLlmTransport.assignments(*assignments,
+            ("github-recovery-codes.txt", "stolen"), ("invented.txt", "stolen"))
+        smart = plan_organization(self.source, self.target, smart=True, transport=fake)
+        self.assertEqual(deterministic.operations, smart.operations)
+        self.assertTrue(smart.smart_fallback)
+        self.assertFalse(smart.smart_used)
+
+    def test_smart_payload_is_metadata_only_for_grouping_and_audit(self):
+        self.write_file(self.source / "Report.pdf", b"PRIVATE_CONTENT_DO_NOT_SEND")
+        self.write_file(self.source / "github-recovery-codes.txt", b"PRIVATE_CONTENT_DO_NOT_SEND")
+        self.write_file(self.source / "credential.key", b"PRIVATE_CONTENT_DO_NOT_SEND")
+        self.write_file(self.source / "hidden" / "secret.key", b"PRIVATE_CONTENT_DO_NOT_SEND")
+        (self.target / "documents" / "wallet").mkdir(parents=True)
+        (self.target / "documents" / "work").mkdir()
+        fake = FakeLocalLlmTransport.assignments(("Report.pdf", "work"))
+        plan = plan_organization(self.source, self.target, smart=True, transport=fake)
+        self.assertTrue(plan.smart_used)
+        advice = FakeLocalLlmTransport(json.dumps({
+            "summary": "Review documents", "suggested_structure": ["documents/work"],
+            "priority_actions": ["Preserve sensitive files"],
+        }))
+        report = audit_directory(self.source, smart=True, transport=advice)
+        self.assertFalse(report.smart_advice.fallback_applied)
+        for request in fake.requests + advice.requests:
+            self.assertEqual("http://127.0.0.1:11434/v1/chat/completions", request.url)
+            self.assertEqual({"Content-Type": "application/json"}, request.headers)
+            payload = json.loads(request.body)
+            data = payload["messages"][1]["content"]
+            for private in (str(self.root), self.root.as_posix(), "PRIVATE_CONTENT_DO_NOT_SEND",
+                            "github-recovery-codes.txt", "credential.key", "secret.key", "wallet"):
+                self.assertNotIn(private, data)
+            self.assertIn("Report.pdf", data)
+        self.assertEqual(["documents/work"], json.loads(json.loads(fake.requests[0].body)["messages"][1]["content"])["existing_subfolders"])
+
+    def test_smart_transport_and_invalid_json_fallback(self):
+        self.write_file(self.source / "report.pdf")
+        original = self.plan()
+        for fake in (FakeLocalLlmTransport(error=LocalLlmTransportError("timeout", retryable=True)),
+                     FakeLocalLlmTransport("not-json")):
+            with self.subTest(fake=fake):
+                smart = plan_organization(self.source, self.target, smart=True, transport=fake)
+                self.assertEqual(original.operations, smart.operations)
+                self.assertTrue(smart.smart_fallback)
+                self.assertTrue(smart.smart_reason)
+                audit = audit_directory(self.source, smart=True, transport=fake)
+                self.assertTrue(audit.smart_advice.fallback_applied)
+                self.assertTrue(audit.smart_advice.fallback_reason)
+                self.assertIn("Smart audit advice", format_audit_report(audit))
+
+    def test_smart_cli_audit_json_valid_and_fallback(self):
+        self.write_file(self.source / "report.pdf")
+        content = json.dumps({"summary": "Organize reports", "suggested_structure": ["documents"],
+                              "priority_actions": ["Review duplicates"]})
+        for fake, fallback in ((FakeLocalLlmTransport(content), False),
+                               (FakeLocalLlmTransport("bad"), True)):
+            with patch("ai_workspace.file_organizer.LoopbackHttpTransport", return_value=fake):
+                code, result = self.cli("--audit", "--smart")
+            self.assertEqual((0, "audit"), (code, result["status"]))
+            self.assertEqual(fallback, result["smart_advice"]["fallback_applied"])
+            self.assertFalse(self.manifests.exists())
+
+    def test_smart_project_no_call_without_opt_in_and_safe_noise(self):
+        self.write_file(self.source / "package.json", b"{}")
+        self.write_file(self.source / "main.ts", b"source code")
+        original = self.write_file(self.source / "report.pdf")
+        fake = FakeLocalLlmTransport.assignments(("report.pdf", "manuals"), ("main.ts", "stolen"))
+        plan = plan_organization(self.source, self.target, smart=True, transport=fake)
+        self.assertFalse(plan.operations)
+        self.assertFalse(fake.requests)
+        plan = plan_organization(self.source, self.target, smart=True,
+                                 clean_project_noise=True, transport=fake)
+        self.assertEqual(1, len(plan.operations))
+        self.assertEqual(self.target / "docs/references/manuals/report.pdf",
+                         Path(plan.operations[0].destination))
+        applied = apply_organization_plan(plan, self.manifests)
+        self.assertEqual("applied", applied["status"])
+        self.assertEqual("undone", undo_organization_batch(self.manifests)["status"])
+        self.assertTrue(original.exists())
+        self.assertTrue((self.source / "main.ts").exists())
+
+    def test_smart_rejects_undo_and_non_loopback(self):
+        code, result = self.cli("--smart", "--undo", include_paths=False)
+        self.assertEqual((1, "error"), (code, result["status"]))
+        for host in ("example.com", "192.168.1.1", "127.0.0.2"):
+            with self.assertRaises(LocalLlmExecutionError):
+                LocalLlmConfig("1.0", host, 11434, "llama3.2", self.root, LocalLlmLimits())
+        config = self.root / "bad.toml"
+        config.write_text((DEFAULT_ORGANIZE_CONFIG.parent / "local_llm.toml").read_text(encoding="utf-8")
+                          .replace("127.0.0.1", "example.com"), encoding="utf-8")
+        self.write_file(self.source / "paper.pdf")
+        fake = FakeLocalLlmTransport.assignments(("paper.pdf", "work"))
+        plan = plan_organization(self.source, self.target, smart=True, local_llm_config=config, transport=fake)
+        self.assertTrue(plan.smart_fallback)
+        self.assertFalse(fake.requests)
+
+    def test_smart_interactive_and_request_limit(self):
+        for index in range(61):
+            self.write_file(self.source / f"record{index:02}.pdf", str(index).encode())
+        fake = FakeLocalLlmTransport.assignments(("record00.pdf", "work"), ("record60.pdf", "work"))
+        with patch("ai_workspace.file_organizer.LoopbackHttpTransport", return_value=fake):
+            with patch("builtins.input", side_effect=["A"]), contextlib.redirect_stderr(io.StringIO()):
+                code, result = self.cli("--smart", "--interactive")
+        self.assertEqual((0, "applied"), (code, result["status"]))
+        payload = json.loads(json.loads(fake.requests[0].body)["messages"][1]["content"])
+        self.assertEqual(60, len(payload["files"]))
+        self.assertTrue((self.target / "documents/work/record00.pdf").exists())
+        self.assertTrue((self.target / "documents/record60.pdf").exists())
