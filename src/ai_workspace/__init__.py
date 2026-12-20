@@ -118,6 +118,11 @@ from .skill_registry import (
     SkillValidationIssue,
 )
 from .file_organizer import (
+    AuditReport,
+    DetectedProfile,
+    audit_directory,
+    detect_directory_profile,
+    format_audit_report,
     FileOrganizerError,
     OrganizationOperation,
     OrganizationPlan,
@@ -246,6 +251,11 @@ __all__ = [
     "SkillRegistry",
     "SkillRegistryError",
     "SkillValidationIssue",
+    "AuditReport",
+    "DetectedProfile",
+    "audit_directory",
+    "detect_directory_profile",
+    "format_audit_report",
     "FileOrganizerError",
     "OrganizationOperation",
     "OrganizationPlan",

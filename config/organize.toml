@@ -1,4 +1,4 @@
-version = "1.0"
+version = "1.1"
 max_files_per_batch = 500
 quarantine_folder = "quarantine"
 normalize_filenames = true
@@ -19,10 +19,26 @@ extensions = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".heic", ".tif",
 extensions = [".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz"]
 
 [categories.media]
-extensions = [".mp3", ".wav", ".flac", ".m4a", ".mp4", ".mov", ".mkv", ".webm"]
+extensions = [".mp3", ".wav", ".flac", ".m4a", ".mp4", ".mov", ".mkv", ".webm", ".ogg"]
 
 [categories.code]
 extensions = [".py", ".js", ".ts", ".html", ".css", ".sh", ".ps1", ".json", ".toml", ".yaml", ".yml"]
 
 [categories.other]
 extensions = []
+
+[categories.installers]
+extensions = [".exe", ".msi", ".msix", ".iso", ".dmg", ".deb", ".rpm", ".pkg", ".appimage"]
+
+[categories.databases]
+extensions = [".sql", ".db", ".sqlite", ".sqlite3", ".dbml"]
+
+[sensitive]
+extensions = [".pem", ".key", ".p12", ".pfx", ".kdbx"]
+filename_keywords = ["recovery-codes", "recovery_codes", "id_rsa", "id_ed25519", "private_key", "private-key", "wallet", "seed-phrase"]
+
+[profiles]
+media_date_format = "%Y/%Y-%m"
+screenshot_keywords = ["screenshot", "captura", "screen_shot", "snip"]
+audit_top_n = 10
+large_file_mb = 100

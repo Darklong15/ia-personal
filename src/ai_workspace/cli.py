@@ -57,6 +57,8 @@ from .file_organizer import (
     DEFAULT_ORGANIZE_CONFIG,
     FileOrganizerError,
     apply_organization_plan,
+    audit_directory,
+    format_audit_report,
     plan_organization,
     review_plan_interactively,
     undo_organization_batch,
@@ -421,7 +423,10 @@ def build_parser() -> argparse.ArgumentParser:
     organize.add_argument("--manifests-dir", type=Path, default=DEFAULT_MANIFESTS_DIR)
     organize.add_argument("--batch-id", help="identificador del lote para --undo")
     organize.add_argument("--json", action="store_true", help="emite el resultado como JSON")
+    organize.add_argument("--profile", choices=("auto", "inbox", "media", "workspace", "project"), default="auto")
+    organize.add_argument("--max-depth", type=int, default=3, help="positive audit depth")
     organize_mode = organize.add_mutually_exclusive_group()
+    organize_mode.add_argument("--audit", action="store_true", help="read-only directory audit")
     organize_mode.add_argument("--dry-run", action="store_true", help="muestra el plan sin escribir")
     organize_mode.add_argument("--apply", action="store_true", help="aplica sin pedir confirmación")
     organize_mode.add_argument("--interactive", action="store_true", help="revisa el plan antes de aplicar")
@@ -1570,8 +1575,14 @@ def _run_voice_simulate(args: argparse.Namespace) -> int:
 
 def _run_organize(args: argparse.Namespace) -> int:
     preview = None
+    report = None
     try:
-        if args.undo:
+        if args.audit:
+            if args.source is None or args.batch_id is not None:
+                raise FileOrganizerError("--audit requires --source and does not accept --batch-id")
+            report = audit_directory(args.source, args.config, max_depth=args.max_depth)
+            result = {"status": "audit", **report.to_dict()}
+        elif args.undo:
             if args.source is not None or args.target is not None:
                 raise FileOrganizerError("--undo obtiene el origen y destino del manifiesto")
             result = undo_organization_batch(args.manifests_dir, args.batch_id)
@@ -1580,7 +1591,7 @@ def _run_organize(args: argparse.Namespace) -> int:
                 raise FileOrganizerError("--batch-id requiere --undo")
             if args.source is None or args.target is None:
                 raise FileOrganizerError("El escaneo requiere --source y --target existentes")
-            plan = plan_organization(args.source, args.target, args.config)
+            plan = plan_organization(args.source, args.target, args.config, profile=args.profile)
             if args.interactive:
                 plan = review_plan_interactively(
                     plan, input_fn=input, output_stream=sys.stderr if args.json else sys.stdout
@@ -1601,6 +1612,8 @@ def _run_organize(args: argparse.Namespace) -> int:
 
     if args.json:
         print(json.dumps(result, indent=2))
+    elif report is not None:
+        print(format_audit_report(report))
     elif preview is not None:
         print(preview.to_table())
     else:
@@ -1611,6 +1624,10 @@ def _run_organize(args: argparse.Namespace) -> int:
             print(f"Archivos movidos: {len(result['operations'])}")
         if "restored" in result:
             print(f"Archivos restaurados: {len(result['restored'])}")
+        for warning in result.get("warnings", []):
+            print(warning)
+        for name in result.get("skipped_sensitive", []):
+            print(f"Sensible omitido: {name!r}")
         for operation in result.get("skipped", []):
             print(f"Omitido {operation['destination']!r}. {operation['reason']!r}")
         if "error" in result:
