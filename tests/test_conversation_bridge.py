@@ -25,7 +25,8 @@ from ai_workspace.conversation_bridge import (
     run_interactive_session,
 )
 from ai_workspace.local_memory import LocalMemory
-from ai_workspace.voice_emotion import ExpressionStateContract
+from ai_workspace.voice_emotion import ExpressionStateContract, create_expression_state
+from ai_workspace.web_chat_ui import WebChatSession
 from ai_workspace.workspace_manager import WorkspaceManager
 
 
@@ -716,6 +717,101 @@ class ConversationBridgeTests(unittest.TestCase):
             }
             self.assertEqual(before, after)
             self.assertEqual(len(bridge.chat_client.history), 2)
+
+    def test_voice_face_timeline_tracks_playback_and_recovers_from_failures(self) -> None:
+        wav = _pcm_wav()
+        for mode, fault in (
+            ("off", None),
+            *((mode, fault) for mode in ("piper", "v14")
+              for fault in (None, "load", "synthesize", "invalid_audio", "play")),
+        ):
+            with self.subTest(mode=mode, fault=fault):
+                timeline = []
+                private_error = "private backend detail"
+
+                def synthesize(text, **kwargs):
+                    timeline.append("synthesize")
+                    if fault == "synthesize":
+                        raise RuntimeError(private_error)
+                    return b"" if fault == "invalid_audio" else wav
+
+                engine = Mock(synthesize=Mock(side_effect=synthesize))
+
+                def load_engine(voice_mode):
+                    self.assertEqual(voice_mode, mode)
+                    self.assertEqual(timeline, ["thinking"])
+                    if fault == "load":
+                        raise RuntimeError(private_error)
+                    return engine
+
+                def play(audio):
+                    timeline.append("play")
+                    self.assertEqual(audio, wav)
+                    if fault == "play":
+                        raise RuntimeError(private_error)
+
+                factory = Mock(side_effect=load_engine)
+                player = Mock(side_effect=play)
+                bridge = LiveConversationBridge(
+                    _FakeChat(), voice_mode=mode, tts_engine_factory=factory,
+                    audio_player=player,
+                )
+                session = WebChatSession(
+                    bridge, model="test-local",
+                    expression=create_expression_state(operational_state="idle", emotion="neutral"),
+                )
+                contracts = []
+                original_send = session.send
+
+                def send(contract):
+                    contracts.append(contract)
+                    timeline.append(contract.operational_state)
+                    return original_send(contract)
+
+                with (
+                    patch.object(session, "send", side_effect=send),
+                    patch("socket.socket", side_effect=AssertionError("unexpected socket")),
+                ):
+                    result = bridge.process_turn("Hola")
+
+                expected = ["thinking"]
+                if mode != "off" and fault != "load":
+                    expected.append("synthesize")
+                if mode == "off" or fault in (None, "play"):
+                    expected.append("speaking")
+                if mode != "off" and fault in (None, "play"):
+                    expected.append("play")
+                expected.append("idle")
+                self.assertEqual(timeline, expected)
+                self.assertEqual(
+                    [(c.operational_state, c.emotion, c.speaking) for c in contracts],
+                    [("thinking", "thinking", False)]
+                    + ([("speaking", "happy", True)] if "speaking" in expected else [])
+                    + [("idle", "happy", False)],
+                )
+                self.assertTrue(result.face_connected)
+                self.assertEqual(result.voice_played, mode != "off" and fault is None)
+                self.assertEqual(result.emotion, "happy")
+                if mode == "off":
+                    factory.assert_not_called()
+                else:
+                    factory.assert_called_once_with(mode)
+                if "synthesize" in expected:
+                    kwargs = {"emotion": "happy"} if mode == "v14" else {}
+                    engine.synthesize.assert_called_once_with("Hola", **kwargs)
+                else:
+                    engine.synthesize.assert_not_called()
+                if "play" in expected:
+                    player.assert_called_once_with(wav)
+                else:
+                    player.assert_not_called()
+                payload = session.turn_payload(result)
+                if fault is not None:
+                    self.assertIsInstance(payload["voice_warning"], str)
+                    self.assertIn("Piper" if mode == "piper" else "V14", payload["voice_warning"])
+                    self.assertNotIn(private_error, json.dumps(payload))
+                else:
+                    self.assertIsNone(payload["voice_warning"])
 
     def test_voice_audio_stays_in_memory_and_repl_commands_work(self) -> None:
         fake_tts = _FakeTts()

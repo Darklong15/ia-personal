@@ -1303,9 +1303,9 @@ class LiveConversationBridge:
             "invalid_voice_mode", "voice mode must be off, piper, or v14"
         )
 
-    def _play_voice(self, text: str, emotion: str) -> bool:
+    def _synthesize_voice(self, text: str, emotion: str) -> bytes | None:
         if self.voice_mode == "off":
-            return False
+            return None
         try:
             engine = self._tts_engines.get(self.voice_mode)
             if engine is None:
@@ -1319,10 +1319,9 @@ class LiveConversationBridge:
                 raise ConversationBridgeError(
                     "invalid_audio", "voice engine returned invalid audio"
                 )
-            self.audio_player(audio)
-            return True
+            return audio
         except Exception:
-            return False
+            return None
 
     def process_voice_turn(
         self,
@@ -1421,19 +1420,30 @@ class LiveConversationBridge:
 
         emotion = self.emotion_override or parsed.emotion
         fallback = parsed.fallback_applied and self.emotion_override is None
-        speaking_connected = self._emit(
-            "speaking",
-            emotion,
-            speaking=True,
-            fallback_applied=fallback,
-        )
-        voice_played = self._play_voice(parsed.reply, emotion)
-        idle_connected = self._emit(
-            "idle",
-            emotion,
-            speaking=False,
-            fallback_applied=fallback,
-        )
+        speaking_connected = True
+        voice_played = False
+        try:
+            audio = self._synthesize_voice(parsed.reply, emotion)
+            if self.voice_mode == "off" or audio is not None:
+                speaking_connected = self._emit(
+                    "speaking",
+                    emotion,
+                    speaking=True,
+                    fallback_applied=fallback,
+                )
+            if audio is not None:
+                try:
+                    self.audio_player(audio)
+                    voice_played = True
+                except Exception:
+                    pass  # Preserve the sanitized voice_played=False result.
+        finally:
+            idle_connected = self._emit(
+                "idle",
+                emotion,
+                speaking=False,
+                fallback_applied=fallback,
+            )
         return ConversationTurn(
             emotion=emotion,
             reply=parsed.reply,
