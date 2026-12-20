@@ -47,6 +47,7 @@ _PROFILES = {"auto", "inbox", "media", "workspace", "project"}
 _MARKERS = {
     "package.json": "node-web", "pyproject.toml": "python",
     "composer.json": "php", "Cargo.toml": "rust", "go.mod": "go",
+    "requirements.txt": "python", "setup.py": "python",
     "pom.xml": "generic-project", "index.html": "static-web", ".git": "generic-project",
 }
 _IMAGE_VIDEO = {
@@ -60,6 +61,24 @@ _SENSITIVE_WORDS = (
 )
 _SCREENSHOTS = ("screenshot", "captura", "screen_shot", "snip")
 _SCAN_EXCLUDED = _PROTECTED | {"node_modules"}
+_NOISE_EXTENSIONS = {
+    "documents": (".pdf", ".doc", ".docx", ".odt", ".rtf", ".ppt", ".pptx", ".xls", ".xlsx", ".csv"),
+    "archives": (".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz"),
+    "media": (".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".mp4", ".mov"),
+    "installers": (".exe", ".msi", ".msix", ".iso", ".dmg", ".deb", ".rpm", ".pkg", ".appimage"),
+}
+_NOISE_DESTINATIONS = {
+    "documents": "docs/references", "archives": "references/archives",
+    "media": "docs/references/media", "installers": "references/installers",
+}
+_ROOT_PROTECTED = {
+    "readme.md", "license", "license.md", "changelog.md", "contributing.md",
+    "security.md", "architecture.md", "decisions.md", "agents.md", "favicon.ico",
+    "favicon.png", "favicon.svg", "apple-touch-icon.png", "logo.png", "logo.svg",
+    "og-image.png", "og-image.jpg", "robots.txt", "sitemap.xml",
+}
+_PROJECT_DIRS = _SCAN_EXCLUDED | {"src", "apps", "packages", "public", "tests", "dist", "build"}
+_JSON_LIMIT = 1024 * 1024
 
 
 class FileOrganizerError(ValueError):
@@ -80,6 +99,30 @@ class DetectedProfile:
 
 
 @dataclass(frozen=True)
+class ProjectNoiseCandidate:
+    path: str
+    noise_kind: str
+    size_bytes: int
+    suggested_destination: str
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class ProjectAdvice:
+    stack: str
+    root_noise_candidates: list[ProjectNoiseCandidate]
+    protected_files_count: int
+    structural_checks: list[str]
+    recommendations: list[str]
+    sensitive_files: list[str]
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
 class AuditReport:
     source_dir: str
     detected_profile: DetectedProfile
@@ -96,6 +139,7 @@ class AuditReport:
     sensitive_files: list[str]
     installers_or_large_files: list[dict]
     recommendations: list[str]
+    project_advice: ProjectAdvice | None = None
 
     def to_dict(self) -> dict:
         return {**asdict(self), "detected_profile": self.detected_profile.to_dict()}
@@ -120,6 +164,7 @@ class OrganizationPlan:
     detected_profile: DetectedProfile | None = None
     skipped_sensitive: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
+    project_noise_policy: dict | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -285,7 +330,7 @@ def _load_config(path: Path) -> tuple:
     normalize = data.get("normalize_filenames")
     rules = data.get("categories")
     if (
-        data.get("version") not in {"1.0", "1.1"}
+        data.get("version") not in {"1.0", "1.1", "1.2"}
         or type(maximum) is not int or maximum < 1
         or not isinstance(quarantine, str)
         or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", quarantine)
@@ -341,8 +386,84 @@ def _load_config(path: Path) -> tuple:
     if (date_format != "%Y/%Y-%m" or type(top_n) is not int or top_n < 1
             or type(large_mb) is not int or large_mb < 1):
         raise FileOrganizerError("Invalid profile configuration")
+    policy = _project_policy(data.get("project_advisor", {}), sensitive_extensions,
+                             sensitive_words, quarantine)
     return (maximum, quarantine, normalize, extensions, keywords,
-            sensitive_extensions, sensitive_words, screenshots, top_n, large_mb)
+            sensitive_extensions, sensitive_words, screenshots, top_n, large_mb, policy)
+
+
+def _project_policy(section, sensitive_extensions, sensitive_words, quarantine):
+    """Canonical, serializable policy; configuration can narrow the noise allowlist."""
+    if not isinstance(section, dict) or set(section) - {
+        "noise_documents", "noise_archives", "noise_media", "protected_root_filenames",
+        "noise_destinations",
+    }:
+        raise FileOrganizerError("Invalid project advisor configuration")
+    policy = {}
+    for kind, defaults in _NOISE_EXTENSIONS.items():
+        if kind == "installers":
+            continue
+        key = f"noise_{kind}"
+        values = section.get(key, list(defaults))
+        if not isinstance(values, list) or any(
+            not isinstance(value, str) or value.casefold() not in defaults for value in values
+        ):
+            raise FileOrganizerError(f"Unsafe project noise extensions: {key}")
+        policy[key] = sorted({value.casefold() for value in values})
+    names = section.get("protected_root_filenames", [])
+    if not isinstance(names, list) or any(
+        not isinstance(name, str) or not name.strip() or "/" in name or chr(92) in name
+        for name in names
+    ):
+        raise FileOrganizerError("Invalid protected root filenames")
+    policy["protected_root_filenames"] = sorted(_ROOT_PROTECTED | {name.casefold() for name in names})
+    destinations = section.get("noise_destinations", {})
+    if not isinstance(destinations, dict) or set(destinations) - set(_NOISE_DESTINATIONS):
+        raise FileOrganizerError("Invalid project noise destinations")
+    policy["noise_destinations"] = {}
+    for kind, default in _NOISE_DESTINATIONS.items():
+        value = destinations.get(kind, default)
+        if not isinstance(value, str) or any(
+            not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", part)
+            or _RESERVED_NAME.fullmatch(part) or part.casefold() in _PROJECT_DIRS
+            for part in value.split("/")
+        ):
+            raise FileOrganizerError("Unsafe project noise destination")
+        policy["noise_destinations"][kind] = value
+    policy["sensitive_extensions"] = sorted(set(sensitive_extensions) | set(_SENSITIVE_EXTENSIONS))
+    policy["sensitive_words"] = sorted(set(sensitive_words) | set(_SENSITIVE_WORDS))
+    policy["quarantine"] = quarantine
+    return policy
+
+
+def _validate_project_policy(policy):
+    if not isinstance(policy, dict):
+        raise FileOrganizerError("Missing project noise policy")
+    section = {key: value for key, value in policy.items()
+               if key not in {"sensitive_extensions", "sensitive_words", "quarantine"}}
+    quarantine = policy.get("quarantine")
+    if (not isinstance(quarantine, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", quarantine)
+            or _RESERVED_NAME.fullmatch(quarantine) or quarantine in _CATEGORIES
+            or quarantine in _PROJECT_DIRS):
+        raise FileOrganizerError("Invalid project quarantine")
+    for key in ("sensitive_extensions", "sensitive_words"):
+        values = policy.get(key)
+        if not isinstance(values, list) or any(not isinstance(value, str) or not value for value in values):
+            raise FileOrganizerError("Invalid project sensitivity policy")
+    return _project_policy(section, policy["sensitive_extensions"], policy["sensitive_words"], quarantine)
+
+
+def _project_kind(name, policy):
+    lowered = name.casefold()
+    if (lowered.startswith(".") or lowered in policy["protected_root_filenames"]
+            or lowered.startswith(("favicon.", "logo.", "og-image.", "apple-touch-icon."))
+            or _sensitive(name, policy["sensitive_extensions"], policy["sensitive_words"])):
+        return None
+    suffix = Path(lowered).suffix
+    for kind, defaults in _NOISE_EXTENSIONS.items():
+        if suffix in policy.get(f"noise_{kind}", defaults):
+            return kind
+    return None
 
 
 def _sensitive(name: str, extensions=_SENSITIVE_EXTENSIONS, words=_SENSITIVE_WORDS) -> bool:
@@ -362,7 +483,9 @@ def _entries(path: Path) -> list[tuple[Path, os.stat_result]]:
         for entry in entries:
             info = entry.stat(follow_symlinks=False)
             if _is_link(info):
-                if entry.name.casefold() in {name.casefold() for name in _MARKERS}:
+                if (entry.name.casefold() in {name.casefold() for name in _MARKERS}
+                        or entry.name.casefold().startswith(("astro.config.", "vite.config."))
+                        or entry.name.casefold() in {"bunfig.toml", "pnpm-workspace.yaml", "artisan"}):
                     raise FileOrganizerError("Linked project marker is unsafe")
                 continue
             result.append((Path(entry.path), info))
@@ -390,6 +513,69 @@ def _git_marker(entries):
                  and (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode))), None)
 
 
+def _bounded_json(path):
+    """Read only a small regular JSON marker; never execute project tooling."""
+    if path is None:
+        return {}
+    try:
+        checked = _safe_path(path)
+        before = checked.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_size > _JSON_LIMIT:
+            return {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        flags |= getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(checked, flags), "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode) or _identity(opened) != _identity(before):
+                return {}
+            content = stream.read(_JSON_LIMIT + 1)
+        if len(content) > _JSON_LIMIT:
+            return {}
+        value = json.loads(content)
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        return {}
+
+
+def _dependencies(data, keys):
+    return {name for key in keys if isinstance(data.get(key), dict) for name in data[key]}
+
+
+def _detect_stack(direct):
+    files = {path.name.casefold(): path for path, info in direct if stat.S_ISREG(info.st_mode)}
+    dirs = {path.name.casefold() for path, info in direct if stat.S_ISDIR(info.st_mode)}
+    package = _bounded_json(files.get("package.json"))
+    dependencies = _dependencies(package, ("dependencies", "devDependencies", "peerDependencies",
+                                          "optionalDependencies"))
+    if ("workspaces" in package or
+            ({"bunfig.toml", "pnpm-workspace.yaml"} & files.keys() and {"apps", "packages"} & dirs)):
+        return "node-monorepo"
+    if any(name.startswith("astro.config.") for name in files) or "astro" in dependencies:
+        return "astro"
+    vite_config = any(name.startswith("vite.config.") for name in files)
+    if vite_config or {"react", "vite"} <= dependencies:
+        return "react-vite"
+    if "vite" in dependencies:
+        return "vite"
+    if "react" in dependencies:
+        return "react"
+    if "package.json" in files:
+        return "node-web"
+    if "composer.json" in files:
+        composer = _bounded_json(files["composer.json"])
+        return "php-laravel" if ("artisan" in files or "laravel/framework" in
+                                 _dependencies(composer, ("require", "require-dev"))) else "php"
+    if {"pyproject.toml", "requirements.txt", "setup.py"} & files.keys():
+        return "python"
+    if "cargo.toml" in files:
+        return "rust"
+    if "go.mod" in files:
+        return "go"
+    if "index.html" in files:
+        return "static-web"
+    return "generic-project" if "pom.xml" in files or ".git" in files or ".git" in dirs else None
+
+
 def _profile(root: Path, direct, repos: list[Path]) -> DetectedProfile:
     names = {path.name.casefold() for path, info in direct if stat.S_ISREG(info.st_mode)
              or (path.name.casefold() == ".git" and stat.S_ISDIR(info.st_mode))}
@@ -398,9 +584,10 @@ def _profile(root: Path, direct, repos: list[Path]) -> DetectedProfile:
                    and path.name.casefold() not in _SCAN_EXCLUDED]
     markers = [(marker, stack) for marker, stack in _MARKERS.items()
                if marker.casefold() in names]
-    if markers:
-        profile, confidence, reasons, stack = (
-            "project", 1.0, tuple(marker for marker, _ in markers), markers[0][1]
+    stack = _detect_stack(direct)
+    if stack:
+        profile, confidence, reasons = (
+            "project", 1.0, tuple(marker for marker, _ in markers) or (stack,)
         )
     elif repos or (directories and len(directories) > len(files)):
         profile, confidence, reasons, stack = (
@@ -425,6 +612,53 @@ def detect_directory_profile(source_dir: str | Path, max_depth: int = 3) -> Dete
         elif _git_marker(entries) is not None:
             repos.append(directory)
     return _profile(root, direct, repos)
+
+
+def _advise(direct, policy, stack):
+    candidates, sensitive = [], []
+    protected = 0
+    files = {path.name.casefold() for path, info in direct if stat.S_ISREG(info.st_mode)}
+    dirs = {path.name.casefold() for path, info in direct if stat.S_ISDIR(info.st_mode)}
+    for path, info in direct:
+        if not stat.S_ISREG(info.st_mode):
+            continue
+        if _sensitive(path.name, policy["sensitive_extensions"], policy["sensitive_words"]):
+            sensitive.append(path.name)
+            continue
+        kind = _project_kind(path.name, policy)
+        if kind is None or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_HIDDEN:
+            protected += 1
+            continue
+        candidates.append(ProjectNoiseCandidate(path.name, kind, info.st_size,
+                                                policy["noise_destinations"][kind]))
+    checks = [f"{name}: {'present' if name.casefold() in files else 'missing'}"
+              for name in ("README.md", ".gitignore")]
+    expected = {
+        "node-monorepo": ("apps", "packages"), "astro": ("src", "public"),
+        "react-vite": ("src", "public"), "vite": ("src",), "react": ("src",),
+        "node-web": ("src",), "static-web": ("assets",), "python": ("src", "tests"),
+        "php-laravel": ("app", "routes", "resources"), "php": ("src",),
+        "rust": ("src",), "go": ("cmd",), "generic-project": ("src",),
+    }
+    checks.extend(f"{name}/: {'present' if name in dirs else 'not found (review if needed)'}"
+                  for name in expected.get(stack, ()))
+    for path, info in direct:
+        if stat.S_ISDIR(info.st_mode) and path.name.casefold() in {".bun-tmp", ".vite", "tmp", "dist", "build"}:
+            checks.append(f"{path.name}/: temporary/build folder; inspect manually (not moved)")
+    recommendations = ["Preserve code, configuration, and project directories.",
+                       "Review root noise with a preview before opting in to cleanup."]
+    if sensitive:
+        recommendations.append("Sensitive files omitted; do not move or hash them.")
+    return ProjectAdvice(stack, candidates, protected, checks, recommendations, sensitive)
+
+
+@_filesystem_errors
+def advise_project(source_dir: str | Path, config: str | Path = DEFAULT_ORGANIZE_CONFIG) -> ProjectAdvice:
+    """Inspect only root entries; never traverse project directories or hash candidates."""
+    root = _directory(source_dir)
+    policy = _load_config(Path(config))[-1]
+    direct = _entries(root)
+    return _advise(direct, policy, _detect_stack(direct) or "generic-project")
 
 
 def _git_details(directory: Path, marker: Path, root: Path) -> dict:
@@ -471,7 +705,7 @@ def audit_directory(
 ) -> AuditReport:
     """Inventory bounded directory levels; hash only non-sensitive direct size matches."""
     root = _directory(source_dir)
-    (_, _, _, extensions, _, sensitive_ext, sensitive_words, _, top_n, large_mb) = _load_config(Path(config_path))
+    (_, _, _, extensions, _, sensitive_ext, sensitive_words, _, top_n, large_mb, policy) = _load_config(Path(config_path))
     files, directories, empty, zero, sensitive, large, repos = [], [], [], [], [], [], []
     sizes = {}
     direct_sizes = {}
@@ -551,6 +785,7 @@ def audit_directory(
         str(root), profile, max_depth, len(files), len(directories), total_bytes,
         top([{"path": name, "size_bytes": size} for name, size in sizes.items()]),
         top(files), empty, zero, duplicates, repos, sensitive, large, recommendations,
+        _advise(direct, policy, profile.detected_stack) if profile.profile == "project" else None,
     )
 
 
@@ -573,6 +808,14 @@ def format_audit_report(report: AuditReport) -> str:
         lines.extend(f"  - {json.dumps(value, ensure_ascii=True)}" for value in values)
         if not values:
             lines.append("  (none)")
+    if report.project_advice is not None:
+        advice = report.project_advice
+        lines.extend(["", f"Project advisor: {advice.stack}",
+                      f"Protected root files: {advice.protected_files_count}"])
+        for key in ("root_noise_candidates", "structural_checks", "recommendations", "sensitive_files"):
+            lines.append(f"{key.replace('_', ' ').capitalize()}:")
+            lines.extend(f"  - {json.dumps(value, ensure_ascii=True)}"
+                         for value in advice.to_dict()[key])
     return "\n".join(lines)
 
 
@@ -606,7 +849,7 @@ def plan_organization(
     source_dir: str | Path,
     target_root: str | Path,
     config_path: str | Path = DEFAULT_ORGANIZE_CONFIG,
-    *, profile: str = "auto",
+    *, profile: str = "auto", clean_project_noise: bool = False,
 ) -> OrganizationPlan:
     """Read direct files and propose a deterministic batch without writing."""
     source = _directory(source_dir)
@@ -614,12 +857,23 @@ def plan_organization(
     if profile not in _PROFILES:
         raise FileOrganizerError("Invalid organization profile")
     (limit, quarantine, normalize, extensions, keywords,
-     sensitive_ext, sensitive_words, screenshots, _, _) = _load_config(Path(config_path))
-    detected = detect_directory_profile(source)
+     sensitive_ext, sensitive_words, screenshots, _, _, policy) = _load_config(Path(config_path))
+    # Cleanup never needs to inspect descendants, even for an explicit project profile.
+    direct = _entries(source) if clean_project_noise else None
+    detected = (_profile(source, direct, []) if direct is not None
+                else detect_directory_profile(source))
     resolved = detected.profile if profile == "auto" else profile
     warnings = ()
-    if resolved == "project":
-        warnings = ("Project protected: no moves. Use --audit or explicitly --profile inbox.",)
+    if clean_project_noise and resolved != "project":
+        raise FileOrganizerError("--clean-project-noise requires project profile")
+    if resolved == "project" and not clean_project_noise:
+        warnings = ("Project protected: no moves. Use --audit or --clean-project-noise.",)
+    candidates = {}
+    if clean_project_noise:
+        policy = _validate_project_policy(policy)
+        _check_project_target(source, target)
+        advice = _advise(direct, policy, detected.detected_stack or "generic-project")
+        candidates = {candidate.path: candidate for candidate in advice.root_noise_candidates}
     skipped_sensitive = []
     operations = []
     claimed: dict[Path, str] = {}
@@ -629,7 +883,7 @@ def plan_organization(
             if stat.S_ISREG(info.st_mode) and not _is_link(info):
                 skipped_sensitive.append(entry.name)
                 continue
-        if resolved == "project":
+        if resolved == "project" and entry.name not in candidates:
             continue
         if (
             entry.name.startswith(".") or entry.name.casefold() in _TEMP_NAMES
@@ -651,7 +905,12 @@ def plan_organization(
             extensions.get(entry.suffix.casefold(), "other"),
         )
         name = _safe_filename(entry.name) if normalize else entry.name
-        directory = _destination(target / category, target)
+        if clean_project_noise:
+            candidate = candidates[entry.name]
+            category = candidate.noise_kind
+            directory = _destination(target / candidate.suggested_destination, target)
+        else:
+            directory = _destination(target / category, target)
         if resolved == "media" and entry.suffix.casefold() in _IMAGE_VIDEO:
             category = "images" if entry.suffix.casefold() not in {".mp4", ".mov", ".mkv", ".webm"} else "media"
             date = datetime.fromtimestamp(info.st_mtime).strftime("%Y/%Y-%m")
@@ -674,7 +933,7 @@ def plan_organization(
         )
     return OrganizationPlan(
         str(source), str(target), tuple(operations), resolved, detected,
-        tuple(skipped_sensitive), warnings,
+        tuple(skipped_sensitive), warnings, policy if clean_project_noise else None,
     )
 
 
@@ -755,8 +1014,15 @@ def _write_manifest(path: Path, data: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
+def _check_project_target(source: Path, target: Path) -> None:
+    if target != source and target.is_relative_to(source) and any(
+        part.casefold() in _PROJECT_DIRS for part in target.relative_to(source).parts
+    ):
+        raise FileOrganizerError("Project noise target inside a protected project directory")
+
+
 def _operation_paths(
-    operation: OrganizationOperation, source_dir: Path, target_root: Path
+    operation: OrganizationOperation, source_dir: Path, target_root: Path, project_policy=None
 ) -> tuple[Path, Path]:
     source = _safe_path(operation.source)
     destination = _destination(operation.destination, target_root)
@@ -772,6 +1038,16 @@ def _operation_paths(
         (operation.action == "move" and parent_parts[0] == operation.category)
         or (operation.action == "quarantine" and parent_parts[0] not in _CATEGORIES)
     )
+    if project_policy is not None:
+        _check_project_target(source_dir, target_root)
+        kind = _project_kind(source.name, project_policy)
+        ordinary = (kind is not None and kind == operation.category
+                    and source.suffix.casefold() == destination.suffix.casefold()) and (
+            (operation.action == "move" and destination.parent.relative_to(target_root).as_posix()
+             == project_policy["noise_destinations"][kind])
+            or (operation.action == "quarantine" and parent_parts == (project_policy["quarantine"],))
+        )
+        dated = False
     if (
         not Path(operation.source).is_absolute()
         or not Path(operation.destination).is_absolute()
@@ -858,7 +1134,12 @@ def apply_organization_plan(
     }
     if not plan.operations:
         return {"batch_id": None, "status": "empty", "operations": [], **context}
-    if plan.profile == "project" or any(_sensitive(Path(op.source).name) for op in plan.operations):
+    project_policy = None
+    if plan.profile == "project":
+        project_policy = _validate_project_policy(plan.project_noise_policy)
+    elif plan.project_noise_policy is not None:
+        raise FileOrganizerError("Project noise policy requires project profile")
+    if any(_sensitive(Path(op.source).name) for op in plan.operations):
         raise FileOrganizerError("Protected project or sensitive file in plan")
     source = _directory(plan.source_dir)
     target = _directory(plan.target_root)
@@ -866,7 +1147,7 @@ def apply_organization_plan(
     if manifests == source:
         raise FileOrganizerError("La carpeta de manifiestos debe ser distinta del origen")
     with _manifest_lock(manifests):
-        paths = [_operation_paths(op, source, target) for op in plan.operations]
+        paths = [_operation_paths(op, source, target, project_policy) for op in plan.operations]
         sources, destinations = map(set, zip(*paths))
         if len(sources) != len(paths) or len(destinations) != len(paths) or sources & destinations:
             raise FileOrganizerError("El plan contiene rutas repetidas o superpuestas")
@@ -889,6 +1170,8 @@ def apply_organization_plan(
             "status": "applying",
             "operations": [],
         }
+        if project_policy is not None:
+            data["project_noise_policy"] = project_policy
         _write_manifest(path, data)
         for operation, (original, destination) in zip(plan.operations, paths):
             record = asdict(operation)
@@ -986,13 +1269,15 @@ def undo_organization_batch(
 
         source = _safe_path(data["source_dir"])
         target = _safe_path(data["target_root"])
+        project_policy = (_validate_project_policy(data["project_noise_policy"])
+                          if "project_noise_policy" in data else None)
         records = data["operations"]
         operations = [_operation_from_record(record) for record in records]
         pending = data.get("pending_operation")
         if pending is not None:
             operation = _operation_from_record(pending)
             try:
-                original, destination = _operation_paths(operation, source, target)
+                original, destination = _operation_paths(operation, source, target, project_policy)
                 if _lstat(original) is None:
                     _verify_file(destination, operation)
                     records.append(pending)
@@ -1010,7 +1295,7 @@ def undo_organization_batch(
             if record.get("undone_at"):
                 continue
             try:
-                original, destination = _operation_paths(operation, source, target)
+                original, destination = _operation_paths(operation, source, target, project_policy)
                 if record.get("undo_pending") and _lstat(destination) is None:
                     # The prior process may have stopped between moving and journaling.
                     _verify_file(original, operation)
