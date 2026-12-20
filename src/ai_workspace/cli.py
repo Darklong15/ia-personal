@@ -425,6 +425,7 @@ def build_parser() -> argparse.ArgumentParser:
     organize.add_argument("--json", action="store_true", help="emite el resultado como JSON")
     organize.add_argument("--profile", choices=("auto", "inbox", "media", "workspace", "project"), default="auto")
     organize.add_argument("--max-depth", type=int, default=3, help="positive audit depth")
+    organize.add_argument("--clean-project-noise", action="store_true", help="opt in to root project noise cleanup")
     organize_mode = organize.add_mutually_exclusive_group()
     organize_mode.add_argument("--audit", action="store_true", help="read-only directory audit")
     organize_mode.add_argument("--dry-run", action="store_true", help="muestra el plan sin escribir")
@@ -1577,6 +1578,8 @@ def _run_organize(args: argparse.Namespace) -> int:
     preview = None
     report = None
     try:
+        if args.clean_project_noise and (args.audit or args.undo):
+            raise FileOrganizerError("--clean-project-noise cannot be combined with --audit or --undo")
         if args.audit:
             if args.source is None or args.batch_id is not None:
                 raise FileOrganizerError("--audit requires --source and does not accept --batch-id")
@@ -1591,7 +1594,8 @@ def _run_organize(args: argparse.Namespace) -> int:
                 raise FileOrganizerError("--batch-id requiere --undo")
             if args.source is None or args.target is None:
                 raise FileOrganizerError("El escaneo requiere --source y --target existentes")
-            plan = plan_organization(args.source, args.target, args.config, profile=args.profile)
+            plan = plan_organization(args.source, args.target, args.config, profile=args.profile,
+                                     clean_project_noise=args.clean_project_noise)
             if args.interactive:
                 plan = review_plan_interactively(
                     plan, input_fn=input, output_stream=sys.stderr if args.json else sys.stdout

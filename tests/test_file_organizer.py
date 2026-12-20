@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from ai_workspace import (
     FileOrganizerError,
+    advise_project,
     audit_directory,
     detect_directory_profile,
     format_audit_report,
@@ -511,6 +512,122 @@ class FileOrganizerTests(unittest.TestCase):
         apply_organization_plan(plan, self.manifests)
         self.assertTrue(deep.exists())
         self.assertTrue((self.source / "app" / ".git").exists())
+
+    def test_project_advisor_fine_stacks(self):
+        cases = (
+            ("astro", {"package.json": b'{"devDependencies":{"astro":"1"}}'}),
+            ("astro", {"astro.config.mjs": b"export default {}"}),
+            ("react-vite", {"package.json": b'{"dependencies":{"react":"1","vite":"1"}}'}),
+            ("react-vite", {"vite.config.ts": b""}),
+            ("node-monorepo", {"package.json": b'{"workspaces":["apps/*"]}'}),
+            ("node-monorepo", {"pnpm-workspace.yaml": b"", "apps/example/file.txt": b""}),
+            ("static-web", {"index.html": b""}),
+            ("python", {"requirements.txt": b""}),
+            ("python", {"setup.py": b""}),
+            ("php-laravel", {"composer.json": b"{}", "artisan": b""}),
+            ("php-laravel", {"composer.json": b'{"require":{"laravel/framework":"1"}}'}),
+            ("node-web", {"package.json": b"invalid"}),
+            ("vite", {"package.json": b'{"dependencies":{"vite":"1"}}'}),
+            ("react", {"package.json": b'{"dependencies":{"react":"1"}}'}),
+        )
+        for index, (stack, files) in enumerate(cases):
+            root = self.root / str(index)
+            for name, content in files.items():
+                self.write_file(root / name, content)
+            with self.subTest(stack=stack, files=files):
+                self.assertEqual(("project", stack), (
+                    detect_directory_profile(root).profile, detect_directory_profile(root).detected_stack))
+                self.assertEqual(stack, advise_project(root).stack)
+
+    def test_project_advice_root_only_protection_and_audit(self):
+        noise = {"report.pdf": "documents", "spec.docx": "documents", "backup.zip": "archives",
+                 "captura.png": "media", "setup.exe": "installers"}
+        protected = ("main.ts", "app.astro", "main.py", "index.php", "index.html", "style.css",
+                     "package.json", "tsconfig.json", "pyproject.toml", "README.md", "favicon.ico",
+                     "logo.png", "OG-IMAGE.JPG", ".env.local")
+        sensitive = ("github-recovery-codes.txt", "signing.key")
+        for name in (*noise, *protected, *sensitive):
+            self.write_file(self.source / name, b"{}" if name == "package.json" else name.encode())
+        self.write_file(self.source / "src" / "nested.pdf")
+        (self.source / ".bun-tmp").mkdir()
+        with patch("ai_workspace.file_organizer._scan", side_effect=AssertionError("recursive scan")):
+            advice = advise_project(self.source)
+        self.assertEqual(noise, {candidate.path: candidate.noise_kind for candidate in advice.root_noise_candidates})
+        self.assertEqual(len(protected), advice.protected_files_count)
+        self.assertEqual(set(sensitive), set(advice.sensitive_files))
+        self.assertTrue(any(".bun-tmp" in check for check in advice.structural_checks))
+        code, result = self.cli("--audit")
+        self.assertEqual(0, code)
+        self.assertEqual(advice.to_dict(), result["project_advice"])
+        self.assertIn("Project advisor:", format_audit_report(audit_directory(self.source)))
+        self.assertIsNone(audit_directory(self.target).project_advice)
+
+    def test_project_noise_cli_preview_apply_undo_and_quarantine(self):
+        originals = {name: name.encode() for name in ("report.pdf", "backup.zip", "capture.png",
+                                                     "setup.exe", "main.ts", "README.md", "favicon.ico",
+                                                     "github-recovery-codes.txt")}
+        originals["package.json"] = b"{}"
+        for name, content in originals.items():
+            self.write_file(self.source / name, content)
+        self.write_file(self.source / "src" / "nested.pdf")
+        existing = self.write_file(self.target / "docs/references/report.pdf", originals["report.pdf"])
+        self.assertEqual([], self.cli("--profile", "project")[1]["operations"])
+        code, preview = self.cli("--clean-project-noise")
+        self.assertEqual(0, code)
+        moves = {Path(op["source"]).name: Path(op["destination"]).relative_to(self.target).as_posix()
+                 for op in preview["operations"]}
+        self.assertEqual({"report.pdf": "quarantine/report.pdf", "backup.zip": "references/archives/backup.zip",
+                          "capture.png": "docs/references/media/capture.png",
+                          "setup.exe": "references/installers/setup.exe"}, moves)
+        self.assertTrue(all((self.source / name).exists() for name in originals))
+        code, applied = self.cli("--clean-project-noise", "--apply")
+        self.assertEqual((0, "applied"), (code, applied["status"]))
+        for name, content in originals.items():
+            self.assertEqual(content, ((self.target / moves[name]) if name in moves else
+                                      (self.source / name)).read_bytes())
+        self.assertTrue((self.source / "src/nested.pdf").exists())
+        code, undone = self.cli("--undo", "--batch-id", applied["batch_id"], include_paths=False)
+        self.assertEqual((0, "undone"), (code, undone["status"]))
+        for name, content in originals.items():
+            self.assertEqual(content, (self.source / name).read_bytes())
+        self.assertEqual(originals["report.pdf"], existing.read_bytes())
+        for operation in undone["restored"]:
+            self.assertEqual(operation["sha256"], hashlib.sha256(Path(operation["source"]).read_bytes()).hexdigest())
+
+    def test_project_noise_interactive_and_invalid_flags(self):
+        self.write_file(self.source / "package.json", b"{}")
+        original = self.write_file(self.source / "report.pdf")
+        for flag in ("--audit", "--undo"):
+            code, result = self.cli("--clean-project-noise", flag)
+            self.assertNotEqual(0, code)
+            self.assertEqual("error", result["status"])
+        with patch("builtins.input", side_effect=["A"]), contextlib.redirect_stderr(io.StringIO()):
+            code, result = self.cli("--clean-project-noise", "--interactive")
+        self.assertEqual((0, "applied"), (code, result["status"]))
+        self.assertFalse(original.exists())
+        self.assertEqual(b"example", (self.target / "docs/references/report.pdf").read_bytes())
+
+    def test_project_noise_policy_rejects_code_and_unsafe_destinations(self):
+        config = self.root / "custom.toml"
+        default = DEFAULT_ORGANIZE_CONFIG.read_text(encoding="utf-8")
+        self.write_file(self.source / "package.json", b"{}")
+        self.write_file(self.source / "main.ts")
+        self.write_file(self.source / "report.pdf")
+        for replacement in (("../outside", "docs/references"), ("src/code", "docs/references"),
+                            (".ts", ".pdf")):
+            config.write_text(default.replace(replacement[1], replacement[0]), encoding="utf-8")
+            with self.assertRaises(FileOrganizerError):
+                plan_organization(self.source, self.target, config, clean_project_noise=True)
+        config.write_text(default.replace('documents = "docs/references"', 'documents = "refs/papers"'),
+                          encoding="utf-8")
+        plan = plan_organization(self.source, self.target, config, clean_project_noise=True)
+        self.assertEqual(self.target / "refs/papers/report.pdf", Path(plan.operations[0].destination))
+        unsafe = replace(plan.operations[0], source=str(self.source / "main.ts"))
+        with self.assertRaises(FileOrganizerError):
+            apply_organization_plan(replace(plan, operations=(unsafe,)), self.manifests)
+        applied = apply_organization_plan(plan, self.manifests)
+        self.assertEqual("applied", applied["status"])
+        self.assertEqual("undone", undo_organization_batch(self.manifests)["status"])
 
     def test_audit_large_threshold_and_top_n_from_configuration(self):
         config = self.root / "audit.toml"

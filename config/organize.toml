@@ -1,4 +1,4 @@
-version = "1.1"
+version = "1.2"
 max_files_per_batch = 500
 quarantine_folder = "quarantine"
 normalize_filenames = true
@@ -42,3 +42,15 @@ media_date_format = "%Y/%Y-%m"
 screenshot_keywords = ["screenshot", "captura", "screen_shot", "snip"]
 audit_top_n = 10
 large_file_mb = 100
+
+[project_advisor]
+noise_documents = [".pdf", ".doc", ".docx", ".odt", ".rtf", ".ppt", ".pptx", ".xls", ".xlsx", ".csv"]
+noise_archives = [".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz"]
+noise_media = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".mp4", ".mov"]
+protected_root_filenames = ["readme.md", "license", "license.md", "changelog.md", "contributing.md", "security.md", "architecture.md", "decisions.md", "agents.md", "favicon.ico", "favicon.png", "favicon.svg", "apple-touch-icon.png", "logo.png", "logo.svg", "og-image.png", "og-image.jpg", "robots.txt", "sitemap.xml"]
+
+[project_advisor.noise_destinations]
+documents = "docs/references"
+archives = "references/archives"
+media = "docs/references/media"
+installers = "references/installers"
