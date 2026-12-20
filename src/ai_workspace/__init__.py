@@ -119,6 +119,8 @@ from .skill_registry import (
 )
 from .file_organizer import (
     AuditReport,
+    SmartAuditAdvice,
+    SmartOrganizerSettings,
     DetectedProfile,
     ProjectAdvice,
     ProjectNoiseCandidate,
@@ -255,6 +257,8 @@ __all__ = [
     "SkillRegistryError",
     "SkillValidationIssue",
     "AuditReport",
+    "SmartAuditAdvice",
+    "SmartOrganizerSettings",
     "DetectedProfile",
     "ProjectAdvice",
     "ProjectNoiseCandidate",
