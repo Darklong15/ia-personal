@@ -42,6 +42,10 @@ from .conversation_bridge import (
     run_interactive_session,
     validate_live_configuration,
 )
+from .daily_brief import (
+    DailyBriefError, build_daily_brief, build_focus_rescue, format_daily_brief,
+    format_focus_rescue,
+)
 from .doctor import DoctorReport, run_doctor
 from .execution_audit import (
     APPROVAL_VALUES,
@@ -436,6 +440,21 @@ def build_parser() -> argparse.ArgumentParser:
     organize_mode.add_argument("--interactive", action="store_true", help="revisa el plan antes de aplicar")
     organize_mode.add_argument("--undo", action="store_true", help="revierte el lote indicado o el último activo")
 
+    brief = subparsers.add_parser("brief", help="read-only daily executive brief")
+    rescue = subparsers.add_parser("rescue", help="read-only focus rescue plan")
+    for command in (brief, rescue):
+        command.add_argument("--workspace")
+        command.add_argument("--workspaces-root", type=Path, default=Path(".ai-workspace/workspaces"))
+        command.add_argument("--memory-root", type=Path, default=Path(".ai-workspace/memory"))
+        command.add_argument("--troko-file", type=Path, default=Path(".ai-workspace/troko_state.json"))
+        command.add_argument("--smart", action="store_true")
+        command.add_argument("--local-llm-config", type=Path, default=Path("config/local_llm.toml"))
+        command.add_argument("--model")
+        command.add_argument("--json", action="store_true")
+    brief.add_argument("--all", action="store_true")
+    rescue.add_argument("--blocker")
+    rescue.add_argument("--minutes", type=int, default=15)
+
     skills = subparsers.add_parser("skills", help="descubre y valida Agent Skills")
     skill_commands = skills.add_subparsers(dest="skills_command", required=True)
     for command in ("list", "validate", "show"):
@@ -685,6 +704,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_approvals(args)
     if args.command == "audit":
         return _run_audit(args)
+    if args.command in {"brief", "rescue"}:
+        return _run_daily_planning(args)
     if args.command == "organize":
         return _run_organize(args)
     if args.command == "skills":
@@ -1574,6 +1595,29 @@ def _run_voice_simulate(args: argparse.Namespace) -> int:
             sort_keys=True,
         )
     )
+    return 0
+
+
+def _run_daily_planning(args: argparse.Namespace) -> int:
+    options = dict(
+        workspace=args.workspace, workspaces_root=args.workspaces_root,
+        memory_root=args.memory_root, troko_file=args.troko_file, smart=args.smart,
+        local_llm_config=args.local_llm_config, model_override=args.model,
+    )
+    try:
+        if args.command == "brief":
+            result = build_daily_brief(include_all=args.all, **options)
+            formatted = format_daily_brief(result)
+        else:
+            result = build_focus_rescue(blocker=args.blocker, minutes=args.minutes, **options)
+            formatted = format_focus_rescue(result)
+    except DailyBriefError as error:
+        if args.json:
+            print(json.dumps({"status": "error", "error": str(error)}))
+        else:
+            print(str(error), file=sys.stderr)
+        return 2
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2) if args.json else formatted)
     return 0
 
 
