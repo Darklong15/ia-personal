@@ -25,7 +25,9 @@ from ai_workspace.conversation_bridge import (
     run_interactive_session,
 )
 from ai_workspace.local_memory import LocalMemory
-from ai_workspace.voice_emotion import ExpressionStateContract
+from ai_workspace.voice_emotion import ExpressionStateContract, create_expression_state
+from ai_workspace.web_chat_ui import WebChatSession
+from ai_workspace.workspace_manager import WorkspaceManager
 
 
 VOICE_CONFIG = Path(__file__).resolve().parents[1] / "config" / "voice.toml"
@@ -224,6 +226,86 @@ class LiveContextTests(unittest.TestCase):
             json.loads(request.kwargs["body"])["messages"][0]["content"]
             for request in self.transport.request.call_args_list
         ]
+
+    def test_workspace_switch_resets_local_history_and_updates_the_system_prompt(self):
+        manager = WorkspaceManager(self.root)
+        manager.create("curso", "academic", "private-context", True)
+        manager.create("taller", "work", "internal", False)
+        (manager.root / "curso" / "PROJECT_CONTEXT.md").write_text(
+            "# Entrega de Álgebra\n", encoding="utf-8"
+        )
+        bridge = self.bridge()
+        bridge.process_turn("historial previo")
+        bridge.set_workspace(manager.read_context("curso"))
+        self.assertEqual(bridge.chat_client.history, ())
+        bridge.process_turn("primer turno del curso")
+        prompt = self.system_prompts()[-1]
+        for detail in ("curso", "academic", "private-context", "allow_remote: false", "Álgebra"):
+            self.assertIn(detail, prompt)
+        bridge.set_workspace(manager.read_context("taller"))
+        self.assertEqual(bridge.chat_client.history, ())
+        bridge.process_turn("nuevo proyecto")
+        self.assertNotIn("Álgebra", self.system_prompts()[-1])
+        bridge.set_workspace(None)
+        self.assertEqual(bridge.chat_client.history, ())
+
+    def test_remote_routing_and_fail_closed_policy_with_injected_executors(self):
+        manager = WorkspaceManager(self.root)
+        manager.create("compartido", "personal", "public", True)
+        for name, privacy, consent in (
+            ("privado", "private-context", True), ("aislado", "local-only", True),
+            ("sin-permiso", "internal", False),
+        ):
+            manager.create(name, "work", privacy, consent)
+        executors = {
+            provider: Mock(return_value=json.dumps({"emotion": "neutral", "reply": provider}))
+            for provider in ("gemini_cli", "chatgpt")
+        }
+        bridge = self.bridge(
+            workspace_summary="memoria local privada",
+            provider_executors=executors, workspace_policy=manager.read_settings,
+        )
+        for name in ("privado", "aislado", "sin-permiso"):
+            for provider, execute in executors.items():
+                with self.subTest(name=name, provider=provider):
+                    bridge.set_workspace(manager.read_context("compartido"))
+                    bridge.set_provider(provider)
+                    self.assertEqual(bridge.process_turn("consulta").reply, provider)
+                    system, prompt = execute.call_args.args
+                    self.assertEqual(prompt, "consulta")
+                    self.assertIn("personal", system)
+                    self.assertNotIn("memoria local privada", system)
+                    execute.reset_mock()
+                    bridge.set_workspace(manager.read_context(name))
+                    self.assertEqual(bridge.active_provider, "local_llm")
+                    with self.assertRaises(ConversationBridgeError) as error:
+                        bridge.set_provider(provider)
+                    self.assertEqual(error.exception.code, "remote_provider_blocked")
+                    self.assertEqual(bridge.process_turn("solo local").reply, "Listo")
+                    execute.assert_not_called()
+
+        bridge.set_workspace(manager.read_context("compartido"))
+        bridge.set_provider("chatgpt")
+        (manager.root / "compartido" / "workspace.json").write_text(
+            "{}", encoding="utf-8"
+        )
+        with self.assertRaises(ConversationBridgeError) as error:
+            bridge.process_turn("permiso revocado")
+        self.assertEqual(error.exception.code, "remote_provider_blocked")
+        self.assertEqual(bridge.active_provider, "local_llm")
+        executors["chatgpt"].assert_not_called()
+
+        manifest = manager.root / "compartido" / "workspace.json"
+        manifest.write_text(json.dumps({
+            "name": "compartido", "tone": "personal",
+            "privacy_level": "public", "allow_remote": True,
+        }), encoding="utf-8")
+        with self.assertRaises(ConversationBridgeError) as error:
+            bridge.set_provider("chatgpt")
+        self.assertEqual(error.exception.code, "remote_provider_blocked")
+        bridge.set_workspace(manager.read_context("compartido"))
+        bridge.set_provider("chatgpt")
+        self.assertEqual(bridge.process_turn("permiso renovado").reply, "chatgpt")
 
     def test_system_prompt_tracks_session_capabilities(self) -> None:
         skills = self.root / ".agents" / "skills"
@@ -635,6 +717,101 @@ class ConversationBridgeTests(unittest.TestCase):
             }
             self.assertEqual(before, after)
             self.assertEqual(len(bridge.chat_client.history), 2)
+
+    def test_voice_face_timeline_tracks_playback_and_recovers_from_failures(self) -> None:
+        wav = _pcm_wav()
+        for mode, fault in (
+            ("off", None),
+            *((mode, fault) for mode in ("piper", "v14")
+              for fault in (None, "load", "synthesize", "invalid_audio", "play")),
+        ):
+            with self.subTest(mode=mode, fault=fault):
+                timeline = []
+                private_error = "private backend detail"
+
+                def synthesize(text, **kwargs):
+                    timeline.append("synthesize")
+                    if fault == "synthesize":
+                        raise RuntimeError(private_error)
+                    return b"" if fault == "invalid_audio" else wav
+
+                engine = Mock(synthesize=Mock(side_effect=synthesize))
+
+                def load_engine(voice_mode):
+                    self.assertEqual(voice_mode, mode)
+                    self.assertEqual(timeline, ["thinking"])
+                    if fault == "load":
+                        raise RuntimeError(private_error)
+                    return engine
+
+                def play(audio):
+                    timeline.append("play")
+                    self.assertEqual(audio, wav)
+                    if fault == "play":
+                        raise RuntimeError(private_error)
+
+                factory = Mock(side_effect=load_engine)
+                player = Mock(side_effect=play)
+                bridge = LiveConversationBridge(
+                    _FakeChat(), voice_mode=mode, tts_engine_factory=factory,
+                    audio_player=player,
+                )
+                session = WebChatSession(
+                    bridge, model="test-local",
+                    expression=create_expression_state(operational_state="idle", emotion="neutral"),
+                )
+                contracts = []
+                original_send = session.send
+
+                def send(contract):
+                    contracts.append(contract)
+                    timeline.append(contract.operational_state)
+                    return original_send(contract)
+
+                with (
+                    patch.object(session, "send", side_effect=send),
+                    patch("socket.socket", side_effect=AssertionError("unexpected socket")),
+                ):
+                    result = bridge.process_turn("Hola")
+
+                expected = ["thinking"]
+                if mode != "off" and fault != "load":
+                    expected.append("synthesize")
+                if mode == "off" or fault in (None, "play"):
+                    expected.append("speaking")
+                if mode != "off" and fault in (None, "play"):
+                    expected.append("play")
+                expected.append("idle")
+                self.assertEqual(timeline, expected)
+                self.assertEqual(
+                    [(c.operational_state, c.emotion, c.speaking) for c in contracts],
+                    [("thinking", "thinking", False)]
+                    + ([("speaking", "happy", True)] if "speaking" in expected else [])
+                    + [("idle", "happy", False)],
+                )
+                self.assertTrue(result.face_connected)
+                self.assertEqual(result.voice_played, mode != "off" and fault is None)
+                self.assertEqual(result.emotion, "happy")
+                if mode == "off":
+                    factory.assert_not_called()
+                else:
+                    factory.assert_called_once_with(mode)
+                if "synthesize" in expected:
+                    kwargs = {"emotion": "happy"} if mode == "v14" else {}
+                    engine.synthesize.assert_called_once_with("Hola", **kwargs)
+                else:
+                    engine.synthesize.assert_not_called()
+                if "play" in expected:
+                    player.assert_called_once_with(wav)
+                else:
+                    player.assert_not_called()
+                payload = session.turn_payload(result)
+                if fault is not None:
+                    self.assertIsInstance(payload["voice_warning"], str)
+                    self.assertIn("Piper" if mode == "piper" else "V14", payload["voice_warning"])
+                    self.assertNotIn(private_error, json.dumps(payload))
+                else:
+                    self.assertIsNone(payload["voice_warning"])
 
     def test_voice_audio_stays_in_memory_and_repl_commands_work(self) -> None:
         fake_tts = _FakeTts()

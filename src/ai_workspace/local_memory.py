@@ -42,10 +42,14 @@ class LocalMemory:
         self.database_path = self.workspace_dir / "memory.sqlite3"
 
     def index_markdown(self, project_dir: str | Path) -> list[dict[str, str]]:
+        return self.index_project_files(project_dir)
+
+    def index_project_files(self, project_dir: str | Path) -> list[dict[str, str]]:
         root = Path(project_dir)
         if not root.is_dir():
             raise LocalMemoryError("project directory does not exist")
         records: list[dict[str, str]] = []
+        documents = []
         for filename in MARKDOWN_FILES:
             path = root / filename
             if not path.is_file():
@@ -56,14 +60,10 @@ class LocalMemory:
             except (OSError, UnicodeDecodeError, ContextSummaryError) as error:
                 raise LocalMemoryError(f"cannot safely index {filename}") from error
             title = sanitize_text(_markdown_title(content, filename))
-            self._upsert(
-                source_type="markdown",
-                source_path=filename,
-                task_id=None,
-                title=title,
-                content=content,
-            )
+            documents.append((filename, None, title, content))
             records.append({"source_path": filename, "title": title})
+        if documents:
+            self._upsert_documents("markdown", documents)
         return records
 
     def index_summary(self, summary: ContextSummary, path: str | Path) -> None:
@@ -73,12 +73,9 @@ class LocalMemory:
         content = json.dumps(
             validated.to_dict(), ensure_ascii=False, separators=(",", ":"), sort_keys=True
         )
-        self._upsert(
-            source_type="summary",
-            source_path=f"summaries/{Path(path).name}",
-            task_id=validated.task_id,
-            title=validated.objective,
-            content=content,
+        self._upsert_documents(
+            "summary",
+            [(f"summaries/{Path(path).name}", validated.task_id, validated.objective, content)],
         )
 
     def search(self, query: str, *, limit: int = 10) -> list[dict[str, Any]]:
@@ -169,21 +166,17 @@ class LocalMemory:
             "indexed_files": [item[0] for item in files],
         }
 
-    def _upsert(
+    def _upsert_documents(
         self,
-        *,
         source_type: str,
-        source_path: str,
-        task_id: str | None,
-        title: str,
-        content: str,
+        documents: list[tuple[str, str | None, str, str]],
     ) -> None:
         self.workspace_dir.mkdir(parents=True, exist_ok=True)
         timestamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         try:
             with closing(self._connect(create=True)) as connection:
                 with connection:
-                    connection.execute(
+                    connection.executemany(
                         """
                         INSERT INTO documents (
                             workspace, source_type, source_path, task_id, title, content, indexed_at
@@ -195,15 +188,8 @@ class LocalMemory:
                             content = excluded.content,
                             indexed_at = excluded.indexed_at
                         """,
-                        (
-                            self.workspace,
-                            source_type,
-                            source_path,
-                            task_id,
-                            title,
-                            content,
-                            timestamp,
-                        ),
+                        ((self.workspace, source_type, *document, timestamp)
+                         for document in documents),
                     )
         except sqlite3.Error as error:
             raise LocalMemoryError("unable to update the local FTS5 index") from error

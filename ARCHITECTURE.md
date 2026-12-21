@@ -89,8 +89,11 @@ ia-personal/
 | API interna (`api_server.py`, `network_guard.py`, `remote_approvals.py`) | Consultas de solo lectura y verificación de aprobaciones remotas. Enlace Fail-Safe en loopback o interfaz privada validada, token de dispositivo y protección anti-replay. | Implementado |
 | Voz (`voice_pipeline.py`, `voice_emotion.py`) | STT Push-to-Talk y síntesis en RAM, Piper por defecto, V14 en GPU opcional y contrato v1.0 de 15 emociones y 10 estados operativos. | Implementado |
 | Interfaz visual (`face_simulator.py`, `face_style.py`) | Rostro 240×240 a 60 FPS, estilos y Character Packs 2D locales en loopback. | Implementado |
-| Conversación (`conversation_bridge.py`, `web_chat_ui.py`) | `chat-live` y `chat-ui` con Ollama en loopback, voz y micrófono opcionales, skills, perfil y notas auditables. | Implementado |
-| Organizador (`file_organizer.py`) | Plan de solo lectura, confirmación explícita en modo interactivo, cuarentena SHA-256 y reversión verificada por lote. | Implementado |
+| Conversación (`conversation_bridge.py`, `web_chat_ui.py`) | Voz y micrófono opcionales, skills, perfil y notas auditables. `chat-ui` sirve en loopback, integra el cambio en caliente de workspace y el enrutamiento multi-IA gobernado, y expone Brief, Rescue y Organize en solo lectura. | Implementado |
+| Workspaces (`workspace_manager.py`) | Gestiona los workspaces locales de `.ai-workspace/workspaces/<nombre>` para cambiarlos en caliente. | Implementado |
+| Vistas Troko (`troko_views.py`) | Gestiona el estado local sanitizado de Rostro, Pomodoro, Hoy, Hábitos y Recordatorios en 240×240. El rostro sincroniza `speaking` con la reproducción de audio. | Implementado |
+| Resumen y foco (`daily_brief.py`) | Compone el resumen diario y el plan de recuperación de foco en solo lectura, con inferencia opcional en loopback. | Implementado |
+| Organizador (`file_organizer.py`) | Auditoría y vista previa de solo lectura, perfiles adaptativos, Project Advisor y asesoramiento opcional por LLM en loopback con fallback determinista. La CLI mantiene confirmación interactiva, cuarentena SHA-256 y reversión por lote. | Implementado |
 | Memoria (`local_memory.py`, `context_summaries.py`) | Resúmenes sanitizados, índice Markdown con SQLite/FTS5, búsqueda offline y reanudación por workspace. | Implementado |
 | Validación | `unittest`, `scripts/check_repository.py`, `skills validate` y `providers validate`. | Implementado |
 
@@ -166,9 +169,17 @@ Las pruebas automáticas de CI no dependen de servicios de pago ni credenciales 
 - Catálogo de siete Agent Skills y organizador de archivos con cuarentena y
   reversión verificable.
 
-### Siguiente horizonte — Pulido interno (`v0.4.0`)
+### Fase 4B — Experiencia en PC (`v0.4.0`, completada)
 
-- Consolidación operativa y refinamiento de la experiencia en PC.
+- El enrutamiento de `chat-ui` bloquea destinos externos de forma fail-closed
+  en proyectos `private-context` y `local-only`.
+- Los endpoints loopback `/api/brief`, `/api/rescue`,
+  `/api/organize/audit` y `/api/organize/preview` son de solo lectura.
+  `chat-ui` nunca mueve ni borra archivos desde HTTP.
+- El modo `--smart` en Brief, Rescue y Organize usa exclusivamente un LLM
+  en loopback ($0), con fallback determinista.
+
+### Siguiente hito — Character Engine v2 y rediseño (`v0.5.0`)
 
 ### Fases posteriores — Hardware y distribución
 

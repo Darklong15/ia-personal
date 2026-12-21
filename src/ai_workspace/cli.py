@@ -5,12 +5,14 @@ from __future__ import annotations
 import argparse
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
+from functools import partial
 from importlib.util import find_spec
 import json
 from pathlib import Path
 import sys
 import tomllib
 from typing import Sequence
+from uuid import uuid4
 
 from .api_server import (
     ApiConfigurationError,
@@ -40,6 +42,10 @@ from .conversation_bridge import (
     run_interactive_session,
     validate_live_configuration,
 )
+from .daily_brief import (
+    DailyBriefError, build_daily_brief, build_focus_rescue, format_daily_brief,
+    format_focus_rescue,
+)
 from .doctor import DoctorReport, run_doctor
 from .execution_audit import (
     APPROVAL_VALUES,
@@ -55,6 +61,8 @@ from .file_organizer import (
     DEFAULT_ORGANIZE_CONFIG,
     FileOrganizerError,
     apply_organization_plan,
+    audit_directory,
+    format_audit_report,
     plan_organization,
     review_plan_interactively,
     undo_organization_batch,
@@ -76,6 +84,7 @@ from .local_execution import (
     LocalExecutionBoundary,
     LocalExecutionCatalog,
     LocalExecutionError,
+    current_git_branch,
 )
 from .local_llm_execution import (
     LocalLlmConfig,
@@ -102,6 +111,7 @@ from .face_simulator import (
 )
 from .face_style import DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
 from .web_chat_ui import WebChatServer, WebChatSession
+from .workspace_manager import WorkspaceManager
 from .voice_emotion import (
     EMOTION_CATALOG,
     EMOTION_CONTRACT_VERSION,
@@ -417,11 +427,33 @@ def build_parser() -> argparse.ArgumentParser:
     organize.add_argument("--manifests-dir", type=Path, default=DEFAULT_MANIFESTS_DIR)
     organize.add_argument("--batch-id", help="identificador del lote para --undo")
     organize.add_argument("--json", action="store_true", help="emite el resultado como JSON")
+    organize.add_argument("--profile", choices=("auto", "inbox", "media", "workspace", "project"), default="auto")
+    organize.add_argument("--max-depth", type=int, default=3, help="positive audit depth")
+    organize.add_argument("--clean-project-noise", action="store_true", help="opt in to root project noise cleanup")
+    organize.add_argument("--smart", action="store_true", help="local-only semantic grouping or audit advice")
+    organize.add_argument("--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG)
+    organize.add_argument("--model", help="in-memory local LLM model override")
     organize_mode = organize.add_mutually_exclusive_group()
+    organize_mode.add_argument("--audit", action="store_true", help="read-only directory audit")
     organize_mode.add_argument("--dry-run", action="store_true", help="muestra el plan sin escribir")
     organize_mode.add_argument("--apply", action="store_true", help="aplica sin pedir confirmación")
     organize_mode.add_argument("--interactive", action="store_true", help="revisa el plan antes de aplicar")
     organize_mode.add_argument("--undo", action="store_true", help="revierte el lote indicado o el último activo")
+
+    brief = subparsers.add_parser("brief", help="read-only daily executive brief")
+    rescue = subparsers.add_parser("rescue", help="read-only focus rescue plan")
+    for command in (brief, rescue):
+        command.add_argument("--workspace")
+        command.add_argument("--workspaces-root", type=Path, default=Path(".ai-workspace/workspaces"))
+        command.add_argument("--memory-root", type=Path, default=Path(".ai-workspace/memory"))
+        command.add_argument("--troko-file", type=Path, default=Path(".ai-workspace/troko_state.json"))
+        command.add_argument("--smart", action="store_true")
+        command.add_argument("--local-llm-config", type=Path, default=Path("config/local_llm.toml"))
+        command.add_argument("--model")
+        command.add_argument("--json", action="store_true")
+    brief.add_argument("--all", action="store_true")
+    rescue.add_argument("--blocker")
+    rescue.add_argument("--minutes", type=int, default=15)
 
     skills = subparsers.add_parser("skills", help="descubre y valida Agent Skills")
     skill_commands = skills.add_subparsers(dest="skills_command", required=True)
@@ -672,6 +704,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_approvals(args)
     if args.command == "audit":
         return _run_audit(args)
+    if args.command in {"brief", "rescue"}:
+        return _run_daily_planning(args)
     if args.command == "organize":
         return _run_organize(args)
     if args.command == "skills":
@@ -1213,6 +1247,108 @@ def _run_chat_live(args: argparse.Namespace) -> int:
         return 2
 
 
+def _chat_remote_turn(provider: str, system: str, prompt: str) -> str:
+    label = {"gemini_cli": "Gemini CLI", "chatgpt": "ChatGPT"}[provider]
+    try:
+        branch = current_git_branch(ROOT)
+        if branch == "main":
+            raise ConversationBridgeError(
+                "remote_provider_main_forbidden",
+                f"{label} está bloqueado en la rama main.",
+            )
+        policy = AutomaticPolicy.from_file(DEFAULT_CONFIG)
+        providers = ProviderRegistry.from_file(DEFAULT_PROVIDERS_CONFIG)
+        ledger = ExecutionAuditLedger(DEFAULT_AUDIT_LEDGER)
+        if provider == "gemini_cli":
+            config = GeminiCliConfig.from_file(DEFAULT_GEMINI_CONFIG, workspace_root=ROOT)
+            boundary = GeminiCliExecutionBoundary(
+                policy=policy, providers=providers, config=config, audit_ledger=ledger
+            )
+            output_tokens = 512
+        else:
+            config = ChatGptConfig.from_file(DEFAULT_CHATGPT_CONFIG, workspace_root=ROOT)
+            # A low/small/basic chat runs in fast mode. Budget and request the
+            # same output cap so provider defaults cannot exceed that policy.
+            output_tokens = min(
+                config.limits.max_output_tokens, policy.config["modes"]["fast"]["max_output_tokens"]
+            )
+            config = replace(config, limits=replace(config.limits, max_output_tokens=output_tokens))
+            boundary = ChatGptExecutionBoundary(
+                policy=policy, providers=providers, config=config, audit_ledger=ledger
+            )
+        text = f"{system}\n\nMensaje del usuario:\n{prompt}"
+        result = boundary.execute(
+            task=TaskProfile(risk="low", scope="small", depth="basic", branch=branch),
+            usage=BudgetUsage(
+                estimated_input_tokens=len(text.encode("utf-8")),
+                estimated_output_tokens=output_tokens,
+                estimated_cost_usd=0.10 if provider == "chatgpt" else 0.0,
+            ),
+            request=ExecutionRequest(task_id=f"chat-{uuid4().hex}", prompt=text),
+            capabilities=(),
+            allow_remote=True,
+        )
+        if result.succeeded and result.response is not None:
+            return result.response
+        reason = result.reason_code
+    except (ChatGptExecutionError, GeminiCliExecutionError) as error:
+        reason = error.code
+    except (OSError, ValueError, LocalExecutionError):
+        reason = "invalid_configuration"
+
+    if reason == "main_forbidden":
+        raise ConversationBridgeError(
+            "remote_provider_main_forbidden", f"{label} está bloqueado en la rama main."
+        )
+    if reason in {
+        "approval_invalid", "approval_required", "branch_mismatch", "no_chatgpt_provider",
+        "no_gemini_provider", "plan_hard_stop", "adapter_mismatch", "remote_required",
+    }:
+        raise ConversationBridgeError(
+            "remote_provider_policy_denied", f"La política de ejecución bloqueó {label}."
+        )
+    if reason == "credential_missing":
+        raise ConversationBridgeError(
+            "chatgpt_credential_missing", "Falta OPENAI_API_KEY. Configúrala antes de iniciar chat-ui."
+        )
+    if reason in {"credential_invalid", "credential_rejected"}:
+        raise ConversationBridgeError(
+            "remote_provider_unconfigured", "Revisa que OPENAI_API_KEY sea válida y esté activa."
+        )
+    if reason == "executable_not_found":
+        raise ConversationBridgeError(
+            "gemini_executable_not_found",
+            "No se encontró el ejecutable gemini. Instala Gemini CLI o configura executable_paths.",
+        )
+    if reason == "version_too_old":
+        raise ConversationBridgeError(
+            "gemini_version_too_old",
+            "La versión de Gemini CLI es insuficiente. Actualízala a minimum_version o posterior.",
+        )
+    if reason in {"invalid_version", "version_check_failed"}:
+        raise ConversationBridgeError(
+            "gemini_version_check_failed",
+            "No se pudo verificar la versión de Gemini CLI. Comprueba que gemini --version funcione.",
+        )
+    if reason in {
+        "invalid_chatgpt_config", "invalid_configuration", "invalid_gemini_config",
+        "unsafe_executable", "unsafe_workdir",
+    }:
+        raise ConversationBridgeError(
+            "remote_provider_unconfigured", f"Revisa la configuración de {label}."
+        )
+    if provider == "gemini_cli":
+        raise ConversationBridgeError(
+            "gemini_execution_failed",
+            "Gemini CLI falló durante el turno. Verifica la autenticación y que la ejecución "
+            "en modo no interactivo funcione.",
+        )
+    raise ConversationBridgeError(
+        "remote_provider_unavailable",
+        f"{label} no completó el turno. Revisa su configuración o sesión de acceso.",
+    )
+
+
 def _run_chat_ui(args: argparse.Namespace) -> int:
     from .web_chat_ui import _model_name
 
@@ -1248,9 +1384,22 @@ def _run_chat_ui(args: argparse.Namespace) -> int:
             result["browser_opened"] = result["microphone_opened"] = False
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
-        bridge = build_live_bridge(**options, offline_voice=True)
+        manager = WorkspaceManager(DEFAULT_MEMORY_ROOT, ROOT / "docs" / "templates")
+        # Managed context follows workspace selection rather than the original local client.
+        options["workspace"] = None
+        bridge = build_live_bridge(
+            **options,
+            offline_voice=True,
+            provider_executors={
+                provider: partial(_chat_remote_turn, provider) for provider in ("gemini_cli", "chatgpt")
+            },
+            workspace_policy=manager.read_settings,
+        )
+        if args.workspace is not None:
+            bridge.set_workspace(manager.read_context(args.workspace))
         session = WebChatSession(
             bridge, model=bridge.chat_client.config.model, expression=config.expression,
+            workspace_manager=manager,
         )
         with WebChatServer(config, session) as server:
             print(json.dumps({"url": server.url}), flush=True)
@@ -1449,10 +1598,44 @@ def _run_voice_simulate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_daily_planning(args: argparse.Namespace) -> int:
+    options = dict(
+        workspace=args.workspace, workspaces_root=args.workspaces_root,
+        memory_root=args.memory_root, troko_file=args.troko_file, smart=args.smart,
+        local_llm_config=args.local_llm_config, model_override=args.model,
+    )
+    try:
+        if args.command == "brief":
+            result = build_daily_brief(include_all=args.all, **options)
+            formatted = format_daily_brief(result)
+        else:
+            result = build_focus_rescue(blocker=args.blocker, minutes=args.minutes, **options)
+            formatted = format_focus_rescue(result)
+    except DailyBriefError as error:
+        if args.json:
+            print(json.dumps({"status": "error", "error": str(error)}))
+        else:
+            print(str(error), file=sys.stderr)
+        return 2
+    print(json.dumps(result.to_dict(), ensure_ascii=False, indent=2) if args.json else formatted)
+    return 0
+
+
 def _run_organize(args: argparse.Namespace) -> int:
     preview = None
+    report = None
     try:
-        if args.undo:
+        if args.smart and args.undo:
+            raise FileOrganizerError("--smart cannot be combined with --undo")
+        if args.clean_project_noise and (args.audit or args.undo):
+            raise FileOrganizerError("--clean-project-noise cannot be combined with --audit or --undo")
+        if args.audit:
+            if args.source is None or args.batch_id is not None:
+                raise FileOrganizerError("--audit requires --source and does not accept --batch-id")
+            report = audit_directory(args.source, args.config, max_depth=args.max_depth, smart=args.smart,
+                                     local_llm_config=args.local_llm_config, model_override=args.model)
+            result = {"status": "audit", **report.to_dict()}
+        elif args.undo:
             if args.source is not None or args.target is not None:
                 raise FileOrganizerError("--undo obtiene el origen y destino del manifiesto")
             result = undo_organization_batch(args.manifests_dir, args.batch_id)
@@ -1461,7 +1644,9 @@ def _run_organize(args: argparse.Namespace) -> int:
                 raise FileOrganizerError("--batch-id requiere --undo")
             if args.source is None or args.target is None:
                 raise FileOrganizerError("El escaneo requiere --source y --target existentes")
-            plan = plan_organization(args.source, args.target, args.config)
+            plan = plan_organization(args.source, args.target, args.config, profile=args.profile,
+                                     clean_project_noise=args.clean_project_noise, smart=args.smart,
+                                     local_llm_config=args.local_llm_config, model_override=args.model)
             if args.interactive:
                 plan = review_plan_interactively(
                     plan, input_fn=input, output_stream=sys.stderr if args.json else sys.stdout
@@ -1482,6 +1667,8 @@ def _run_organize(args: argparse.Namespace) -> int:
 
     if args.json:
         print(json.dumps(result, indent=2))
+    elif report is not None:
+        print(format_audit_report(report))
     elif preview is not None:
         print(preview.to_table())
     else:
@@ -1492,6 +1679,13 @@ def _run_organize(args: argparse.Namespace) -> int:
             print(f"Archivos movidos: {len(result['operations'])}")
         if "restored" in result:
             print(f"Archivos restaurados: {len(result['restored'])}")
+        if "smart_reason" in result:
+            print("Smart:", {key: result[key] for key in
+                             ("smart_used", "smart_model", "smart_fallback", "smart_reason")})
+        for warning in result.get("warnings", []):
+            print(warning)
+        for name in result.get("skipped_sensitive", []):
+            print(f"Sensible omitido: {name!r}")
         for operation in result.get("skipped", []):
             print(f"Omitido {operation['destination']!r}. {operation['reason']!r}")
         if "error" in result:

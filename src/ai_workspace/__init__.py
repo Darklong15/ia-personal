@@ -117,7 +117,21 @@ from .skill_registry import (
     SkillRegistryError,
     SkillValidationIssue,
 )
+from .daily_brief import (
+    DailyBrief, FocusRescuePlan, DailyBriefError, build_daily_brief, build_focus_rescue,
+    format_daily_brief, format_focus_rescue,
+)
 from .file_organizer import (
+    AuditReport,
+    SmartAuditAdvice,
+    SmartOrganizerSettings,
+    DetectedProfile,
+    ProjectAdvice,
+    ProjectNoiseCandidate,
+    advise_project,
+    audit_directory,
+    detect_directory_profile,
+    format_audit_report,
     FileOrganizerError,
     OrganizationOperation,
     OrganizationPlan,
@@ -153,6 +167,13 @@ from .voice_emotion import (
 )
 
 __all__ = [
+    "DailyBrief",
+    "FocusRescuePlan",
+    "DailyBriefError",
+    "build_daily_brief",
+    "build_focus_rescue",
+    "format_daily_brief",
+    "format_focus_rescue",
     "ChatGptConfig",
     "ChatGptExecutionBoundary",
     "ChatGptExecutionError",
@@ -246,6 +267,16 @@ __all__ = [
     "SkillRegistry",
     "SkillRegistryError",
     "SkillValidationIssue",
+    "AuditReport",
+    "SmartAuditAdvice",
+    "SmartOrganizerSettings",
+    "DetectedProfile",
+    "ProjectAdvice",
+    "ProjectNoiseCandidate",
+    "advise_project",
+    "audit_directory",
+    "detect_directory_profile",
+    "format_audit_report",
     "FileOrganizerError",
     "OrganizationOperation",
     "OrganizationPlan",

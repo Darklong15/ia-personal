@@ -370,6 +370,7 @@ __AVATAR_START__
 <div class="viewport"><canvas width="240" height="240" aria-label="Digital eyes"></canvas></div>
 <figcaption><span>240 × 240 px</span><button id="zoom" aria-pressed="false">Zoom 1x / 2x</button></figcaption>
 </figure>
+__CANVAS_CONTROLS__
 <aside aria-label="Expression and style controls">
 <section><h2 id="emotion-title">Emotion</h2>
 <div class="buttons" id="emotion" role="group" aria-labelledby="emotion-title"></div></section>
@@ -1452,6 +1453,7 @@ function render(now) {
   if (now + .5 < nextFrame) return;
   nextFrame += frameInterval;
   if (nextFrame <= now) nextFrame = now + frameInterval;
+__BEFORE_FACE__
   const {eyes, weights, rhythm} = sample(now);
   const state = Object.fromEntries(states.map((name, i) => [name, weights[i]]));
   const t = now / 1000;
@@ -1530,6 +1532,7 @@ requestAnimationFrame(render);
 def render_face_page(
     *, css: str = "", avatar_start: str = "", avatar_end: str = "",
     script: str = "", start_poll: str = "poll();", title: str = "Digital eyes",
+    canvas_controls: str = "", before_face: str = "",
 ) -> bytes:
     """Compose the shared canvas and its controls using trusted page fragments."""
     return (
@@ -1538,6 +1541,8 @@ def render_face_page(
         .replace("__EXTRA_CSS__", css)
         .replace("__AVATAR_START__", avatar_start)
         .replace("__AVATAR_END__", avatar_end)
+        .replace("__CANVAS_CONTROLS__", canvas_controls)
+        .replace("__BEFORE_FACE__", before_face)
         .replace("__EXTRA_SCRIPT__", script)
         .replace("__START_POLL__", start_poll)
         .encode("utf-8")

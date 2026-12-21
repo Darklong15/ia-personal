@@ -7,6 +7,7 @@ from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field
 from importlib.util import find_spec
 import json
+from pathlib import Path, PureWindowsPath
 import re
 from threading import Event, Lock, Thread
 from typing import Callable
@@ -19,18 +20,45 @@ from .conversation_bridge import (
     LiveConversationBridge,
     sanitize_text,
 )
+from .daily_brief import (
+    DEFAULT_LOCAL_LLM_CONFIG,
+    DailyBriefError,
+    build_daily_brief,
+    build_focus_rescue,
+    format_daily_brief,
+    format_focus_rescue,
+)
 from .face_simulator import (
     FaceSimulatorConfig,
+    FaceSimulatorError,
     FaceSimulatorServer,
     _FaceRequestHandler,
     _unique_fields,
     render_face_page,
 )
 from .face_style import FaceStyleConfig
+from .file_organizer import FileOrganizerError, audit_directory, format_audit_report, plan_organization
+from .local_llm_execution import LocalLlmConfig, LocalLlmTransport
+from .troko_views import MAX_TITLE, VIEWS, TrokoStore, summarize_today
 from .voice_emotion import ExpressionStateContract, create_expression_state
+from .workspace_manager import WorkspaceError, WorkspaceManager
 
 
 MAX_REQUEST_BYTES = 16 * 1024
+_TROKO_POSTS = {"/api/troko/" + section: section for section in (
+    "view", "pomodoro", "habits", "reminders",
+)}
+_TOOL_FIELDS = {
+    "/api/brief": {"workspace", "all"},
+    "/api/rescue": {"workspace", "blocker", "minutes"},
+    "/api/organize/audit": {"source", "max_depth"},
+    "/api/organize/preview": {"source", "target", "profile", "clean_project_noise"},
+}
+_TOOL_ERRORS = {
+    "invalid_minutes": "El bloque debe durar entre 5 y 60 minutos.",
+    "unsafe_blocker": "Introduce un bloqueo breve y sin información privada.",
+    "workspace_and_all_conflict": "Elige un workspace o todos.",
+}
 _MODEL_NAME = re.compile(r"[\w.-]+(?::[\w.-]+)?(?:/[\w.-]+(?::[\w.-]+)?)*", re.ASCII)
 _ABSOLUTE_PATH = re.compile(
     r"""(?<![\w:/<])(?:[A-Za-z]:[/\\]|\\\\|/(?!/))(?!\s)[^\s`"'<>|,;()]+"""
@@ -44,6 +72,20 @@ _VOICE_WARNINGS = {
         "Falló la voz local con V14 (GPU). Verifica el extra [voice-gpu], el modelo "
         "y la referencia de voz locales, y la VRAM libre. Si usas qwen2.5:7b, "
         "prueba Piper en CPU."
+    ),
+}
+_LOCAL_CHAT_ERRORS = {
+    "local_llm_unavailable": (
+        "No se pudo conectar con Ollama. Verifica que esté en ejecución y accesible "
+        "en la dirección configurada (por defecto, 127.0.0.1:11434)."
+    ),
+    "local_llm_model_not_found": (
+        "Ollama no encontró el modelo seleccionado. Instálalo con ollama pull "
+        "o selecciona uno que ya esté instalado."
+    ),
+    "local_llm_rejected": (
+        "Ollama rechazó el turno. Revisa que el modelo esté disponible y que el "
+        "servicio admita la API de chat."
     ),
 }
 
@@ -92,10 +134,17 @@ class WebChatSession:
     """An in-process expression sink and one serialized local conversation."""
 
     def __init__(
-        self, bridge: LiveConversationBridge, *, model: str, expression: ExpressionStateContract
+        self,
+        bridge: LiveConversationBridge,
+        *,
+        model: str,
+        expression: ExpressionStateContract,
+        workspace_manager: WorkspaceManager | None = None,
     ) -> None:
         self.bridge = bridge
         self.model = _model_name(model)
+        self.workspace_manager = workspace_manager or WorkspaceManager()
+        self.troko = TrokoStore(self.workspace_manager.memory_root)
         self._expressions = deque([(0, expression)], maxlen=24)
         self._expression_lock = Lock()
         self.operation = Lock()
@@ -166,6 +215,42 @@ class WebChatSession:
             "notes_in_prompt": snapshot["notes_in_prompt"],
         }
 
+    def workspaces(self) -> dict[str, object]:
+        active = self.bridge.active_workspace
+        return {
+            "workspaces": [asdict(item) for item in self.workspace_manager.list_workspaces()],
+            "active_workspace": asdict(active.settings) if active is not None else None,
+            "active_provider": self.bridge.active_provider,
+            "remote_allowed": self.bridge.remote_allowed,
+        }
+
+    def select_workspace(self, name: str | None) -> dict[str, object]:
+        workspace = self.workspace_manager.read_context(name) if name is not None else None
+        self.bridge.set_workspace(workspace)
+        return self.workspaces()
+
+    def troko_snapshot(self, section: str | None = None, data: dict | None = None) -> dict:
+        snapshot = self.troko.update(section, data)
+        active = self.bridge.active_workspace
+        tasks = self.workspace_manager.read_tasks(active.settings.name) if active else None
+        return snapshot | {"today": summarize_today(tasks, selected=active is not None)}
+
+    def reindex_workspace(self) -> dict[str, object]:
+        workspace = self.bridge.active_workspace
+        if workspace is None:
+            raise WorkspaceError("no_active_workspace")
+        name = workspace.settings.name
+        indexed = self.workspace_manager.reindex(name)
+        return self.select_workspace(name) | {"indexed": len(indexed)}
+
+    def check_route(self, route: object) -> None:
+        workspace = self.bridge.active_workspace
+        if route != {
+            "workspace": workspace.settings.name if workspace is not None else None,
+            "provider": self.bridge.active_provider,
+        }:
+            raise _RequestError(409, "El proyecto o proveedor cambió. Revisa la selección.")
+
     def configure(self, change: dict[str, object]) -> dict[str, object]:
         if not change or change.keys() - {"skill", "model", "voice"}:
             raise ValueError("invalid configuration keys")
@@ -208,10 +293,16 @@ class WebChatSession:
         self.send(create_expression_state(operational_state="listening", emotion="curious"))
         return self.turn_payload(self.bridge.process_turn(prompt))
 
-    def start_mic(self) -> dict[str, bool]:
+    def start_mic(self, *, route: object = None) -> dict[str, bool]:
         with self._capture_lock:
             if self._closed or not self.operation.acquire(blocking=False):
                 raise _RequestError(409, "Ya hay una operación en curso.")
+            if route is not None:
+                try:
+                    self.check_route(route)
+                except _RequestError:
+                    self.operation.release()
+                    raise
             capture = self._capture = _Capture()
             try:
                 Thread(target=self._voice_turn, args=(capture,), daemon=True).start()
@@ -285,14 +376,20 @@ class _WebChatHandler(_FaceRequestHandler):
             pack["name"] = _public_text(pack["name"])
         return payload
 
-    def _read_object(self) -> dict[str, object]:
+    def _read_object(self, *, optional: bool = False) -> dict[str, object]:
         origins = self.headers.get_all("Origin")
         lengths = self.headers.get_all("Content-Length", [])
         if (
             (origins is not None and origins != [self.server.url])
             or self.headers.get_all("Transfer-Encoding") is not None
-            or len(self.headers.get_all("Content-Type", [])) != 1
-            or self.headers.get_content_type() != "application/json"
+        ):
+            raise ValueError("invalid headers")
+        content_types = self.headers.get_all("Content-Type", [])
+        json_content = len(content_types) == 1 and self.headers.get_content_type() == "application/json"
+        if optional and lengths in ([], ["0"]) and (not content_types or json_content):
+            return {}
+        if (
+            not json_content
             or len(lengths) != 1
             or not lengths[0].isascii()
             or not lengths[0].isdecimal()
@@ -315,8 +412,28 @@ class _WebChatHandler(_FaceRequestHandler):
             result = action()
         except _RequestError as error:
             self._json(error.status, {"error": str(error)})
+        except WorkspaceError as error:
+            status = {"workspace_exists": 409, "workspace_not_found": 404}.get(error.code, 400)
+            self._json(status, {"error": error.code})
         except ConversationBridgeError as error:
-            unavailable = {"mic_unavailable", "stt_unavailable", "local_llm_unavailable"}
+            if error.code == "remote_provider_blocked":
+                self._json(403, {
+                    "error": error.code,
+                    "message": "Este proyecto bloquea proveedores remotos. Usa Ollama.",
+                })
+                return
+            if error.code in _LOCAL_CHAT_ERRORS:
+                self._json(503, {"error": _LOCAL_CHAT_ERRORS[error.code], "code": error.code})
+                return
+            if error.code in {
+                "remote_provider_unavailable", "remote_provider_unconfigured",
+                "remote_provider_main_forbidden", "remote_provider_policy_denied",
+                "chatgpt_credential_missing", "gemini_executable_not_found",
+                "gemini_version_too_old", "gemini_version_check_failed", "gemini_execution_failed",
+            }:
+                self._json(503, {"error": str(error), "code": error.code})
+                return
+            unavailable = {"mic_unavailable", "stt_unavailable"}
             self._json(
                 503 if error.code in unavailable else 400,
                 {"error": "El servicio local no está disponible." if error.code in unavailable
@@ -344,6 +461,10 @@ class _WebChatHandler(_FaceRequestHandler):
             self._run(self.server.session.expression_events)
         elif self.path == "/api/memory":
             self._run(self.server.session.memory)
+        elif self.path == "/api/workspaces":
+            self._run(self.server.session.workspaces)
+        elif self.path == "/api/troko":
+            self._run(self.server.session.troko_snapshot)
         else:
             super().do_GET()
 
@@ -354,32 +475,142 @@ class _WebChatHandler(_FaceRequestHandler):
         if self.path in {"/api/style", "/api/expression"}:
             super().do_POST()
             return
+        if self.path in _TOOL_FIELDS:
+            self._run(self._read_only_tool)
+            return
+        if self.path in _TROKO_POSTS:
+            self._run(lambda: self.server.session.troko_snapshot(
+                _TROKO_POSTS[self.path], self._read_object(),
+            ))
+            return
         if self.path not in {
             "/api/chat", "/api/chat/reset", "/api/config", "/api/memory/remember",
             "/api/memory/forget", "/api/mic/start", "/api/mic/stop",
+            "/api/workspaces", "/api/workspaces/select", "/api/workspaces/reindex",
+            "/api/provider",
         }:
             self.send_error(404)
             return
         self._run(self._post)
 
+    @staticmethod
+    def _tool_path(value: object) -> str:
+        if type(value) is not str or not value.strip() or any(ord(char) < 32 for char in value):
+            raise FileOrganizerError("invalid path")
+        value.encode("utf-8")
+        windows_path = PureWindowsPath(value)
+        # Block network shares, device paths and drive-relative lookups before filesystem access.
+        spelling = value.replace("\\", "/").casefold()
+        if (
+            spelling.startswith(("//", "/etc/")) or spelling == "/etc"
+            or ".." in windows_path.parts
+            or (windows_path.drive and not Path(value).is_absolute())
+        ):
+            raise FileOrganizerError("invalid path")
+        return value
+
+    def _read_only_tool(self) -> dict[str, object]:
+        try:
+            is_brief = self.path == "/api/brief"
+            is_rescue = self.path == "/api/rescue"
+            data = self._read_object(optional=is_brief or is_rescue)
+            if data.keys() - (_TOOL_FIELDS[self.path] | {"smart", "model"}):
+                raise ValueError("unexpected fields")
+            for flag in ("all", "smart", "clean_project_noise"):
+                if flag in data and type(data[flag]) is not bool:
+                    raise ValueError("invalid flag")
+            session = self.server.session
+            model = _model_name(data["model"]) if "model" in data else None
+            local_config = getattr(session.bridge.chat_client, "config", None)
+            llm_options = {
+                "smart": data.get("smart", False),
+                "model_override": model,
+                "local_llm_config": (
+                    local_config if isinstance(local_config, LocalLlmConfig) else DEFAULT_LOCAL_LLM_CONFIG
+                ),
+                "transport": self.server.transport,
+            }
+            if is_brief or is_rescue:
+                workspace = data.get("workspace")
+                include_all = data.get("all", False)
+                if workspace is not None:
+                    if type(workspace) is not str:
+                        raise ValueError("invalid workspace")
+                    workspace.encode("utf-8")
+                elif not include_all:
+                    active = session.bridge.active_workspace
+                    workspace = active.settings.name if active is not None else None
+                manager = session.workspace_manager
+                options = dict(
+                    workspace=workspace, workspaces_root=manager.root,
+                    memory_root=manager.memory_root / "memory", troko_file=session.troko.path,
+                    **llm_options,
+                )
+                if is_brief:
+                    brief = build_daily_brief(include_all=include_all or workspace is None, **options)
+                    return {"brief": brief.to_dict(), "formatted": format_daily_brief(brief)}
+                rescue = build_focus_rescue(
+                    blocker=data.get("blocker"), minutes=data.get("minutes", 15), **options,
+                )
+                return {"rescue": rescue.to_dict(), "formatted": format_focus_rescue(rescue)}
+
+            source = self._tool_path(data.get("source"))
+            if self.path == "/api/organize/audit":
+                audit = audit_directory(source, max_depth=data.get("max_depth", 3), **llm_options)
+                return {"audit": audit.to_dict(), "formatted": format_audit_report(audit)}
+            target = self._tool_path(data.get("target"))
+            profile = data.get("profile", "auto")
+            if type(profile) is not str:
+                raise ValueError("invalid profile")
+            plan = plan_organization(
+                source, target, profile=profile,
+                clean_project_noise=data.get("clean_project_noise", False), **llm_options,
+            )
+            return {"plan": plan.to_dict(), "formatted": plan.to_table(), "read_only": True}
+        except DailyBriefError as error:
+            raise _RequestError(400, _TOOL_ERRORS.get(str(error), "La solicitud no es válida.")) from None
+        except (FileOrganizerError, OSError):
+            raise _RequestError(400, "Revisa las carpetas y las opciones de organización.") from None
+        except (ValueError, RecursionError):
+            raise _RequestError(400, "La solicitud no es válida.") from None
+
     def _post(self) -> dict[str, object]:
         data = self._read_object()
         session = self.server.session
-        if self.path in {"/api/chat/reset", "/api/mic/start", "/api/mic/stop"} and data:
+        route = data.pop("route", None) if self.path in {"/api/chat", "/api/mic/start"} else None
+        if self.path in {
+            "/api/chat/reset", "/api/mic/start", "/api/mic/stop", "/api/workspaces/reindex",
+        } and data:
             raise ValueError("expected an empty object")
         if self.path == "/api/mic/start":
-            return session.start_mic()
+            return session.start_mic(route=route)
         if self.path == "/api/mic/stop":
             return session.stop_mic()
         if not session.operation.acquire(blocking=False):
             raise _RequestError(409, "Ya hay una operación en curso.")
         try:
+            if self.path == "/api/workspaces":
+                if data.keys() != {"name", "tone", "privacy_level", "allow_remote"}:
+                    raise WorkspaceError("invalid_workspace_policy")
+                workspace = session.workspace_manager.create(**data)
+                return session.workspaces() | {"created": asdict(workspace)}
+            if self.path == "/api/workspaces/select":
+                if data.keys() != {"name"}:
+                    raise WorkspaceError("invalid_workspace_name")
+                return session.select_workspace(data["name"])
+            if self.path == "/api/workspaces/reindex":
+                return session.reindex_workspace()
+            if self.path == "/api/provider":
+                session.bridge.set_provider(self._required_text(data, "provider"))
+                return session.workspaces()
             if self.path == "/api/config":
                 return session.configure(data)
             if self.path == "/api/chat/reset":
                 session.bridge.reset()
                 return {"reset": True}
             if self.path == "/api/chat":
+                if route is not None:
+                    session.check_route(route)
                 prompt = self._required_text(data, "text")
                 return session.text_turn(prompt)
             if self.path == "/api/memory/remember":
@@ -404,8 +635,14 @@ class WebChatServer(FaceSimulatorServer):
 
     request_handler = _WebChatHandler
 
-    def __init__(self, config: FaceSimulatorConfig, session: WebChatSession) -> None:
+    def __init__(
+        self, config: FaceSimulatorConfig, session: WebChatSession, *,
+        transport: LocalLlmTransport | None = None,
+    ) -> None:
+        if config.host != "127.0.0.1":
+            raise FaceSimulatorError("chat-ui requires 127.0.0.1")
         self.session = session
+        self.transport = transport
         super().__init__(config)
 
     @property
@@ -440,6 +677,22 @@ h1 { font-size: 1.65rem; letter-spacing: -.025em; }
 .avatar section { margin: 16px 0 0; }
 .avatar .viewport { max-width: calc(100% - 8px); margin: auto; }
 .avatar .style-grid { grid-template-columns: 1fr; }
+.avatar.troko-open aside { display: none; }
+#troko-controls { margin: 10px auto; max-width: 330px; }
+#troko-controls label { color: var(--muted); font-size: 13px; }
+.troko-form, .troko-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; }
+.troko-form { margin-top: 8px; }
+.troko-form label { display: grid; gap: 4px; }
+.troko-form input[type="number"] { width: 64px; }
+.troko-form input:not([type]) { width: 100%; min-width: 0; }
+#troko-controls [hidden] { display: none; }
+#troko-controls ul { list-style: none; padding: 0; }
+#troko-controls li { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
+#troko-controls li label { flex: 1; overflow-wrap: anywhere; }
+#troko-status { color: #ffbcaa; margin: 6px 0; }
+#troko-status:empty { display: none; }
+.troko-readable { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; }
 .badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
 .badge { border: 1px solid #42617b; background: #1d3046; border-radius: 100px;
   padding: 4px 10px; font: 13px system-ui, sans-serif; }
@@ -447,7 +700,9 @@ h1 { font-size: 1.65rem; letter-spacing: -.025em; }
 .conversation { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .chat-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .chat-controls label { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
-.chat-controls input { width: 150px; }
+.chat-controls input:not([type]) { width: 150px; }
+#workspace-fields { margin: 8px 0 0; padding: 8px; border: 1px solid var(--edge); }
+#workspace-fields .remote-consent { display: flex; align-items: center; }
 input:not([type]), textarea { color: inherit; background: #101622; border: 1px solid #4b586f;
   border-radius: 7px; font: inherit; padding: 7px 9px; box-sizing: border-box; }
 button { border-radius: 7px; min-height: 30px; }
@@ -469,7 +724,24 @@ textarea:focus-visible, select:focus-visible { outline: 2px solid #38F2FF; }
 #send { justify-self: end; background: #8fddf3; color: #10202d; border-color: #8fddf3; }
 #mic[aria-pressed="true"] { background: #702d40; border-color: #f895ad; }
 #chat-status, #memory-status { margin: 0; color: #ffbcaa; min-height: 1.2em; }
-.memory summary { cursor: pointer; }
+.memory summary, .local-tools summary { cursor: pointer; }
+.local-tools { min-width: 0; background: var(--surface); border: 1px solid var(--edge);
+  border-radius: 14px; padding: 12px 16px; }
+.tool-tabs, .tool-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 10px; }
+.tool-tabs button[aria-pressed="true"] { border-color: #8fddf3; }
+.tool-form[hidden] { display: none; }
+.tool-field { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
+.tool-path { flex: 1 1 180px; min-width: 0; }
+.tool-field input { width: 100%; }
+.tool-check { align-self: center; }
+#organize-notice { flex-basis: 100%; color: var(--muted); margin: 4px 0 0; }
+.tool-status { color: #ffbcaa; margin: 8px 0 0; }
+.tool-status:empty, .tool-result:empty { display: none; }
+.tool-result { overflow: auto; max-height: 360px; margin-top: 10px; padding: 10px 12px;
+  background: #101622; border: 1px solid var(--edge); border-radius: 9px; overflow-wrap: anywhere; }
+.tool-result h3, .tool-result h4, .tool-result p, .tool-result ul { margin: 6px 0; }
+.tool-result table { border-collapse: collapse; width: 100%; }
+.tool-result th, .tool-result td { padding: 5px 8px; border-bottom: 1px solid var(--edge); text-align: left; }
 .memory ul { padding: 0; list-style-type: none; }
 .memory li { border-top: 1px solid var(--edge); padding: 8px 0; overflow-wrap: anywhere; }
 .memory li code { display: block; color: var(--muted); margin-bottom: 4px; }
@@ -491,10 +763,80 @@ _AVATAR_START = """
 </div>
 """
 
+_TROKO_LABELS = ("Rostro", "Pomodoro", "Hoy", "Hábitos", "Recordatorios")
+_TROKO_CONTROLS = f"""
+<div id="troko-controls">
+  <label>Vista <select id="troko-view" disabled>
+    {''.join(f'<option value="{view}">{label}</option>' for view, label in zip(VIEWS, _TROKO_LABELS))}
+  </select></label>
+  <div id="troko-pomodoro" hidden>
+    <div class="troko-actions">
+      <button type="button" id="troko-start">Iniciar</button>
+      <button type="button" id="troko-pause">Pausar</button>
+      <button type="button" id="troko-reset">Reiniciar</button>
+    </div>
+    <form id="troko-configure" class="troko-form">
+      <label>Trabajo (min) <input id="troko-work" type="number" min="1" max="90" required></label>
+      <label>Descanso (min) <input id="troko-break" type="number" min="1" max="30" required></label>
+      <button type="submit">Aplicar</button>
+    </form>
+  </div>
+  <div id="troko-today" hidden>
+    <button type="button" id="troko-refresh">Actualizar</button>
+    <p class="troko-readable" id="troko-tasks"></p>
+  </div>
+  <div id="troko-habits" hidden>
+    <form id="troko-add-habit" class="troko-form">
+      <label>Nuevo hábito <input id="troko-habit-title" maxlength="{MAX_TITLE}" required></label>
+      <button type="submit">Añadir</button>
+    </form>
+    <ul id="troko-habit-list" aria-label="Hábitos"></ul>
+  </div>
+  <div id="troko-reminders" hidden>
+    <form id="troko-add-reminder" class="troko-form">
+      <label>Nuevo recordatorio <input id="troko-reminder-title" maxlength="{MAX_TITLE}" required></label>
+      <label>Hora opcional <input id="troko-reminder-time" type="time"></label>
+      <button type="submit">Añadir</button>
+    </form>
+    <ul id="troko-reminder-list" aria-label="Recordatorios"></ul>
+  </div>
+  <p id="troko-status" role="status"></p>
+</div>
+"""
+
 _AVATAR_END = """
 </div>
 <div class="chat-column">
 <section class="conversation" aria-label="Conversación">
+<div class="chat-controls">
+  <label>Proyecto <select id="chat-workspace"><option value="">Sin proyecto</option></select></label>
+  <button type="button" id="workspace-reindex" disabled>Reindexar</button>
+  <label>Proveedor <select id="chat-provider">
+    <option value="local_llm">Ollama local ($0)</option>
+    <option value="gemini_cli">Gemini CLI</option>
+    <option value="chatgpt">ChatGPT</option>
+  </select></label>
+  <span class="badge" id="workspace-badge" aria-live="polite"></span>
+</div>
+<details id="workspace-new">
+  <summary>+ Nuevo</summary>
+  <form id="workspace-form">
+    <fieldset id="workspace-fields" class="chat-controls">
+      <legend>Nuevo proyecto</legend>
+      <label>Nombre <input id="workspace-name" required pattern="[a-z0-9][a-z0-9_&#92;-]{0,47}"
+        maxlength="48" placeholder="mi-proyecto" autocomplete="off"></label>
+      <label>Tono <select id="workspace-tone"><option>work</option><option>academic</option>
+        <option>personal</option></select></label>
+      <label>Privacidad <select id="workspace-privacy">
+        <option>local-only</option><option>private-context</option>
+        <option>internal</option><option>public</option>
+      </select></label>
+      <label class="remote-consent"><input type="checkbox" id="workspace-remote" disabled>
+        Permitir proveedores remotos</label>
+      <button type="submit">Crear y activar</button>
+    </fieldset>
+  </form>
+</details>
 <div class="chat-controls">
   <label>Skill <select id="chat-skill"><option value="">Off</option></select></label>
   <label>Voz <select id="chat-voice"><option>off</option><option>piper</option><option>v14</option></select></label>
@@ -513,6 +855,44 @@ _AVATAR_END = """
   <button type="submit" id="send">Enviar</button>
 </form>
 </section>
+<details class="local-tools" id="local-tools">
+  <summary>Herramientas locales</summary>
+  <div class="tool-tabs" role="group" aria-label="Herramientas locales">
+    <button type="button" id="tool-brief" aria-controls="brief-form" aria-pressed="true">Brief</button>
+    <button type="button" id="tool-rescue" aria-controls="rescue-form" aria-pressed="false">Rescue</button>
+    <button type="button" id="tool-organize" aria-controls="organize-form" aria-pressed="false">Organize (Solo lectura)</button>
+  </div>
+  <form id="brief-form" class="tool-form">
+    <label class="tool-field">Alcance <select id="brief-scope">
+      <option value="active">Workspace activo</option><option value="all">Todos los workspaces</option>
+    </select></label>
+    <label class="tool-check"><input type="checkbox" id="brief-smart"> Smart (LLM local $0)</label>
+    <button type="submit">Generar resumen</button>
+  </form>
+  <form id="rescue-form" class="tool-form" hidden>
+    <label class="tool-field tool-path">Bloqueo actual (opcional)
+      <input id="rescue-blocker" maxlength="300" autocomplete="off"></label>
+    <label class="tool-field">Minutos <select id="rescue-minutes"><option>15</option><option>25</option></select></label>
+    <label class="tool-check"><input type="checkbox" id="rescue-smart"> Smart (LLM local $0)</label>
+    <button type="submit">Generar plan</button>
+  </form>
+  <form id="organize-form" class="tool-form" hidden>
+    <label class="tool-field tool-path">Carpeta origen <input id="organize-source" required autocomplete="off"></label>
+    <label class="tool-field tool-path">Carpeta destino (solo para vista previa)
+      <input id="organize-target" autocomplete="off"></label>
+    <label class="tool-field">Perfil <select id="organize-profile">
+      <option>auto</option><option>inbox</option><option>media</option><option>workspace</option><option>project</option>
+    </select></label>
+    <label class="tool-check"><input type="checkbox" id="organize-clean"> Limpiar ruido de proyecto</label>
+    <label class="tool-check"><input type="checkbox" id="organize-smart"> Smart (LLM local $0)</label>
+    <button type="submit" id="organize-audit">Auditar (solo lectura)</button>
+    <button type="submit" id="organize-preview">Vista previa (solo lectura)</button>
+    <p id="organize-notice">En la CLI, usa <code>organize --interactive</code> para revisar y aplicar movimientos
+      y <code>organize --undo</code> para revertirlos.</p>
+  </form>
+  <p class="tool-status" id="tool-status" role="status"></p>
+  <div class="tool-result" id="tool-result" aria-live="polite"></div>
+</details>
 <details class="memory" id="memory">
   <summary>Memoria y perfil <span id="memory-count"></span></summary>
   <p id="profile-status"></p>
@@ -528,9 +908,11 @@ _AVATAR_END = """
 """
 
 _SCRIPT = r"""
-const chatControls = ["chat-skill", "chat-voice", "chat-model", "chat-reset", "send"];
+const chatControls = ["chat-skill", "chat-voice", "chat-model", "chat-reset", "send",
+  "chat-workspace", "chat-provider", "workspace-fields"];
 let chatBusy = false;
 let micActive = false;
+let workspaceState = null;
 let lastSequence = null;
 const animations = [];
 let animating = false;
@@ -543,9 +925,411 @@ async function api(path, data) {
     })
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || "La operación falló.");
+  if (!response.ok) throw new Error(result.message || result.error || "La operación falló.");
   return result;
 }
+
+const toolResult = $("tool-result");
+const toolStatus = $("tool-status");
+const toolNames = ["brief", "rescue", "organize"];
+let toolRequest = 0;
+
+for (const name of toolNames) {
+  $("tool-" + name).onclick = () => {
+    toolRequest++;
+    for (const tool of toolNames) {
+      $("tool-" + tool).setAttribute("aria-pressed", String(tool === name));
+      $(tool + "-form").hidden = tool !== name;
+    }
+    toolStatus.textContent = "";
+    toolResult.replaceChildren();
+  };
+}
+
+async function runTool(path, data, render) {
+  // A response from a previous panel or submission must not replace the current result.
+  const request = ++toolRequest;
+  toolResult.replaceChildren();
+  toolStatus.textContent = "Consultando…";
+  try {
+    const result = await api(path, data);
+    if (request !== toolRequest) return;
+    render(result);
+    toolStatus.textContent = "Resultado listo.";
+  } catch (error) {
+    if (request === toolRequest) toolStatus.textContent = error.message;
+  }
+}
+
+function toolList(title, items, tag = "ul") {
+  toolResult.append(element("h4", title));
+  if (!items.length) {
+    toolResult.append(element("p", "Sin elementos."));
+    return;
+  }
+  const list = element(tag);
+  for (const item of items) list.append(element("li", item));
+  toolResult.append(list);
+}
+
+function showBrief({brief}) {
+  toolResult.append(element("h3", brief.scope === "all" ? "Brief de todos los workspaces" : "Brief del workspace"));
+  for (const workspace of brief.workspaces) {
+    const counts = workspace.task_counts;
+    toolResult.append(element("p", workspace.name + " · " + counts.open + " abiertas · " + counts.completed + " completadas"));
+  }
+  toolList("Prioridades", brief.top_priorities, "ol");
+  toolList("Riesgos abiertos", brief.open_risks);
+  const troko = brief.troko_snapshot;
+  toolResult.append(element("h3", "Estado Troko"));
+  toolList("Hábitos pendientes", troko.pending_habits);
+  toolList("Recordatorios activos", troko.active_reminders.map(item => item.time + " · " + item.title));
+  const timer = troko.pomodoro;
+  toolResult.append(element("p", timer
+    ? "Pomodoro · " + timer.state + " · " + trokoTime(timer.remaining_seconds)
+    : "Pomodoro no disponible."));
+  showToolSmart(brief);
+}
+
+function showRescue({rescue}) {
+  toolResult.append(element("h3", "Micro-acción inmediata · " + rescue.recommended_minutes + " min"),
+    element("strong", rescue.immediate_action));
+  toolList("Siguientes pasos", rescue.next_steps, "ol");
+  toolList("Para aparcar", rescue.park_for_later);
+  showToolSmart(rescue);
+}
+
+function showToolSmart(result) {
+  if (result.smart_summary) toolResult.append(element("p", result.smart_summary));
+  if (result.smart_fallback) toolResult.append(element("p", "Smart no disponible. Resultado local sin LLM."));
+}
+
+function showOrganizeProfile(detected, profile) {
+  if (!detected) return;
+  toolResult.append(element("p", "Perfil detectado · " + detected.profile
+    + (detected.detected_stack ? " · " + detected.detected_stack : "")));
+  if (profile && profile !== detected.profile) toolResult.append(element("p", "Perfil de vista previa · " + profile));
+}
+
+function showAudit({audit}) {
+  toolResult.append(element("h3", "Auditoría"), element("p", audit.total_files + " archivos · "
+    + audit.total_directories + " carpetas"));
+  showOrganizeProfile(audit.detected_profile);
+  toolList("Archivos sensibles omitidos del análisis de contenido", audit.sensitive_files);
+  toolList("Recomendaciones", audit.recommendations);
+  const advice = audit.project_advice;
+  if (advice) {
+    toolResult.append(element("h3", "Project Advisor · " + advice.stack),
+      element("p", advice.protected_files_count + " archivos de raíz protegidos"));
+    toolList("Comprobaciones", advice.structural_checks);
+    toolList("Sugerencias", advice.recommendations);
+    toolList("Ruido detectado", advice.root_noise_candidates.map(item => item.path + " → " + item.suggested_destination));
+  }
+  const smart = audit.smart_advice;
+  if (smart) {
+    showToolSmart({smart_summary: smart.summary, smart_fallback: smart.fallback_applied});
+    toolList("Estructura sugerida", smart.suggested_structure);
+    toolList("Acciones prioritarias", smart.priority_actions);
+  }
+}
+
+function showPreview({plan}) {
+  toolResult.append(element("h3", "Vista previa · " + plan.operations.length + " operaciones"));
+  showOrganizeProfile(plan.detected_profile, plan.profile);
+  toolList("Archivos sensibles omitidos", plan.skipped_sensitive);
+  for (const warning of plan.warnings) toolResult.append(element("p", warning));
+  if (plan.operations.length) {
+    const table = element("table");
+    const header = table.createTHead().insertRow();
+    for (const title of ["Acción", "Categoría", "Bytes", "Origen", "Destino"]) {
+      const column = element("th", title);
+      column.scope = "col";
+      header.append(column);
+    }
+    const rows = table.createTBody();
+    for (const op of plan.operations) {
+      const row = rows.insertRow();
+      for (const value of [op.action, op.category, op.size_bytes,
+        op.source.slice(plan.source_dir.length + 1), op.destination.slice(plan.target_root.length + 1)]) {
+        row.append(element("td", value));
+      }
+    }
+    toolResult.append(table);
+  }
+  showToolSmart(plan);
+}
+
+$("brief-form").onsubmit = event => {
+  event.preventDefault();
+  runTool("/api/brief", {all: $("brief-scope").value === "all", smart: $("brief-smart").checked}, showBrief);
+};
+
+$("rescue-form").onsubmit = event => {
+  event.preventDefault();
+  runTool("/api/rescue", {
+    blocker: $("rescue-blocker").value.trim() || null,
+    minutes: Number($("rescue-minutes").value), smart: $("rescue-smart").checked
+  }, showRescue);
+};
+
+$("organize-form").onsubmit = event => {
+  event.preventDefault();
+  const source = $("organize-source").value;
+  const smart = $("organize-smart").checked;
+  if (event.submitter?.id !== "organize-preview") {
+    runTool("/api/organize/audit", {source, smart}, showAudit);
+    return;
+  }
+  const target = $("organize-target").value;
+  if (!target.trim()) {
+    toolRequest++;
+    toolResult.replaceChildren();
+    toolStatus.textContent = "Indica una carpeta de destino existente.";
+    $("organize-target").focus();
+    return;
+  }
+  runTool("/api/organize/preview", {
+    source, target, smart, profile: $("organize-profile").value,
+    clean_project_noise: $("organize-clean").checked
+  }, showPreview);
+};
+
+let trokoState = null;
+let trokoFrame = null;
+let trokoBusy = false;
+let trokoPolling = false;
+let trokoRevision = 0;
+let trokoLastPoll = 0;
+const trokoViews = Array.from($("troko-view").options);
+
+function trokoText(text, x, y, size, color = "#eff5ff", width = 204) {
+  ctx.font = "600 " + size + "px system-ui, sans-serif";
+  ctx.fillStyle = color;
+  if (ctx.measureText(text).width > width) {
+    const chars = Array.from(text);
+    while (chars.length && ctx.measureText(chars.join("") + "…").width > width) chars.pop();
+    text = chars.join("") + "…";
+  }
+  ctx.fillText(text, x, y);
+}
+
+function trokoTime(seconds) {
+  const pad = number => String(number).padStart(2, "0");
+  return pad(Math.floor(seconds / 60)) + ":" + pad(seconds % 60);
+}
+
+function trokoTimerLabel(timer) {
+  if (timer.state === "idle") return "Listo";
+  if (timer.state === "paused") return timer.phase === "break" ? "Descanso en pausa" : "En pausa";
+  return timer.phase === "break" ? "Descanso" : "Enfoque";
+}
+
+function trokoTodayLabel(today) {
+  return today.workspace_selected
+    ? today.open + " abiertas · " + today.completed + " hechas"
+    : "Selecciona un proyecto";
+}
+
+function renderTroko() {
+  const data = trokoState;
+  if (!data || data.view === "face") {
+    trokoFrame = null;
+    return false;
+  }
+  if (data === trokoFrame) return true;
+  trokoFrame = data;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.globalAlpha = 1;
+  ctx.fillStyle = "#0b1622";
+  ctx.fillRect(0, 0, 240, 240);
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  const view = data.view;
+  const title = view === "today" ? "Lo de hoy" : trokoViews.find(option => option.value === view).text;
+  trokoText(title, 18, 27, 21);
+  if (view === "pomodoro") {
+    const timer = data.pomodoro;
+    const duration = timer[timer.phase + "_minutes"] * 60;
+    const ratio = Math.min(1, timer.remaining_seconds / duration);
+    const top = -Math.PI / 2;
+    ctx.lineWidth = 8;
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "#33475c";
+    ctx.beginPath();
+    ctx.arc(120, 116, 57, 0, 2 * Math.PI);
+    ctx.stroke();
+    ctx.strokeStyle = timer.phase === "break" ? "#ffdb87" : "#67e4ef";
+    ctx.beginPath();
+    ctx.arc(120, 116, 57, top, top + 2 * Math.PI * ratio);
+    ctx.stroke();
+    ctx.textAlign = "center";
+    trokoText(trokoTime(timer.remaining_seconds), 120, 108, 29, "#eff5ff", 100);
+    trokoText(trokoTimerLabel(timer), 120, 136, 13, "#cad8e8", 104);
+    trokoText(timer.completed_sessions + " sesiones completas", 120, 204, 14, "#cad8e8");
+  } else {
+    const items = view === "today" ? data.today.items : data[view];
+    let summary = items.length
+      ? items.filter(item => item.completed).length + " de " + items.length + " completados"
+      : (view === "habits" ? "Añade un hábito" : "Añade un recordatorio");
+    if (view === "today") summary = trokoTodayLabel(data.today);
+    trokoText(summary, 18, 55, 13, "#cad8e8");
+    items.slice(0, 4).forEach((item, index) => {
+      const y = 82 + index * 34;
+      ctx.fillStyle = "#192b3d";
+      ctx.fillRect(14, y - 12, 212, 29);
+      trokoText(item.completed ? "✓" : "□", 21, y + 2, 16, "#67e4ef");
+      const detail = view === "habits" ? item.streak + " d" : item.time || "";
+      trokoText(item.title, 42, y + 2, 13, "#eff5ff", detail ? 118 : 171);
+      if (detail) trokoText(detail, 164, y + 2, 12, "#cad8e8", 55);
+    });
+    const more = view === "today" ? data.today.open + data.today.completed : items.length;
+    if (more > items.length || items.length > 4) {
+      trokoText("+" + (more - 4) + (view === "today" ? " tareas" : " en la lista"), 18, 218, 13, "#cad8e8");
+    }
+  }
+  ctx.restore();
+  return true;
+}
+
+function trokoList(view, items) {
+  const habits = view === "habits";
+  const list = $(habits ? "troko-habit-list" : "troko-reminder-list");
+  const focused = document.activeElement;
+  const focusId = list.contains(focused) ? focused.id : null;
+  const rows = items.map(item => {
+    const row = element("li");
+    const label = element("label");
+    const check = element("input");
+    check.id = "troko-check-" + item.id;
+    check.type = "checkbox";
+    check.checked = item.completed;
+    check.onchange = () => {
+      check.checked = item.completed;
+      trokoAction(view, {action: "toggle", id: item.id});
+    };
+    const detail = habits ? " · " + item.streak + " d de racha" : (item.time ? " · " + item.time : "");
+    label.append(check, element("span", " " + item.title + detail));
+    const remove = element("button", "Eliminar");
+    remove.id = "troko-delete-" + item.id;
+    remove.type = "button";
+    remove.setAttribute("aria-label", "Eliminar " + item.title);
+    remove.onclick = () => trokoAction(view, {action: "delete", id: item.id});
+    row.append(label, remove);
+    return row;
+  });
+  list.replaceChildren(...rows);
+  if (focusId) ($(focusId) ?? $(habits ? "troko-habit-title" : "troko-reminder-title")).focus();
+}
+
+function showTroko(data) {
+  const previous = trokoState;
+  trokoState = data;
+  $("troko-view").value = data.view;
+  $("troko-view").disabled = false;
+  canvas.closest(".avatar").classList.toggle("troko-open", data.view !== "face");
+  for (const option of trokoViews) {
+    if (option.value !== "face") $("troko-" + option.value).hidden = option.value !== data.view;
+  }
+  let canvasLabel = trokoViews.find(option => option.value === data.view).text;
+  if (data.view === "pomodoro") {
+    const timer = data.pomodoro;
+    const live = timer.state === "running" || timer.state === "break";
+    $("troko-start").disabled = live;
+    $("troko-start").textContent = timer.state === "paused" ? "Continuar" : "Iniciar";
+    $("troko-pause").disabled = !live;
+    if (previous?.view !== "pomodoro" || previous.pomodoro.work_minutes !== timer.work_minutes
+        || previous.pomodoro.break_minutes !== timer.break_minutes) {
+      $("troko-work").value = timer.work_minutes;
+      $("troko-break").value = timer.break_minutes;
+    }
+    canvasLabel += " · " + trokoTime(timer.remaining_seconds) + " · " + trokoTimerLabel(timer)
+      + " · " + timer.completed_sessions + " sesiones completas";
+  } else if (data.view === "today") {
+    $("troko-tasks").textContent = data.today.items.map(
+      item => (item.completed ? "Hecha " : "Pendiente ") + item.title,
+    ).join(". ");
+    canvasLabel = "Lo de hoy · " + trokoTodayLabel(data.today);
+  } else if (data.view === "habits" || data.view === "reminders") {
+    if (previous?.view !== data.view || JSON.stringify(previous[data.view]) !== JSON.stringify(data[data.view])) {
+      trokoList(data.view, data[data.view]);
+    }
+  }
+  canvas.setAttribute("aria-label", canvasLabel);
+}
+
+async function refreshTroko() {
+  if (trokoBusy || trokoPolling) return;
+  trokoPolling = true;
+  trokoLastPoll = performance.now();
+  const revision = trokoRevision;
+  try {
+    const data = await api("/api/troko");
+    if (revision === trokoRevision) {
+      showTroko(data);
+      if ($("troko-status").textContent === "Troko no está disponible.") {
+        $("troko-status").textContent = "";
+      }
+    }
+  } catch {
+    if (revision === trokoRevision) $("troko-status").textContent = "Troko no está disponible.";
+  } finally {
+    trokoPolling = false;
+  }
+}
+
+async function trokoAction(section, data) {
+  if (trokoBusy) return false;
+  trokoBusy = true;
+  trokoRevision++;
+  $("troko-status").textContent = "";
+  try {
+    showTroko(await api("/api/troko/" + section, data));
+    return true;
+  } catch {
+    $("troko-view").value = trokoState.view;
+    $("troko-status").textContent = "No se pudo aplicar el cambio. Revisa los datos o el límite de la lista.";
+    return false;
+  } finally {
+    trokoBusy = false;
+  }
+}
+
+$("troko-view").onchange = event => {
+  const view = event.target.value;
+  event.target.value = trokoState.view;
+  trokoAction("view", {view});
+};
+for (const action of ["start", "pause", "reset"]) {
+  $("troko-" + action).onclick = () => trokoAction("pomodoro", {action});
+}
+$("troko-configure").onsubmit = event => {
+  event.preventDefault();
+  trokoAction("pomodoro", {
+    action: "configure", work_minutes: $("troko-work").valueAsNumber,
+    break_minutes: $("troko-break").valueAsNumber
+  });
+};
+$("troko-refresh").onclick = refreshTroko;
+$("troko-add-habit").onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (await trokoAction("habits", {action: "add", title: $("troko-habit-title").value})) {
+    form.reset();
+  }
+};
+$("troko-add-reminder").onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  if (await trokoAction("reminders", {
+    action: "add", title: $("troko-reminder-title").value, time: $("troko-reminder-time").value || null
+  })) form.reset();
+};
+refreshTroko();
+setInterval(() => {
+  const interval = ["pomodoro", "today"].includes(trokoState?.view) ? 1000 : 5000;
+  if (performance.now() - trokoLastPoll >= interval) refreshTroko();
+}, 500);
 
 function showExpression(expression) {
   apply(expression);
@@ -658,6 +1442,9 @@ function message(role, text) {
 
 function syncControls() {
   for (const id of chatControls) $(id).disabled = chatBusy || micActive;
+  $("chat-provider").disabled ||= !workspaceState;
+  $("chat-workspace").disabled ||= !workspaceState;
+  $("workspace-reindex").disabled = chatBusy || micActive || !workspaceState?.active_workspace;
   $("model-form").querySelector("button").disabled = chatBusy || micActive;
   $("mic").disabled = chatBusy;
   $("mic").textContent = micActive ? "Detener y enviar" : "Micrófono PTT";
@@ -673,6 +1460,7 @@ async function chatAction(action) {
     await action();
   } catch (error) {
     $("chat-status").textContent = error.message;
+    try { workspaceFields(await api("/api/workspaces")); } catch { /* Keep the original error. */ }
   } finally {
     chatBusy = false;
     syncControls();
@@ -684,6 +1472,71 @@ function configFields(data) {
   $("chat-voice").value = data.voice;
   $("chat-model").value = data.model;
 }
+
+function activeRoute() {
+  return {
+    workspace: workspaceState?.active_workspace?.name ?? null,
+    provider: workspaceState?.active_provider ?? "local_llm"
+  };
+}
+
+function workspaceFields(data) {
+  const before = activeRoute().workspace;
+  workspaceState = data;
+  const active = data.active_workspace;
+  $("chat-workspace").replaceChildren(option("", "Sin proyecto"),
+    ...data.workspaces.map(workspace => option(workspace.name)));
+  if (active && !data.workspaces.some(workspace => workspace.name === active.name)) {
+    $("chat-workspace").append(option(active.name));
+  }
+  $("chat-workspace").value = active?.name ?? "";
+  for (const entry of $("chat-provider").options) {
+    entry.disabled = entry.value !== "local_llm" && !data.remote_allowed;
+  }
+  $("chat-provider").value = data.active_provider;
+  const provider = $("chat-provider").selectedOptions[0].textContent;
+  $("workspace-badge").textContent = (active?.privacy_level ?? "Sin proyecto") + " · " + provider;
+  if (before !== activeRoute().workspace) {
+    $("messages").replaceChildren();
+    $("prompt").value = "";
+    if (trokoState?.view === "today") refreshTroko();
+  }
+}
+
+function syncRemoteConsent() {
+  const limited = ["private-context", "local-only"].includes($("workspace-privacy").value);
+  $("workspace-remote").disabled = limited;
+  if (limited) $("workspace-remote").checked = false;
+}
+
+$("workspace-privacy").onchange = syncRemoteConsent;
+$("workspace-form").onsubmit = event => {
+  event.preventDefault();
+  chatAction(async () => {
+    const data = await api("/api/workspaces", {
+      name: $("workspace-name").value,
+      tone: $("workspace-tone").value,
+      privacy_level: $("workspace-privacy").value,
+      allow_remote: $("workspace-remote").checked
+    });
+    workspaceFields(data);
+    workspaceFields(await api("/api/workspaces/select", {name: data.created.name}));
+    event.target.reset();
+    syncRemoteConsent();
+    $("workspace-new").open = false;
+  });
+};
+$("chat-workspace").onchange = event => chatAction(async () => {
+  workspaceFields(await api("/api/workspaces/select", {name: event.target.value || null}));
+});
+$("workspace-reindex").onclick = () => chatAction(async () => {
+  const data = await api("/api/workspaces/reindex", {});
+  workspaceFields(data);
+  $("chat-status").textContent = "Archivos indexados: " + data.indexed;
+});
+$("chat-provider").onchange = event => chatAction(async () => {
+  workspaceFields(await api("/api/provider", {provider: event.target.value}));
+});
 
 async function configure(change) {
   const before = await api("/api/state");
@@ -712,7 +1565,7 @@ $("composer").onsubmit = event => {
   chatAction(async () => {
     $("prompt").value = "";
     message("user", text);
-    const turn = await api("/api/chat", {text});
+    const turn = await api("/api/chat", {text, route: activeRoute()});
     message("assistant", turn.reply);
     if (turn.voice_warning) {
       $("chat-status").textContent = turn.voice_warning;
@@ -727,7 +1580,7 @@ $("prompt").onkeydown = event => {
 };
 $("mic").onclick = () => chatAction(async () => {
   if (!micActive) {
-    await api("/api/mic/start", {});
+    await api("/api/mic/start", {route: activeRoute()});
     micActive = true;
     return;
   }
@@ -792,6 +1645,7 @@ $("forget-all").onclick = () => {
 };
 
 chatAction(async () => {
+  workspaceFields(await api("/api/workspaces"));
   const data = await api("/api/state");
   $("chat-skill").replaceChildren(option("", "Off"),
     ...data.skills.map(skill => option(skill.name)));
@@ -806,4 +1660,5 @@ chatAction(async () => {
 _HTML = render_face_page(
     title="Chat local", css=_CSS, avatar_start=_AVATAR_START, avatar_end=_AVATAR_END,
     script=_SCRIPT, start_poll="document.documentElement.lang = 'es'; chatFacePoll();",
+    canvas_controls=_TROKO_CONTROLS, before_face="  if (renderTroko()) return;",
 )

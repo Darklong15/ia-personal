@@ -1,4 +1,4 @@
-version = "1.0"
+version = "1.3"
 max_files_per_batch = 500
 quarantine_folder = "quarantine"
 normalize_filenames = true
@@ -19,10 +19,44 @@ extensions = [".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg", ".heic", ".tif",
 extensions = [".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz"]
 
 [categories.media]
-extensions = [".mp3", ".wav", ".flac", ".m4a", ".mp4", ".mov", ".mkv", ".webm"]
+extensions = [".mp3", ".wav", ".flac", ".m4a", ".mp4", ".mov", ".mkv", ".webm", ".ogg"]
 
 [categories.code]
 extensions = [".py", ".js", ".ts", ".html", ".css", ".sh", ".ps1", ".json", ".toml", ".yaml", ".yml"]
 
 [categories.other]
 extensions = []
+
+[categories.installers]
+extensions = [".exe", ".msi", ".msix", ".iso", ".dmg", ".deb", ".rpm", ".pkg", ".appimage"]
+
+[categories.databases]
+extensions = [".sql", ".db", ".sqlite", ".sqlite3", ".dbml"]
+
+[sensitive]
+extensions = [".pem", ".key", ".p12", ".pfx", ".kdbx"]
+filename_keywords = ["recovery-codes", "recovery_codes", "id_rsa", "id_ed25519", "private_key", "private-key", "wallet", "seed-phrase"]
+
+[profiles]
+media_date_format = "%Y/%Y-%m"
+screenshot_keywords = ["screenshot", "captura", "screen_shot", "snip"]
+audit_top_n = 10
+large_file_mb = 100
+
+[project_advisor]
+noise_documents = [".pdf", ".doc", ".docx", ".odt", ".rtf", ".ppt", ".pptx", ".xls", ".xlsx", ".csv"]
+noise_archives = [".zip", ".7z", ".rar", ".tar", ".gz", ".bz2", ".xz"]
+noise_media = [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".mp4", ".mov"]
+protected_root_filenames = ["readme.md", "license", "license.md", "changelog.md", "contributing.md", "security.md", "architecture.md", "decisions.md", "agents.md", "favicon.ico", "favicon.png", "favicon.svg", "apple-touch-icon.png", "logo.png", "logo.svg", "og-image.png", "og-image.jpg", "robots.txt", "sitemap.xml"]
+
+[project_advisor.noise_destinations]
+documents = "docs/references"
+archives = "references/archives"
+media = "docs/references/media"
+installers = "references/installers"
+
+[smart]
+max_items_per_request = 60
+max_folder_depth = 2
+max_segment_length = 40
+temperature = 0.1

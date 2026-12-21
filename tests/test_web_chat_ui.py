@@ -1,23 +1,36 @@
 from __future__ import annotations
 
 from contextlib import redirect_stdout
+from dataclasses import replace
 from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
+import os
 from pathlib import Path
+from queue import Queue
 import re
 import shutil
+import socket
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
 
 from ai_workspace import FaceSimulatorConfig, FaceSimulatorError, WebChatServer, WebChatSession
-from ai_workspace import cli
-from ai_workspace.conversation_bridge import LiveConversationBridge, SoundDevicePttRecorder
+from ai_workspace import chatgpt_execution, cli, gemini_cli_execution
+from ai_workspace.chatgpt_execution import ChatGptHttpResponse
+from ai_workspace.conversation_bridge import (
+    ConversationBridgeError, LiveConversationBridge, SoundDevicePttRecorder,
+)
+from ai_workspace.local_llm_execution import LocalLlmHttpResponse
+from ai_workspace.workspace_manager import WorkspaceManager
 
-from test_conversation_bridge import VOICE_CONFIG, _pcm_wav, _write_skill
+from test_conversation_bridge import (
+    VOICE_CONFIG, _ServerContext, _pcm_wav, _write_llm_config, _write_skill,
+)
 
 
 class FakeChat:
@@ -36,40 +49,7 @@ class FakeChat:
         self.model = model
 
 
-class WebChatHttpTests(unittest.TestCase):
-    def setUp(self):
-        temp = self.enterContext(TemporaryDirectory())
-        self.root = Path(temp)
-        _write_skill(self.root / ".agents" / "skills", "sample-skill", "Use a short reply.")
-        self.profile = self.root / "USER_PROFILE.md"
-        self.profile.write_text("perfil privado de prueba", encoding="utf-8")
-        self.chat = FakeChat()
-        self.stt = Mock(**{"transcribe.return_value": "Mensaje del micrófono"})
-        self.mic = Mock()
-
-        def record(*, max_audio_bytes, max_audio_duration_ms, stop, on_started):
-            self.assertGreater(max_audio_bytes, 0)
-            self.assertGreater(max_audio_duration_ms, 0)
-            on_started()
-            self.assertTrue(stop.wait(5))
-            return _pcm_wav()
-
-        self.mic.record.side_effect = record
-        bridge = LiveConversationBridge(
-            self.chat, workspace_root=self.root, profile_path=self.profile,
-            voice_config=VOICE_CONFIG, mic_recorder=self.mic, stt_engine=self.stt,
-        )
-        config = FaceSimulatorConfig(port=0, packs_dir=self.root / "packs")
-        session = WebChatSession(bridge, model=self.chat.model, expression=config.expression)
-        self.server = self.enterContext(WebChatServer(config, session))
-        worker = Thread(
-            target=self.server.serve_forever, kwargs={"poll_interval": .02}, daemon=True,
-        )
-        worker.start()
-        self.addCleanup(worker.join, 2)
-        self.addCleanup(self.server.shutdown)
-        self.addCleanup(session.close)
-
+class _HttpClient:
     def request(self, method, path, data=None, *, headers=None):
         default_headers = {"Content-Type": "application/json"} if data is not None else {}
         if isinstance(data, dict):
@@ -87,9 +67,55 @@ class WebChatHttpTests(unittest.TestCase):
         self.assertEqual(actual, status, response)
         self.assertEqual(headers["Cache-Control"], "no-store")
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
-        self.assertNotIn(str(self.root), response.decode("utf-8"))
-        self.assertNotIn("perfil privado de prueba", response.decode("utf-8"))
-        return json.loads(response)
+        decoded = response.decode("utf-8")
+        self.assertNotIn(json.dumps(str(self.root))[1:-1], decoded)
+        self.assertNotIn("perfil privado de prueba", decoded)
+        return json.loads(decoded)
+
+
+class WebChatHttpTests(_HttpClient, unittest.TestCase):
+    def setUp(self):
+        temp = self.enterContext(TemporaryDirectory())
+        self.root = Path(temp)
+        _write_skill(self.root / ".agents" / "skills", "sample-skill", "Use a short reply.")
+        self.profile = self.root / "USER_PROFILE.md"
+        self.profile.write_text("perfil privado de prueba", encoding="utf-8")
+        self.chat = FakeChat()
+        self.manager = WorkspaceManager(self.root)
+        self.executors = {
+            provider: Mock(return_value=json.dumps({"emotion": "neutral", "reply": provider}))
+            for provider in ("gemini_cli", "chatgpt")
+        }
+        self.stt = Mock(**{"transcribe.return_value": "Mensaje del micrófono"})
+        self.mic = Mock()
+
+        def record(*, max_audio_bytes, max_audio_duration_ms, stop, on_started):
+            self.assertGreater(max_audio_bytes, 0)
+            self.assertGreater(max_audio_duration_ms, 0)
+            on_started()
+            self.assertTrue(stop.wait(5))
+            return _pcm_wav()
+
+        self.mic.record.side_effect = record
+        bridge = LiveConversationBridge(
+            self.chat, workspace_root=self.root, profile_path=self.profile,
+            voice_config=VOICE_CONFIG, mic_recorder=self.mic, stt_engine=self.stt,
+            provider_executors=self.executors, workspace_policy=self.manager.read_settings,
+        )
+        config = FaceSimulatorConfig(port=0, packs_dir=self.root / "packs")
+        session = WebChatSession(
+            bridge, model=self.chat.model, expression=config.expression,
+            workspace_manager=self.manager,
+        )
+        self.tool_transport = Mock(spec=["send"])
+        self.server = self.enterContext(WebChatServer(config, session, transport=self.tool_transport))
+        worker = Thread(
+            target=self.server.serve_forever, kwargs={"poll_interval": .02}, daemon=True,
+        )
+        worker.start()
+        self.addCleanup(worker.join, 2)
+        self.addCleanup(self.server.shutdown)
+        self.addCleanup(session.close)
 
     def test_offline_html_and_javascript_syntax(self):
         status, headers, html = self.request("GET", "/")
@@ -97,6 +123,16 @@ class WebChatHttpTests(unittest.TestCase):
         self.assertIn("frame-ancestors 'none'", headers["Content-Security-Policy"])
         self.assertIn(b'<canvas width="240" height="240"', html)
         self.assertIn(b"Micr", html)
+        for control in (
+            b"chat-workspace", b"workspace-form", b"workspace-reindex", b"chat-provider",
+            b"troko-view", b"troko-configure", b"troko-today", b"troko-add-habit",
+            b"troko-add-reminder", b"tool-brief", b"tool-rescue", b"tool-organize",
+            b"brief-scope", b"brief-smart", b"rescue-blocker", b"rescue-minutes", b"rescue-smart",
+            b"organize-source", b"organize-target", b"organize-profile", b"organize-clean",
+            b"organize-smart", b"organize-audit", b"organize-preview", b"tool-result",
+        ):
+            self.assertIn(b'id="' + control + b'"', html)
+        self.assertIn(b"if (renderTroko()) return;", html)
         self.assertNotRegex(html, rb"https?://|<script\s+src=|innerHTML")
         if node := shutil.which("node"):
             script, = re.findall(rb"<script>(.*?)</script>", html, flags=re.S)
@@ -104,6 +140,320 @@ class WebChatHttpTests(unittest.TestCase):
             path.write_bytes(script)
             checked = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def _tool_workspace(self, name, *tasks):
+        self.api("POST", "/api/workspaces", {
+            "name": name, "tone": "work", "privacy_level": "local-only", "allow_remote": False,
+        })
+        (self.manager.root / name / "TASKS.md").write_text(
+            "".join(f"- [ ] {task}\n" for task in tasks), encoding="utf-8",
+        )
+        self.api("POST", "/api/workspaces/select", {"name": name})
+
+    def _tree_snapshot(self):
+        return {path.relative_to(self.root): path.read_bytes() if path.is_file() else None
+                for path in self.root.rglob("*")}
+
+    def test_brief_defaults_to_active_workspace_or_all(self):
+        self._tool_workspace("primero", "Revisar informe")
+        self._tool_workspace("segundo", "Preparar lista")
+        self.api("POST", "/api/troko/habits", {"action": "add", "title": "Leer"})
+        before = self._tree_snapshot()
+        with patch("ai_workspace.daily_brief.time", return_value=1770000000):
+            active = self.api("POST", "/api/brief")
+            self.assertEqual(active, self.api("POST", "/api/brief", {"workspace": None, "all": False}))
+            self.assertEqual(active, self.api("POST", "/api/brief", {"workspace": "segundo"}))
+            explicit = self.api("POST", "/api/brief", {"all": True})
+            self.api("POST", "/api/workspaces/select", {"name": None})
+            self.assertEqual(self.api("POST", "/api/brief", {}), explicit)
+        self.assertEqual(active["brief"]["scope"], "workspace")
+        self.assertEqual(active["brief"]["top_priorities"], ["Preparar lista"])
+        self.assertEqual(active["brief"]["troko_snapshot"]["pending_habits"], ["Leer"])
+        self.assertEqual([item["name"] for item in explicit["brief"]["workspaces"]], ["primero", "segundo"])
+        self.assertIn("Revisar informe", explicit["formatted"])
+        self.assertEqual(self._tree_snapshot(), before)
+        self.tool_transport.send.assert_not_called()
+
+    def test_smart_brief_uses_injected_transport_and_falls_back(self):
+        self._tool_workspace("primero", "Revisar informe")
+        send = self.tool_transport.send
+        content = json.dumps({"executive_summary": "Una prioridad", "top_priorities": ["Revisar índice"]})
+        send.side_effect = [
+            LocalLlmHttpResponse(200, {}, json.dumps({"choices": [{"message": {"content": content}}]}).encode()),
+            LocalLlmHttpResponse(200, {}, b"invalid response"),
+        ]
+        before = self._tree_snapshot()
+        options = {"smart": True, "model": "local-fixture"}
+        smart = self.api("POST", "/api/brief", options)["brief"]
+        self.assertTrue(smart["smart_used"])
+        self.assertEqual(smart["smart_summary"], "Una prioridad")
+        self.assertEqual(smart["top_priorities"], ["Revisar índice"])
+        sent = json.loads(send.call_args.args[0].body)
+        self.assertEqual(sent["model"], "local-fixture")
+        self.assertIn("Revisar informe", sent["messages"][1]["content"])
+        self.assertNotIn("perfil privado de prueba", sent["messages"][1]["content"])
+        fallback = self.api("POST", "/api/brief", options)["brief"]
+        self.assertFalse(fallback["smart_used"])
+        self.assertTrue(fallback["smart_fallback"])
+        self.assertEqual(fallback["smart_reason"], "invalid_local_llm_json")
+        self.assertEqual(fallback["top_priorities"], ["Revisar informe"])
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(self._tree_snapshot(), before)
+
+    def test_brief_validation_rejects_invalid_fields_and_request_bodies(self):
+        for body in (
+            {"all": 1}, {"smart": "true"}, {"workspace": []}, {"model": "modelo inválido"},
+            {"workspace": "primero", "all": True}, {"workspace": "../privado"}, {"apply": True},
+            b'{"smart": true, "smart": false}', b"[]", b"{", b" " * (16 * 1024 + 1),
+        ):
+            with self.subTest(body=repr(body)[:100]):
+                self.assertTrue(self.api("POST", "/api/brief", body, status=400)["error"])
+        status, _, body = self.request(
+            "POST", "/api/brief", {}, headers={"Origin": "http:" + "//outside.invalid"},
+        )
+        self.assertEqual(status, 400)
+        self.assertTrue(json.loads(body)["error"])
+        self.tool_transport.send.assert_not_called()
+
+    def test_rescue_defaults_and_prioritizes_blocker_without_writing(self):
+        self._tool_workspace("primero", "Preparar datos", "Revisar informe", "Enviar borrador", "Archivar notas")
+        before = self._tree_snapshot()
+        result = self.api("POST", "/api/rescue", {"blocker": "Revisar informe", "minutes": 25})
+        plan = result["rescue"]
+        self.assertEqual(plan["blocker"], "Revisar informe")
+        self.assertEqual(plan["recommended_minutes"], 25)
+        self.assertEqual(plan["immediate_action"], "Revisar informe")
+        self.assertEqual(plan["next_steps"], ["Preparar datos", "Enviar borrador"])
+        self.assertEqual(plan["park_for_later"], ["Archivar notas"])
+        self.assertIn("Start now: Revisar informe", result["formatted"])
+        default = self.api("POST", "/api/rescue")["rescue"]
+        self.assertEqual(default["recommended_minutes"], 15)
+        self.assertIsNone(default["blocker"])
+        self.assertEqual(default["immediate_action"], "Preparar datos")
+        self.assertEqual(self._tree_snapshot(), before)
+
+    def test_rescue_rejects_invalid_minutes_and_private_blockers_before_smart(self):
+        for field in (
+            {"minutes": 4}, {"minutes": 61}, {"minutes": "15"}, {"minutes": True},
+            {"blocker": "ghp_" + "a" * 32}, {"blocker": "private transcript: contenido privado"},
+            {"blocker": "password" + "=" + "fixture-only"}, {"blocker": " "}, {"blocker": "x" * 301},
+        ):
+            with self.subTest(field=field):
+                status, headers, body = self.request("POST", "/api/rescue", {"smart": True, **field})
+                self.assertEqual(status, 400)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertNotIn("contenido privado", body.decode())
+                self.assertNotIn("fixture-only", body.decode())
+                self.assertTrue(json.loads(body)["error"])
+        self.tool_transport.send.assert_not_called()
+
+    def test_organize_audit_is_read_only_with_project_advice(self):
+        source = self.root / "proyecto"
+        source.mkdir()
+        (source / "package.json").write_text('{"dependencies":{"astro":"1"}}', encoding="utf-8")
+        (source / "privado.pem").write_text("contenido sensible de ejemplo", encoding="utf-8")
+        (source / "foto.png").write_bytes(b"image")
+        before = self._tree_snapshot()
+        status, headers, body = self.request("POST", "/api/organize/audit", {"source": str(source), "max_depth": 2})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertNotIn("contenido sensible de ejemplo", body.decode())
+        result = json.loads(body)
+        audit = result["audit"]
+        self.assertEqual(audit["max_depth"], 2)
+        self.assertEqual(audit["detected_profile"]["profile"], "project")
+        self.assertEqual(audit["detected_profile"]["detected_stack"], "astro")
+        self.assertEqual(audit["project_advice"]["stack"], "astro")
+        self.assertEqual(audit["sensitive_files"], ["privado.pem"])
+        self.assertIn("Audit (read-only)", result["formatted"])
+        self.assertEqual(self._tree_snapshot(), before)
+
+    def test_organize_audit_rejects_protected_and_invalid_paths(self):
+        for name in (".git", ".venv", ".ai-workspace"):
+            (self.root / name).mkdir(exist_ok=True)
+        for path in (
+            str(self.root / "privado-inexistente"), str(self.root / ".." / self.root.name),
+            str(self.root / ".git"), str(self.root / ".venv"), str(self.root / ".ai-workspace"),
+            "/", "/etc", "C:\\", "C:\\Windows", "\\\\server.invalid\\share",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(self.api("POST", "/api/organize/audit", {"source": path}, status=400)["error"])
+        for depth in (0, True, "3"):
+            self.api("POST", "/api/organize/audit", {"source": str(self.root), "max_depth": depth}, status=400)
+
+    def test_organize_audit_rejects_symlink_source(self):
+        link = self.root / "linked"
+        directory = self.root / "real-directory"
+        directory.mkdir()
+        try:
+            link.symlink_to(directory, target_is_directory=True)
+        except (NotImplementedError, OSError) as error:
+            if isinstance(error, NotImplementedError) or getattr(error, "winerror", None) == 1314:
+                self.skipTest("Directory symlinks are unavailable")
+            raise
+        self.api("POST", "/api/organize/audit", {"source": str(link)}, status=400)
+
+    def test_organize_preview_does_not_move_files_or_create_destinations(self):
+        source, target = self.root / "origen", self.root / "destino"
+        source.mkdir()
+        target.mkdir()
+        (source / "informe.pdf").write_bytes(b"sample")
+        (source / "privado.pem").write_bytes(b"fixture")
+        before = self._tree_snapshot()
+        options = {"source": str(source), "target": str(target), "profile": "inbox"}
+        status, headers, body = self.request("POST", "/api/organize/preview", options)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        result = json.loads(body)
+        self.assertIs(result["read_only"], True)
+        operation, = result["plan"]["operations"]
+        self.assertEqual(Path(operation["source"]), source / "informe.pdf")
+        self.assertTrue(Path(operation["destination"]).is_relative_to(target))
+        self.assertEqual(result["plan"]["skipped_sensitive"], ["privado.pem"])
+        self.assertIn("informe.pdf", result["formatted"])
+        self.assertEqual(self._tree_snapshot(), before)
+
+    def test_organize_rejects_invalid_targets_and_mutating_requests(self):
+        target = self.root / "archivo"
+        target.write_text("fixture", encoding="utf-8")
+        options = {"source": str(self.root)}
+        for extra in (
+            {}, {"target": None}, {"target": str(target)}, {"target": str(self.root / "inexistente")},
+            {"target": str(self.root / ".." / "privado")}, {"target": "/", "profile": []},
+            {"target": str(self.root), "apply": True}, {"target": str(self.root), "undo": True},
+        ):
+            with self.subTest(extra=extra):
+                self.api("POST", "/api/organize/preview", options | extra, status=400)
+        for action in ("apply", "undo"):
+            self.api("POST", "/api/organize/audit", options | {action: True}, status=400)
+            self.assertEqual(self.request("POST", "/api/organize/" + action, options)[0], 404)
+        self.tool_transport.send.assert_not_called()
+
+    def test_troko_endpoints_and_active_workspace(self):
+        snapshot = self.api("GET", "/api/troko")
+        self.assertEqual(snapshot["view"], "face")
+        self.assertFalse(snapshot["today"]["workspace_selected"])
+        self.assertEqual(snapshot["pomodoro"]["remaining_seconds"], 1500)
+        self.assertEqual(snapshot["habits"], [])
+        self.assertEqual(snapshot["reminders"], [])
+        for view in ("pomodoro", "today", "habits", "reminders", "face"):
+            self.assertEqual(self.api("POST", "/api/troko/view", {"view": view})["view"], view)
+        for data, expected in (
+            ({"action": "configure", "work_minutes": 30, "break_minutes": 8}, "idle"),
+            ({"action": "start"}, "running"),
+            ({"action": "pause"}, "paused"),
+            ({"action": "reset"}, "idle"),
+        ):
+            timer = self.api("POST", "/api/troko/pomodoro", data)["pomodoro"]
+            self.assertEqual(timer["state"], expected)
+            self.assertEqual(timer["work_minutes"], 30)
+            self.assertEqual(timer["break_minutes"], 8)
+
+        for section, extra in (("habits", {}), ("reminders", {"time": "07:45"})):
+            path = "/api/troko/" + section
+            title = "<img src=x onerror=alert(1)> prueba@example.test"
+            item, = self.api("POST", path, {"action": "add", "title": title, **extra})[section]
+            self.assertEqual(item["title"], "<img src=x onerror=alert(1)> [REDACTED]")
+            key = item["id"]
+            marked, = self.api("POST", path, {"action": "toggle", "id": key})[section]
+            self.assertTrue(marked["completed"])
+            self.assertEqual(marked.get("streak" if section == "habits" else "time"),
+                             1 if section == "habits" else "07:45")
+            self.assertEqual(
+                self.api("POST", path, {"action": "delete", "id": key})[section], [],
+            )
+
+        for name, title in (("primero", "Preparar lista"), ("segundo", "Revisar informe")):
+            self.api("POST", "/api/workspaces", {
+                "name": name, "tone": "work", "privacy_level": "local-only", "allow_remote": False,
+            })
+            tasks = self.manager.root / name / "TASKS.md"
+            tasks.write_text(f"- [ ] {title}\n- [x] Hecho\n", encoding="utf-8")
+            self.api("POST", "/api/workspaces/select", {"name": name})
+            today = self.api("GET", "/api/troko")["today"]
+            self.assertEqual((today["open"], today["completed"]), (1, 1))
+            self.assertEqual(today["items"][0]["title"], title)
+        self.api("POST", "/api/workspaces/select", {"name": None})
+        self.assertEqual(self.api("GET", "/api/troko")["today"]["items"], [])
+        self.assertTrue((self.root / "troko_state.json").is_file())
+        self.assertEqual(self.chat.history, [])
+        for execute in self.executors.values():
+            execute.assert_not_called()
+
+    def test_troko_rejects_invalid_payloads_and_cross_origin_mutations(self):
+        before = self.api("GET", "/api/troko")
+        for section, data in (
+            ("view", {"view": "invalida"}),
+            ("view", {"view": "today", "extra": True}),
+            ("pomodoro", {"action": "unknown"}),
+            ("pomodoro", {"action": "configure", "work_minutes": 91, "break_minutes": 5}),
+            ("habits", {"action": "unknown"}),
+            ("habits", {"action": "toggle", "id": "0" * 32}),
+            ("reminders", {"action": "unknown"}),
+            ("reminders", {"action": "add", "title": "Ejemplo", "time": "25:00"}),
+        ):
+            with self.subTest(section=section, data=data):
+                self.api("POST", "/api/troko/" + section, data, status=400)
+        self.assertEqual(self.request(
+            "POST", "/api/troko/view", {"view": "today"}, headers={"Origin": "null"},
+        )[0], 400)
+        self.assertEqual(self.request(
+            "GET", "/api/troko", headers={"Host": "untrusted.invalid"},
+        )[0], 400)
+        self.assertEqual(self.api("GET", "/api/troko"), before)
+
+    def test_workspaces_and_remote_provider_endpoints(self):
+        def create(name, privacy, allow_remote=True):
+            return self.api("POST", "/api/workspaces", {
+                "name": name, "tone": "academic", "privacy_level": privacy,
+                "allow_remote": allow_remote,
+            })["created"]
+
+        self.assertEqual(self.api("GET", "/api/workspaces")["active_provider"], "local_llm")
+        self.assertTrue(create("curso", "public")["allow_remote"])
+        self.api("POST", "/api/chat", {"text": "historial anterior"})
+        selection = self.api("POST", "/api/workspaces/select", {"name": "curso"})
+        self.assertEqual(selection["active_workspace"]["tone"], "academic")
+        self.assertEqual(self.chat.history, [])
+        self.assertEqual(self.api("POST", "/api/workspaces/reindex", {})["indexed"], 4)
+        for name, privacy, consent in (
+            ("privado", "private-context", True), ("aislado", "local-only", True),
+            ("sin-consentimiento", "internal", False),
+        ):
+            self.assertFalse(create(name, privacy, consent)["allow_remote"])
+            for provider, execute in self.executors.items():
+                with self.subTest(name=name, provider=provider):
+                    self.api("POST", "/api/workspaces/select", {"name": "curso"})
+                    self.api("POST", "/api/provider", {"provider": provider})
+                    turn = self.api("POST", "/api/chat", {"text": "prueba remota"})
+                    self.assertEqual(turn["reply"], provider)
+                    prompt = execute.call_args.args[0]
+                    self.assertIn("curso", prompt)
+                    self.assertIn("academic", prompt)
+                    self.assertNotIn("perfil privado de prueba", prompt)
+                    execute.reset_mock()
+                    selection = self.api("POST", "/api/workspaces/select", {"name": name})
+                    self.assertFalse(selection["remote_allowed"])
+                    self.assertEqual(selection["active_provider"], "local_llm")
+                    self.assertEqual(
+                        self.api("POST", "/api/provider", {"provider": provider}, status=403)["error"],
+                        "remote_provider_blocked",
+                    )
+                    self.api("POST", "/api/chat", {"text": "turno local"})
+                    self.assertEqual(self.chat.history, ["turno local"])
+                    execute.assert_not_called()
+        selection = self.api("POST", "/api/workspaces/select", {"name": None})
+        self.assertIsNone(selection["active_workspace"])
+        self.assertEqual(self.chat.history, [])
+
+    def test_stale_browser_cannot_send_a_turn_to_the_new_route(self):
+        self.api("POST", "/api/provider", {"provider": "chatgpt"})
+        route = {"workspace": None, "provider": "local_llm"}
+        self.api("POST", "/api/chat", {"text": "consulta local", "route": route}, status=409)
+        self.api("POST", "/api/mic/start", {"route": route}, status=409)
+        self.executors["chatgpt"].assert_not_called()
+        self.mic.record.assert_not_called()
 
     def test_rejects_invalid_headers_and_payloads_without_touching_chat(self):
         path = "/api/chat"
@@ -233,11 +583,347 @@ class WebChatHttpTests(unittest.TestCase):
         self.assertEqual(self.api("GET", "/api/expression")["operational_state"], "error")
 
 
+class _OllamaHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def do_POST(self):
+        self.server.requests.append((
+            self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
+        ))
+        status, payload = self.server.chat_response
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.memory_root = self.root / ".ai-workspace"
+        self.audit = self.memory_root / "audit.jsonl"
+        self.ollama = self.enterContext(_ServerContext(
+            ThreadingHTTPServer(("127.0.0.1", 0), _OllamaHandler),
+        ))
+        self.ollama.requests = []
+        self.ollama.chat_response = (200, {"choices": [{"message": {"content": json.dumps({
+            "emotion": "neutral", "reply": "Respuesta local",
+        })}}]})
+        config_path = self.root / "ollama.toml"
+        _write_llm_config(config_path, self.ollama.server_port)
+        self.env = self.enterContext(patch.dict(os.environ))
+        for name in gemini_cli_execution.PROVIDER_ENVIRONMENT_NAMES:
+            self.env.pop(name, None)
+        self.credential = "-".join(("fixture", "offline", "only"))
+        self.env["OPENAI_API_KEY"] = self.credential
+
+        self.transport = Mock(spec=["send"])
+        self.transport.send.return_value = ChatGptHttpResponse(200, {}, json.dumps({
+            "output_text": json.dumps({"emotion": "neutral", "reply": "Respuesta ChatGPT"}),
+        }).encode())
+        self.gemini_command = gemini_cli_execution.GeminiCliCommand(
+            Path(sys._base_executable),
+            (str(Path(__file__).resolve().with_name("fake_gemini_cli.py")), "success", "1.0.0"),
+        )
+        self.minimum_version = None
+        self.gemini_paths = ()
+
+        def chatgpt_boundary(**options):
+            config = options["config"]
+            options["config"] = replace(config, workdir=self.memory_root / "chatgpt")
+            return chatgpt_execution.ChatGptExecutionBoundary(**options, transport=self.transport)
+
+        def gemini_boundary(**options):
+            config = options["config"]
+            options["config"] = replace(
+                config, workspace_root=self.root, workdir=self.memory_root / "gemini",
+                executable_paths=self.gemini_paths,
+                minimum_version=self.minimum_version or config.minimum_version,
+            )
+            return gemini_cli_execution.GeminiCliExecutionBoundary(
+                **options, command=self.gemini_command,
+            )
+
+        self.branch = self.enterContext(patch.object(cli, "current_git_branch", return_value="develob"))
+        for module in (chatgpt_execution, gemini_cli_execution):
+            self.enterContext(patch.object(module, "current_git_branch", side_effect=self.branch))
+        self.enterContext(patch.multiple(
+            cli, DEFAULT_MEMORY_ROOT=self.memory_root, DEFAULT_AUDIT_LEDGER=self.audit,
+            ChatGptExecutionBoundary=chatgpt_boundary, GeminiCliExecutionBoundary=gemini_boundary,
+        ))
+        self.gemini_process = self.enterContext(patch.object(
+            gemini_cli_execution, "run_bounded_process",
+            wraps=gemini_cli_execution.run_bounded_process,
+        ))
+        ready = Queue()
+        exit_codes = []
+
+        def start_server(config, session):
+            server = WebChatServer(config, session)
+            ready.put(server)
+            return server
+
+        self.enterContext(patch.object(cli, "WebChatServer", side_effect=start_server))
+        self.enterContext(patch.object(cli, "print", create=True))
+        profile = self.root / "profile.md"
+        profile.write_text("perfil privado de prueba", encoding="utf-8")
+        (self.root / "skills").mkdir()
+        args = [
+            "chat-ui", "--host", "127.0.0.1", "--port", "0", "--no-browser",
+            "--local-llm-config", str(config_path), "--voice-config", str(VOICE_CONFIG),
+            "--packs-dir", str(self.root / "packs"), "--profile", str(profile),
+            "--notes-file", str(self.root / "notes.json"),
+            "--skills-root", str(self.root / "skills"),
+        ]
+        worker = Thread(target=lambda: exit_codes.append(cli.main(args)), daemon=True)
+        worker.start()
+        self.server = ready.get(timeout=5)
+
+        def stop_chat():
+            self.server.shutdown()
+            worker.join(5)
+            self.assertEqual(exit_codes, [0])
+
+        self.addCleanup(stop_chat)
+
+    def _select(self, name):
+        return self.api("POST", "/api/workspaces/select", {"name": name})
+
+    def _provider(self, name, *, status=200):
+        return self.api("POST", "/api/provider", {"provider": name}, status=status)
+
+    def _turn(self, workspace, provider, *, status=200):
+        return self.api("POST", "/api/chat", {
+            "text": "turno simulado",
+            "route": {"workspace": workspace, "provider": provider},
+        }, status=status)
+
+    def test_real_boundaries_and_workspace_switches(self):
+        for name, privacy, consent, allowed in (
+            ("publico", "public", True, True),
+            ("sin-red", "local-only", False, False),
+            ("privado", "private-context", True, False),
+            ("sin-consentimiento", "public", False, False),
+        ):
+            with self.subTest(workspace=name):
+                created = self.api("POST", "/api/workspaces", {
+                    "name": name, "tone": "academic", "privacy_level": privacy,
+                    "allow_remote": consent,
+                })["created"]
+                self.assertEqual(created["allow_remote"], allowed)
+                self._select(name)
+                self.assertEqual(self.api("POST", "/api/workspaces/reindex", {})["indexed"], 4)
+        for workspace, branch in ((None, "develob"), ("publico", "feature/chat-audit")):
+            self.branch.return_value = branch
+            self._select(workspace)
+            for provider in ("chatgpt", "gemini_cli"):
+                with self.subTest(workspace=workspace, provider=provider):
+                    self._provider(provider)
+                    turn = self._turn(workspace, provider)
+                    self.assertTrue(turn["reply"])
+                    if provider == "chatgpt":
+                        self.assertEqual(turn["reply"], "Respuesta ChatGPT")
+                        request = self.transport.send.call_args.args[0]
+                        self.assertEqual(request.headers["Authorization"], "Bearer " + self.credential)
+                        payload = json.loads(request.body)
+                        self.assertEqual(payload["max_output_tokens"], 4000)
+                        self.assertFalse(payload["store"])
+                        prompt = payload["input"]
+                    else:
+                        args, prompt_bytes = self.gemini_process.call_args.args
+                        self.assertIn("--approval-mode", args)
+                        self.assertIn("plan", args)
+                        prompt = prompt_bytes.decode()
+                    self.assertIn("turno simulado", prompt)
+                    self.assertNotIn("perfil privado de prueba", prompt)
+                    if workspace is None:
+                        self.assertNotIn("Proyecto activo", prompt)
+                    else:
+                        self.assertIn("Proyecto activo: publico", prompt)
+        for name in ("sin-red", "privado", "sin-consentimiento"):
+            for provider in ("chatgpt", "gemini_cli"):
+                self._select("publico")
+                self._provider(provider)
+                self.assertEqual(self._select(name)["active_provider"], "local_llm")
+                blocked = self._provider(provider, status=403)
+                self.assertEqual(blocked["error"], "remote_provider_blocked")
+                self.assertIn("bloquea proveedores remotos", blocked["message"])
+                self.assertEqual(self._turn(name, "local_llm")["reply"], "Respuesta local")
+        self.assertEqual(self.transport.send.call_count, 2)
+        self.assertEqual(self.gemini_process.call_count, 4)
+        self.assertEqual(len(self.ollama.requests), 6)
+        audit = self.audit.read_text(encoding="utf-8")
+        for marker in ("gemini_execution_succeeded", "chatgpt_execution_succeeded"):
+            self.assertIn(marker, audit)
+        for private in (self.credential, "turno simulado", "perfil privado de prueba"):
+            self.assertNotIn(private, audit)
+
+        self._select("publico")
+        self._provider("gemini_cli")
+        manifest = self.memory_root / "workspaces" / "publico" / "workspace.json"
+        manifest.write_text("{}", encoding="utf-8")
+        blocked = self._turn("publico", "gemini_cli", status=403)
+        self.assertEqual(blocked["error"], "remote_provider_blocked")
+        self.assertEqual(self.api("GET", "/api/workspaces")["active_provider"], "local_llm")
+        self.assertEqual(self._turn("publico", "local_llm")["reply"], "Respuesta local")
+        self.assertEqual(self.gemini_process.call_count, 4)
+
+    def test_local_diagnostics_use_http_status_and_discard_response_body(self):
+        private = "fixture private detail"
+        message = f"model '{self.root / private}' not found"
+        for details in (message, {"message": message}, {"code": "model_not_found"}):
+            with self.subTest(details=details):
+                self.ollama.chat_response = (404, {"error": details})
+                error = self._turn(None, "local_llm", status=503)
+                self.assertEqual(error["code"], "local_llm_model_not_found")
+                self.assertIn("ollama pull", error["error"])
+                self.assertNotIn(private, error["error"])
+        self.ollama.chat_response = (404, {"error": "unknown route"})
+        error = self._turn(None, "local_llm", status=503)
+        self.assertEqual(error["code"], "local_llm_rejected")
+
+    def test_ollama_unreachable(self):
+        with socket.socket() as offline:
+            offline.bind(("127.0.0.1", 0))
+            chat_client = self.server.session.bridge.chat_client
+            chat_client.config = replace(chat_client.config, port=offline.getsockname()[1])
+            error = self._turn(None, "local_llm", status=503)
+        self.assertEqual(error["code"], "local_llm_unavailable")
+        self.assertIn("127.0.0.1:11434", error["error"])
+
+    def test_credential_and_main_diagnostics_fail_closed(self):
+        self._provider("chatgpt")
+        del self.env["OPENAI_API_KEY"]
+        error = self._turn(None, "chatgpt", status=503)
+        self.assertEqual(error["code"], "chatgpt_credential_missing")
+        self.assertIn("Falta OPENAI_API_KEY", error["error"])
+        self.env["OPENAI_API_KEY"] = self.credential
+        self.branch.return_value = "main"
+        for provider in ("chatgpt", "gemini_cli"):
+            self._provider(provider)
+            error = self._turn(None, provider, status=503)
+            self.assertEqual(error["code"], "remote_provider_main_forbidden")
+            self.assertIn("rama main", error["error"])
+            self.assertNotIn(self.credential, error["error"])
+        self.branch.return_value = "develob"
+        with patch.object(chatgpt_execution, "current_git_branch", return_value="main"):
+            self._provider("chatgpt")
+            error = self._turn(None, "chatgpt", status=503)
+            self.assertEqual(error["code"], "remote_provider_main_forbidden")
+        self.transport.send.assert_not_called()
+        self.gemini_process.assert_not_called()
+        self.assertFalse(self.audit.exists())
+
+    def test_gemini_missing_executable_version_and_execution_diagnostics(self):
+        self._provider("gemini_cli")
+        command, self.gemini_command = self.gemini_command, None
+        with patch.object(gemini_cli_execution, "known_gemini_cli_paths", return_value=()):
+            error = self._turn(None, "gemini_cli", status=503)
+        self.assertEqual(error["code"], "gemini_executable_not_found")
+        self.assertIn("ejecutable gemini", error["error"])
+        self.gemini_process.assert_not_called()
+        self.gemini_command = command
+        self.minimum_version = (999, 0, 0)
+        error = self._turn(None, "gemini_cli", status=503)
+        self.assertEqual(error["code"], "gemini_version_too_old")
+        self.assertIn("versión", error["error"])
+        self.assertEqual(self.gemini_process.call_count, 1)
+        self.minimum_version = None
+        script = self.root / "gemini_failure.py"
+        script.write_text(
+            "import sys\nif '--version' in sys.argv:\n    print('1.0.0')\n"
+            "else:\n    sys.stderr.write(__file__ + ' fixture auth detail')\n    sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        self.gemini_command = replace(command, launcher_arguments=(str(script),))
+        error = self._turn(None, "gemini_cli", status=503)
+        self.assertEqual(error["code"], "gemini_execution_failed")
+        self.assertIn("autenticación", error["error"])
+        self.assertNotIn("fixture auth detail", error["error"])
+
+
 class WebChatConfigTests(unittest.TestCase):
+    def test_gemini_resolves_and_runs_known_and_configured_launchers(self):
+        gemini = gemini_cli_execution
+        root = Path(self.enterContext(TemporaryDirectory()))
+        workdir = root / ".ai-workspace"
+        workdir.mkdir()
+        self.enterContext(patch.dict(os.environ, {"APPDATA": str(root)}))
+        self.enterContext(patch.object(Path, "home", return_value=root))
+        if os.name == "nt":
+            launcher = root / "npm" / "gemini.cmd"
+            launcher.parent.mkdir()
+            launcher.write_text("@echo off\necho 1.2.3\n", encoding="ascii")
+            configured = root / "gemini.cmd"
+            configured.write_text("@echo off\necho 1.2.4\n", encoding="ascii")
+        else:
+            launcher = root / ".local" / "bin" / "gemini"
+            launcher.parent.mkdir(parents=True)
+            target = root / "gemini-entry"
+            target.write_text("#!/usr/bin/env node\n", encoding="ascii")
+            target.chmod(0o700)
+            launcher.symlink_to(target)
+            node = launcher.parent / "node"
+            node.write_text("#!/bin/sh\nprintf '1.2.3\\n'\n", encoding="ascii")
+            node.chmod(0o700)
+            configured = root / "gemini"
+            configured.write_text("#!/bin/sh\nprintf '1.2.4\\n'\n", encoding="ascii")
+            configured.chmod(0o700)
+            # Limit discovery to this user's simulated install.
+            self.enterContext(patch.object(
+                gemini, "known_gemini_cli_paths",
+                return_value=tuple(path for path in gemini.known_gemini_cli_paths()
+                                   if path.is_relative_to(root)),
+            ))
+        config = gemini.GeminiCliConfig(
+            "1.0", (1, 2, 0), root, workdir,
+            gemini.GeminiCliLimits(3000, 3000, 4096, 4096, 10), (),
+        )
+        for settings, expected, version in (
+            (config, launcher, "1.2.3"),
+            (replace(config, executable_paths=(configured,)), configured, "1.2.4"),
+        ):
+            with self.subTest(version=version):
+                command = gemini.resolve_gemini_cli(settings)
+                self.assertEqual(command.executable, expected)
+                environment = gemini._sanitized_environment(command.executable, include_credentials=False)
+                self.assertEqual(gemini.validate_gemini_cli_version(command, settings, environment), version)
+
+    def test_remote_cli_adapters_keep_boundaries_and_use_sanitized_diagnostics(self):
+        for provider, boundary_name in (
+            ("gemini_cli", "GeminiCliExecutionBoundary"), ("chatgpt", "ChatGptExecutionBoundary"),
+        ):
+            with self.subTest(provider=provider), patch.object(
+                cli, "current_git_branch", return_value="feature/chat"
+            ) as branch, patch.object(cli, boundary_name) as boundary:
+                execute = boundary.return_value.execute
+                execute.return_value = Mock(succeeded=True, response="respuesta")
+                self.assertEqual(cli._chat_remote_turn(provider, "sistema", "pregunta"), "respuesta")
+                self.assertIn("sistema", execute.call_args.kwargs["request"].prompt)
+                execute.reset_mock()
+                branch.return_value = "main"
+                with self.assertRaises(ConversationBridgeError) as blocked:
+                    cli._chat_remote_turn(provider, "sistema", "pregunta")
+                self.assertEqual(blocked.exception.code, "remote_provider_main_forbidden")
+                execute.assert_not_called()
+                branch.return_value = "feature/chat"
+                execute.return_value = Mock(
+                    succeeded=False, reason_code="credential_rejected",
+                    response="información privada del proveedor",
+                )
+                with self.assertRaises(ConversationBridgeError) as missing:
+                    cli._chat_remote_turn(provider, "sistema", "pregunta")
+                self.assertEqual(missing.exception.code, "remote_provider_unconfigured")
+                self.assertNotIn("información privada", str(missing.exception))
+
     def test_nonloopback_hosts_are_rejected(self):
         for host in ("0.0.0.0", "192.0.2.10", "::", "localhost"):
             with self.subTest(host=host), self.assertRaises(FaceSimulatorError):
                 FaceSimulatorConfig(host=host)
+        with self.assertRaises(FaceSimulatorError):
+            WebChatServer(FaceSimulatorConfig(host="::1"), Mock())
 
     def test_cli_dry_run_is_deterministic_without_private_paths_or_side_effects(self):
         with TemporaryDirectory() as temp:
