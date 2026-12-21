@@ -25,6 +25,7 @@ from ai_workspace.chatgpt_execution import ChatGptHttpResponse
 from ai_workspace.conversation_bridge import (
     ConversationBridgeError, LiveConversationBridge, SoundDevicePttRecorder,
 )
+from ai_workspace.local_llm_execution import LocalLlmHttpResponse
 from ai_workspace.workspace_manager import WorkspaceManager
 
 from test_conversation_bridge import (
@@ -106,7 +107,8 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             bridge, model=self.chat.model, expression=config.expression,
             workspace_manager=self.manager,
         )
-        self.server = self.enterContext(WebChatServer(config, session))
+        self.tool_transport = Mock(spec=["send"])
+        self.server = self.enterContext(WebChatServer(config, session, transport=self.tool_transport))
         worker = Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": .02}, daemon=True,
         )
@@ -124,7 +126,10 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
         for control in (
             b"chat-workspace", b"workspace-form", b"workspace-reindex", b"chat-provider",
             b"troko-view", b"troko-configure", b"troko-today", b"troko-add-habit",
-            b"troko-add-reminder",
+            b"troko-add-reminder", b"tool-brief", b"tool-rescue", b"tool-organize",
+            b"brief-scope", b"brief-smart", b"rescue-blocker", b"rescue-minutes", b"rescue-smart",
+            b"organize-source", b"organize-target", b"organize-profile", b"organize-clean",
+            b"organize-smart", b"organize-audit", b"organize-preview", b"tool-result",
         ):
             self.assertIn(b'id="' + control + b'"', html)
         self.assertIn(b"if (renderTroko()) return;", html)
@@ -135,6 +140,195 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             path.write_bytes(script)
             checked = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def _tool_workspace(self, name, *tasks):
+        self.api("POST", "/api/workspaces", {
+            "name": name, "tone": "work", "privacy_level": "local-only", "allow_remote": False,
+        })
+        (self.manager.root / name / "TASKS.md").write_text(
+            "".join(f"- [ ] {task}\n" for task in tasks), encoding="utf-8",
+        )
+        self.api("POST", "/api/workspaces/select", {"name": name})
+
+    def _tree_snapshot(self):
+        return {path.relative_to(self.root): path.read_bytes() if path.is_file() else None
+                for path in self.root.rglob("*")}
+
+    def test_brief_defaults_to_active_workspace_or_all(self):
+        self._tool_workspace("primero", "Revisar informe")
+        self._tool_workspace("segundo", "Preparar lista")
+        self.api("POST", "/api/troko/habits", {"action": "add", "title": "Leer"})
+        before = self._tree_snapshot()
+        with patch("ai_workspace.daily_brief.time", return_value=1770000000):
+            active = self.api("POST", "/api/brief")
+            self.assertEqual(active, self.api("POST", "/api/brief", {"workspace": None, "all": False}))
+            self.assertEqual(active, self.api("POST", "/api/brief", {"workspace": "segundo"}))
+            explicit = self.api("POST", "/api/brief", {"all": True})
+            self.api("POST", "/api/workspaces/select", {"name": None})
+            self.assertEqual(self.api("POST", "/api/brief", {}), explicit)
+        self.assertEqual(active["brief"]["scope"], "workspace")
+        self.assertEqual(active["brief"]["top_priorities"], ["Preparar lista"])
+        self.assertEqual(active["brief"]["troko_snapshot"]["pending_habits"], ["Leer"])
+        self.assertEqual([item["name"] for item in explicit["brief"]["workspaces"]], ["primero", "segundo"])
+        self.assertIn("Revisar informe", explicit["formatted"])
+        self.assertEqual(self._tree_snapshot(), before)
+        self.tool_transport.send.assert_not_called()
+
+    def test_smart_brief_uses_injected_transport_and_falls_back(self):
+        self._tool_workspace("primero", "Revisar informe")
+        send = self.tool_transport.send
+        content = json.dumps({"executive_summary": "Una prioridad", "top_priorities": ["Revisar índice"]})
+        send.side_effect = [
+            LocalLlmHttpResponse(200, {}, json.dumps({"choices": [{"message": {"content": content}}]}).encode()),
+            LocalLlmHttpResponse(200, {}, b"invalid response"),
+        ]
+        before = self._tree_snapshot()
+        options = {"smart": True, "model": "local-fixture"}
+        smart = self.api("POST", "/api/brief", options)["brief"]
+        self.assertTrue(smart["smart_used"])
+        self.assertEqual(smart["smart_summary"], "Una prioridad")
+        self.assertEqual(smart["top_priorities"], ["Revisar índice"])
+        sent = json.loads(send.call_args.args[0].body)
+        self.assertEqual(sent["model"], "local-fixture")
+        self.assertIn("Revisar informe", sent["messages"][1]["content"])
+        self.assertNotIn("perfil privado de prueba", sent["messages"][1]["content"])
+        fallback = self.api("POST", "/api/brief", options)["brief"]
+        self.assertFalse(fallback["smart_used"])
+        self.assertTrue(fallback["smart_fallback"])
+        self.assertEqual(fallback["smart_reason"], "invalid_local_llm_json")
+        self.assertEqual(fallback["top_priorities"], ["Revisar informe"])
+        self.assertEqual(send.call_count, 2)
+        self.assertEqual(self._tree_snapshot(), before)
+
+    def test_brief_validation_rejects_invalid_fields_and_request_bodies(self):
+        for body in (
+            {"all": 1}, {"smart": "true"}, {"workspace": []}, {"model": "modelo inválido"},
+            {"workspace": "primero", "all": True}, {"workspace": "../privado"}, {"apply": True},
+            b'{"smart": true, "smart": false}', b"[]", b"{", b" " * (16 * 1024 + 1),
+        ):
+            with self.subTest(body=repr(body)[:100]):
+                self.assertTrue(self.api("POST", "/api/brief", body, status=400)["error"])
+        status, _, body = self.request(
+            "POST", "/api/brief", {}, headers={"Origin": "http:" + "//outside.invalid"},
+        )
+        self.assertEqual(status, 400)
+        self.assertTrue(json.loads(body)["error"])
+        self.tool_transport.send.assert_not_called()
+
+    def test_rescue_defaults_and_prioritizes_blocker_without_writing(self):
+        self._tool_workspace("primero", "Preparar datos", "Revisar informe", "Enviar borrador", "Archivar notas")
+        before = self._tree_snapshot()
+        result = self.api("POST", "/api/rescue", {"blocker": "Revisar informe", "minutes": 25})
+        plan = result["rescue"]
+        self.assertEqual(plan["blocker"], "Revisar informe")
+        self.assertEqual(plan["recommended_minutes"], 25)
+        self.assertEqual(plan["immediate_action"], "Revisar informe")
+        self.assertEqual(plan["next_steps"], ["Preparar datos", "Enviar borrador"])
+        self.assertEqual(plan["park_for_later"], ["Archivar notas"])
+        self.assertIn("Start now: Revisar informe", result["formatted"])
+        default = self.api("POST", "/api/rescue")["rescue"]
+        self.assertEqual(default["recommended_minutes"], 15)
+        self.assertIsNone(default["blocker"])
+        self.assertEqual(default["immediate_action"], "Preparar datos")
+        self.assertEqual(self._tree_snapshot(), before)
+
+    def test_rescue_rejects_invalid_minutes_and_private_blockers_before_smart(self):
+        for field in (
+            {"minutes": 4}, {"minutes": 61}, {"minutes": "15"}, {"minutes": True},
+            {"blocker": "ghp_" + "a" * 32}, {"blocker": "private transcript: contenido privado"},
+            {"blocker": "password" + "=" + "fixture-only"}, {"blocker": " "}, {"blocker": "x" * 301},
+        ):
+            with self.subTest(field=field):
+                status, headers, body = self.request("POST", "/api/rescue", {"smart": True, **field})
+                self.assertEqual(status, 400)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertNotIn("contenido privado", body.decode())
+                self.assertNotIn("fixture-only", body.decode())
+                self.assertTrue(json.loads(body)["error"])
+        self.tool_transport.send.assert_not_called()
+
+    def test_organize_audit_is_read_only_with_project_advice(self):
+        source = self.root / "proyecto"
+        source.mkdir()
+        (source / "package.json").write_text('{"dependencies":{"astro":"1"}}', encoding="utf-8")
+        (source / "privado.pem").write_text("contenido sensible de ejemplo", encoding="utf-8")
+        (source / "foto.png").write_bytes(b"image")
+        before = self._tree_snapshot()
+        status, headers, body = self.request("POST", "/api/organize/audit", {"source": str(source), "max_depth": 2})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertNotIn("contenido sensible de ejemplo", body.decode())
+        result = json.loads(body)
+        audit = result["audit"]
+        self.assertEqual(audit["max_depth"], 2)
+        self.assertEqual(audit["detected_profile"]["profile"], "project")
+        self.assertEqual(audit["detected_profile"]["detected_stack"], "astro")
+        self.assertEqual(audit["project_advice"]["stack"], "astro")
+        self.assertEqual(audit["sensitive_files"], ["privado.pem"])
+        self.assertIn("Audit (read-only)", result["formatted"])
+        self.assertEqual(self._tree_snapshot(), before)
+
+    def test_organize_audit_rejects_protected_and_invalid_paths(self):
+        for name in (".git", ".venv", ".ai-workspace"):
+            (self.root / name).mkdir(exist_ok=True)
+        for path in (
+            str(self.root / "privado-inexistente"), str(self.root / ".." / self.root.name),
+            str(self.root / ".git"), str(self.root / ".venv"), str(self.root / ".ai-workspace"),
+            "/", "/etc", "C:\\", "C:\\Windows", "\\\\server.invalid\\share",
+        ):
+            with self.subTest(path=path):
+                self.assertTrue(self.api("POST", "/api/organize/audit", {"source": path}, status=400)["error"])
+        for depth in (0, True, "3"):
+            self.api("POST", "/api/organize/audit", {"source": str(self.root), "max_depth": depth}, status=400)
+
+    def test_organize_audit_rejects_symlink_source(self):
+        link = self.root / "linked"
+        directory = self.root / "real-directory"
+        directory.mkdir()
+        try:
+            link.symlink_to(directory, target_is_directory=True)
+        except (NotImplementedError, OSError) as error:
+            if isinstance(error, NotImplementedError) or getattr(error, "winerror", None) == 1314:
+                self.skipTest("Directory symlinks are unavailable")
+            raise
+        self.api("POST", "/api/organize/audit", {"source": str(link)}, status=400)
+
+    def test_organize_preview_does_not_move_files_or_create_destinations(self):
+        source, target = self.root / "origen", self.root / "destino"
+        source.mkdir()
+        target.mkdir()
+        (source / "informe.pdf").write_bytes(b"sample")
+        (source / "privado.pem").write_bytes(b"fixture")
+        before = self._tree_snapshot()
+        options = {"source": str(source), "target": str(target), "profile": "inbox"}
+        status, headers, body = self.request("POST", "/api/organize/preview", options)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        result = json.loads(body)
+        self.assertIs(result["read_only"], True)
+        operation, = result["plan"]["operations"]
+        self.assertEqual(Path(operation["source"]), source / "informe.pdf")
+        self.assertTrue(Path(operation["destination"]).is_relative_to(target))
+        self.assertEqual(result["plan"]["skipped_sensitive"], ["privado.pem"])
+        self.assertIn("informe.pdf", result["formatted"])
+        self.assertEqual(self._tree_snapshot(), before)
+
+    def test_organize_rejects_invalid_targets_and_mutating_requests(self):
+        target = self.root / "archivo"
+        target.write_text("fixture", encoding="utf-8")
+        options = {"source": str(self.root)}
+        for extra in (
+            {}, {"target": None}, {"target": str(target)}, {"target": str(self.root / "inexistente")},
+            {"target": str(self.root / ".." / "privado")}, {"target": "/", "profile": []},
+            {"target": str(self.root), "apply": True}, {"target": str(self.root), "undo": True},
+        ):
+            with self.subTest(extra=extra):
+                self.api("POST", "/api/organize/preview", options | extra, status=400)
+        for action in ("apply", "undo"):
+            self.api("POST", "/api/organize/audit", options | {action: True}, status=400)
+            self.assertEqual(self.request("POST", "/api/organize/" + action, options)[0], 404)
+        self.tool_transport.send.assert_not_called()
 
     def test_troko_endpoints_and_active_workspace(self):
         snapshot = self.api("GET", "/api/troko")

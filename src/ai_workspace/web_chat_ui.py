@@ -7,6 +7,7 @@ from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field
 from importlib.util import find_spec
 import json
+from pathlib import Path, PureWindowsPath
 import re
 from threading import Event, Lock, Thread
 from typing import Callable
@@ -19,6 +20,14 @@ from .conversation_bridge import (
     LiveConversationBridge,
     sanitize_text,
 )
+from .daily_brief import (
+    DEFAULT_LOCAL_LLM_CONFIG,
+    DailyBriefError,
+    build_daily_brief,
+    build_focus_rescue,
+    format_daily_brief,
+    format_focus_rescue,
+)
 from .face_simulator import (
     FaceSimulatorConfig,
     FaceSimulatorError,
@@ -28,6 +37,8 @@ from .face_simulator import (
     render_face_page,
 )
 from .face_style import FaceStyleConfig
+from .file_organizer import FileOrganizerError, audit_directory, format_audit_report, plan_organization
+from .local_llm_execution import LocalLlmConfig, LocalLlmTransport
 from .troko_views import MAX_TITLE, VIEWS, TrokoStore, summarize_today
 from .voice_emotion import ExpressionStateContract, create_expression_state
 from .workspace_manager import WorkspaceError, WorkspaceManager
@@ -37,6 +48,17 @@ MAX_REQUEST_BYTES = 16 * 1024
 _TROKO_POSTS = {"/api/troko/" + section: section for section in (
     "view", "pomodoro", "habits", "reminders",
 )}
+_TOOL_FIELDS = {
+    "/api/brief": {"workspace", "all"},
+    "/api/rescue": {"workspace", "blocker", "minutes"},
+    "/api/organize/audit": {"source", "max_depth"},
+    "/api/organize/preview": {"source", "target", "profile", "clean_project_noise"},
+}
+_TOOL_ERRORS = {
+    "invalid_minutes": "El bloque debe durar entre 5 y 60 minutos.",
+    "unsafe_blocker": "Introduce un bloqueo breve y sin información privada.",
+    "workspace_and_all_conflict": "Elige un workspace o todos.",
+}
 _MODEL_NAME = re.compile(r"[\w.-]+(?::[\w.-]+)?(?:/[\w.-]+(?::[\w.-]+)?)*", re.ASCII)
 _ABSOLUTE_PATH = re.compile(
     r"""(?<![\w:/<])(?:[A-Za-z]:[/\\]|\\\\|/(?!/))(?!\s)[^\s`"'<>|,;()]+"""
@@ -354,14 +376,20 @@ class _WebChatHandler(_FaceRequestHandler):
             pack["name"] = _public_text(pack["name"])
         return payload
 
-    def _read_object(self) -> dict[str, object]:
+    def _read_object(self, *, optional: bool = False) -> dict[str, object]:
         origins = self.headers.get_all("Origin")
         lengths = self.headers.get_all("Content-Length", [])
         if (
             (origins is not None and origins != [self.server.url])
             or self.headers.get_all("Transfer-Encoding") is not None
-            or len(self.headers.get_all("Content-Type", [])) != 1
-            or self.headers.get_content_type() != "application/json"
+        ):
+            raise ValueError("invalid headers")
+        content_types = self.headers.get_all("Content-Type", [])
+        json_content = len(content_types) == 1 and self.headers.get_content_type() == "application/json"
+        if optional and lengths in ([], ["0"]) and (not content_types or json_content):
+            return {}
+        if (
+            not json_content
             or len(lengths) != 1
             or not lengths[0].isascii()
             or not lengths[0].isdecimal()
@@ -447,6 +475,9 @@ class _WebChatHandler(_FaceRequestHandler):
         if self.path in {"/api/style", "/api/expression"}:
             super().do_POST()
             return
+        if self.path in _TOOL_FIELDS:
+            self._run(self._read_only_tool)
+            return
         if self.path in _TROKO_POSTS:
             self._run(lambda: self.server.session.troko_snapshot(
                 _TROKO_POSTS[self.path], self._read_object(),
@@ -461,6 +492,87 @@ class _WebChatHandler(_FaceRequestHandler):
             self.send_error(404)
             return
         self._run(self._post)
+
+    @staticmethod
+    def _tool_path(value: object) -> str:
+        if type(value) is not str or not value.strip() or any(ord(char) < 32 for char in value):
+            raise FileOrganizerError("invalid path")
+        value.encode("utf-8")
+        windows_path = PureWindowsPath(value)
+        # Block network shares, device paths and drive-relative lookups before filesystem access.
+        spelling = value.replace("\\", "/").casefold()
+        if (
+            spelling.startswith(("//", "/etc/")) or spelling == "/etc"
+            or ".." in windows_path.parts
+            or (windows_path.drive and not Path(value).is_absolute())
+        ):
+            raise FileOrganizerError("invalid path")
+        return value
+
+    def _read_only_tool(self) -> dict[str, object]:
+        try:
+            is_brief = self.path == "/api/brief"
+            is_rescue = self.path == "/api/rescue"
+            data = self._read_object(optional=is_brief or is_rescue)
+            if data.keys() - (_TOOL_FIELDS[self.path] | {"smart", "model"}):
+                raise ValueError("unexpected fields")
+            for flag in ("all", "smart", "clean_project_noise"):
+                if flag in data and type(data[flag]) is not bool:
+                    raise ValueError("invalid flag")
+            session = self.server.session
+            model = _model_name(data["model"]) if "model" in data else None
+            local_config = getattr(session.bridge.chat_client, "config", None)
+            llm_options = {
+                "smart": data.get("smart", False),
+                "model_override": model,
+                "local_llm_config": (
+                    local_config if isinstance(local_config, LocalLlmConfig) else DEFAULT_LOCAL_LLM_CONFIG
+                ),
+                "transport": self.server.transport,
+            }
+            if is_brief or is_rescue:
+                workspace = data.get("workspace")
+                include_all = data.get("all", False)
+                if workspace is not None:
+                    if type(workspace) is not str:
+                        raise ValueError("invalid workspace")
+                    workspace.encode("utf-8")
+                elif not include_all:
+                    active = session.bridge.active_workspace
+                    workspace = active.settings.name if active is not None else None
+                manager = session.workspace_manager
+                options = dict(
+                    workspace=workspace, workspaces_root=manager.root,
+                    memory_root=manager.memory_root / "memory", troko_file=session.troko.path,
+                    **llm_options,
+                )
+                if is_brief:
+                    brief = build_daily_brief(include_all=include_all or workspace is None, **options)
+                    return {"brief": brief.to_dict(), "formatted": format_daily_brief(brief)}
+                rescue = build_focus_rescue(
+                    blocker=data.get("blocker"), minutes=data.get("minutes", 15), **options,
+                )
+                return {"rescue": rescue.to_dict(), "formatted": format_focus_rescue(rescue)}
+
+            source = self._tool_path(data.get("source"))
+            if self.path == "/api/organize/audit":
+                audit = audit_directory(source, max_depth=data.get("max_depth", 3), **llm_options)
+                return {"audit": audit.to_dict(), "formatted": format_audit_report(audit)}
+            target = self._tool_path(data.get("target"))
+            profile = data.get("profile", "auto")
+            if type(profile) is not str:
+                raise ValueError("invalid profile")
+            plan = plan_organization(
+                source, target, profile=profile,
+                clean_project_noise=data.get("clean_project_noise", False), **llm_options,
+            )
+            return {"plan": plan.to_dict(), "formatted": plan.to_table(), "read_only": True}
+        except DailyBriefError as error:
+            raise _RequestError(400, _TOOL_ERRORS.get(str(error), "La solicitud no es válida.")) from None
+        except (FileOrganizerError, OSError):
+            raise _RequestError(400, "Revisa las carpetas y las opciones de organización.") from None
+        except (ValueError, RecursionError):
+            raise _RequestError(400, "La solicitud no es válida.") from None
 
     def _post(self) -> dict[str, object]:
         data = self._read_object()
@@ -523,10 +635,14 @@ class WebChatServer(FaceSimulatorServer):
 
     request_handler = _WebChatHandler
 
-    def __init__(self, config: FaceSimulatorConfig, session: WebChatSession) -> None:
+    def __init__(
+        self, config: FaceSimulatorConfig, session: WebChatSession, *,
+        transport: LocalLlmTransport | None = None,
+    ) -> None:
         if config.host != "127.0.0.1":
             raise FaceSimulatorError("chat-ui requires 127.0.0.1")
         self.session = session
+        self.transport = transport
         super().__init__(config)
 
     @property
@@ -608,7 +724,24 @@ textarea:focus-visible, select:focus-visible { outline: 2px solid #38F2FF; }
 #send { justify-self: end; background: #8fddf3; color: #10202d; border-color: #8fddf3; }
 #mic[aria-pressed="true"] { background: #702d40; border-color: #f895ad; }
 #chat-status, #memory-status { margin: 0; color: #ffbcaa; min-height: 1.2em; }
-.memory summary { cursor: pointer; }
+.memory summary, .local-tools summary { cursor: pointer; }
+.local-tools { min-width: 0; background: var(--surface); border: 1px solid var(--edge);
+  border-radius: 14px; padding: 12px 16px; }
+.tool-tabs, .tool-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 10px; }
+.tool-tabs button[aria-pressed="true"] { border-color: #8fddf3; }
+.tool-form[hidden] { display: none; }
+.tool-field { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
+.tool-path { flex: 1 1 180px; min-width: 0; }
+.tool-field input { width: 100%; }
+.tool-check { align-self: center; }
+#organize-notice { flex-basis: 100%; color: var(--muted); margin: 4px 0 0; }
+.tool-status { color: #ffbcaa; margin: 8px 0 0; }
+.tool-status:empty, .tool-result:empty { display: none; }
+.tool-result { overflow: auto; max-height: 360px; margin-top: 10px; padding: 10px 12px;
+  background: #101622; border: 1px solid var(--edge); border-radius: 9px; overflow-wrap: anywhere; }
+.tool-result h3, .tool-result h4, .tool-result p, .tool-result ul { margin: 6px 0; }
+.tool-result table { border-collapse: collapse; width: 100%; }
+.tool-result th, .tool-result td { padding: 5px 8px; border-bottom: 1px solid var(--edge); text-align: left; }
 .memory ul { padding: 0; list-style-type: none; }
 .memory li { border-top: 1px solid var(--edge); padding: 8px 0; overflow-wrap: anywhere; }
 .memory li code { display: block; color: var(--muted); margin-bottom: 4px; }
@@ -722,6 +855,44 @@ _AVATAR_END = """
   <button type="submit" id="send">Enviar</button>
 </form>
 </section>
+<details class="local-tools" id="local-tools">
+  <summary>Herramientas locales</summary>
+  <div class="tool-tabs" role="group" aria-label="Herramientas locales">
+    <button type="button" id="tool-brief" aria-controls="brief-form" aria-pressed="true">Brief</button>
+    <button type="button" id="tool-rescue" aria-controls="rescue-form" aria-pressed="false">Rescue</button>
+    <button type="button" id="tool-organize" aria-controls="organize-form" aria-pressed="false">Organize (Solo lectura)</button>
+  </div>
+  <form id="brief-form" class="tool-form">
+    <label class="tool-field">Alcance <select id="brief-scope">
+      <option value="active">Workspace activo</option><option value="all">Todos los workspaces</option>
+    </select></label>
+    <label class="tool-check"><input type="checkbox" id="brief-smart"> Smart (LLM local $0)</label>
+    <button type="submit">Generar resumen</button>
+  </form>
+  <form id="rescue-form" class="tool-form" hidden>
+    <label class="tool-field tool-path">Bloqueo actual (opcional)
+      <input id="rescue-blocker" maxlength="300" autocomplete="off"></label>
+    <label class="tool-field">Minutos <select id="rescue-minutes"><option>15</option><option>25</option></select></label>
+    <label class="tool-check"><input type="checkbox" id="rescue-smart"> Smart (LLM local $0)</label>
+    <button type="submit">Generar plan</button>
+  </form>
+  <form id="organize-form" class="tool-form" hidden>
+    <label class="tool-field tool-path">Carpeta origen <input id="organize-source" required autocomplete="off"></label>
+    <label class="tool-field tool-path">Carpeta destino (solo para vista previa)
+      <input id="organize-target" autocomplete="off"></label>
+    <label class="tool-field">Perfil <select id="organize-profile">
+      <option>auto</option><option>inbox</option><option>media</option><option>workspace</option><option>project</option>
+    </select></label>
+    <label class="tool-check"><input type="checkbox" id="organize-clean"> Limpiar ruido de proyecto</label>
+    <label class="tool-check"><input type="checkbox" id="organize-smart"> Smart (LLM local $0)</label>
+    <button type="submit" id="organize-audit">Auditar (solo lectura)</button>
+    <button type="submit" id="organize-preview">Vista previa (solo lectura)</button>
+    <p id="organize-notice">En la CLI, usa <code>organize --interactive</code> para revisar y aplicar movimientos
+      y <code>organize --undo</code> para revertirlos.</p>
+  </form>
+  <p class="tool-status" id="tool-status" role="status"></p>
+  <div class="tool-result" id="tool-result" aria-live="polite"></div>
+</details>
 <details class="memory" id="memory">
   <summary>Memoria y perfil <span id="memory-count"></span></summary>
   <p id="profile-status"></p>
@@ -757,6 +928,171 @@ async function api(path, data) {
   if (!response.ok) throw new Error(result.message || result.error || "La operación falló.");
   return result;
 }
+
+const toolResult = $("tool-result");
+const toolStatus = $("tool-status");
+const toolNames = ["brief", "rescue", "organize"];
+let toolRequest = 0;
+
+for (const name of toolNames) {
+  $("tool-" + name).onclick = () => {
+    toolRequest++;
+    for (const tool of toolNames) {
+      $("tool-" + tool).setAttribute("aria-pressed", String(tool === name));
+      $(tool + "-form").hidden = tool !== name;
+    }
+    toolStatus.textContent = "";
+    toolResult.replaceChildren();
+  };
+}
+
+async function runTool(path, data, render) {
+  // A response from a previous panel or submission must not replace the current result.
+  const request = ++toolRequest;
+  toolResult.replaceChildren();
+  toolStatus.textContent = "Consultando…";
+  try {
+    const result = await api(path, data);
+    if (request !== toolRequest) return;
+    render(result);
+    toolStatus.textContent = "Resultado listo.";
+  } catch (error) {
+    if (request === toolRequest) toolStatus.textContent = error.message;
+  }
+}
+
+function toolList(title, items, tag = "ul") {
+  toolResult.append(element("h4", title));
+  if (!items.length) {
+    toolResult.append(element("p", "Sin elementos."));
+    return;
+  }
+  const list = element(tag);
+  for (const item of items) list.append(element("li", item));
+  toolResult.append(list);
+}
+
+function showBrief({brief}) {
+  toolResult.append(element("h3", brief.scope === "all" ? "Brief de todos los workspaces" : "Brief del workspace"));
+  for (const workspace of brief.workspaces) {
+    const counts = workspace.task_counts;
+    toolResult.append(element("p", workspace.name + " · " + counts.open + " abiertas · " + counts.completed + " completadas"));
+  }
+  toolList("Prioridades", brief.top_priorities, "ol");
+  toolList("Riesgos abiertos", brief.open_risks);
+  const troko = brief.troko_snapshot;
+  toolResult.append(element("h3", "Estado Troko"));
+  toolList("Hábitos pendientes", troko.pending_habits);
+  toolList("Recordatorios activos", troko.active_reminders.map(item => item.time + " · " + item.title));
+  const timer = troko.pomodoro;
+  toolResult.append(element("p", timer
+    ? "Pomodoro · " + timer.state + " · " + trokoTime(timer.remaining_seconds)
+    : "Pomodoro no disponible."));
+  showToolSmart(brief);
+}
+
+function showRescue({rescue}) {
+  toolResult.append(element("h3", "Micro-acción inmediata · " + rescue.recommended_minutes + " min"),
+    element("strong", rescue.immediate_action));
+  toolList("Siguientes pasos", rescue.next_steps, "ol");
+  toolList("Para aparcar", rescue.park_for_later);
+  showToolSmart(rescue);
+}
+
+function showToolSmart(result) {
+  if (result.smart_summary) toolResult.append(element("p", result.smart_summary));
+  if (result.smart_fallback) toolResult.append(element("p", "Smart no disponible. Resultado local sin LLM."));
+}
+
+function showOrganizeProfile(detected, profile) {
+  if (!detected) return;
+  toolResult.append(element("p", "Perfil detectado · " + detected.profile
+    + (detected.detected_stack ? " · " + detected.detected_stack : "")));
+  if (profile && profile !== detected.profile) toolResult.append(element("p", "Perfil de vista previa · " + profile));
+}
+
+function showAudit({audit}) {
+  toolResult.append(element("h3", "Auditoría"), element("p", audit.total_files + " archivos · "
+    + audit.total_directories + " carpetas"));
+  showOrganizeProfile(audit.detected_profile);
+  toolList("Archivos sensibles omitidos del análisis de contenido", audit.sensitive_files);
+  toolList("Recomendaciones", audit.recommendations);
+  const advice = audit.project_advice;
+  if (advice) {
+    toolResult.append(element("h3", "Project Advisor · " + advice.stack),
+      element("p", advice.protected_files_count + " archivos de raíz protegidos"));
+    toolList("Comprobaciones", advice.structural_checks);
+    toolList("Sugerencias", advice.recommendations);
+    toolList("Ruido detectado", advice.root_noise_candidates.map(item => item.path + " → " + item.suggested_destination));
+  }
+  const smart = audit.smart_advice;
+  if (smart) {
+    showToolSmart({smart_summary: smart.summary, smart_fallback: smart.fallback_applied});
+    toolList("Estructura sugerida", smart.suggested_structure);
+    toolList("Acciones prioritarias", smart.priority_actions);
+  }
+}
+
+function showPreview({plan}) {
+  toolResult.append(element("h3", "Vista previa · " + plan.operations.length + " operaciones"));
+  showOrganizeProfile(plan.detected_profile, plan.profile);
+  toolList("Archivos sensibles omitidos", plan.skipped_sensitive);
+  for (const warning of plan.warnings) toolResult.append(element("p", warning));
+  if (plan.operations.length) {
+    const table = element("table");
+    const header = table.createTHead().insertRow();
+    for (const title of ["Acción", "Categoría", "Bytes", "Origen", "Destino"]) {
+      const column = element("th", title);
+      column.scope = "col";
+      header.append(column);
+    }
+    const rows = table.createTBody();
+    for (const op of plan.operations) {
+      const row = rows.insertRow();
+      for (const value of [op.action, op.category, op.size_bytes,
+        op.source.slice(plan.source_dir.length + 1), op.destination.slice(plan.target_root.length + 1)]) {
+        row.append(element("td", value));
+      }
+    }
+    toolResult.append(table);
+  }
+  showToolSmart(plan);
+}
+
+$("brief-form").onsubmit = event => {
+  event.preventDefault();
+  runTool("/api/brief", {all: $("brief-scope").value === "all", smart: $("brief-smart").checked}, showBrief);
+};
+
+$("rescue-form").onsubmit = event => {
+  event.preventDefault();
+  runTool("/api/rescue", {
+    blocker: $("rescue-blocker").value.trim() || null,
+    minutes: Number($("rescue-minutes").value), smart: $("rescue-smart").checked
+  }, showRescue);
+};
+
+$("organize-form").onsubmit = event => {
+  event.preventDefault();
+  const source = $("organize-source").value;
+  const smart = $("organize-smart").checked;
+  if (event.submitter?.id !== "organize-preview") {
+    runTool("/api/organize/audit", {source, smart}, showAudit);
+    return;
+  }
+  const target = $("organize-target").value;
+  if (!target.trim()) {
+    toolRequest++;
+    toolResult.replaceChildren();
+    toolStatus.textContent = "Indica una carpeta de destino existente.";
+    $("organize-target").focus();
+    return;
+  }
+  runTool("/api/organize/preview", {
+    source, target, smart, profile: $("organize-profile").value,
+    clean_project_noise: $("organize-clean").checked
+  }, showPreview);
+};
 
 let trokoState = null;
 let trokoFrame = null;
