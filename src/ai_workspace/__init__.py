@@ -117,6 +117,10 @@ from .skill_registry import (
     SkillRegistryError,
     SkillValidationIssue,
 )
+from .daily_brief import (
+    DailyBrief, FocusRescuePlan, DailyBriefError, build_daily_brief, build_focus_rescue,
+    format_daily_brief, format_focus_rescue,
+)
 from .file_organizer import (
     AuditReport,
     SmartAuditAdvice,
@@ -163,6 +167,13 @@ from .voice_emotion import (
 )
 
 __all__ = [
+    "DailyBrief",
+    "FocusRescuePlan",
+    "DailyBriefError",
+    "build_daily_brief",
+    "build_focus_rescue",
+    "format_daily_brief",
+    "format_focus_rescue",
     "ChatGptConfig",
     "ChatGptExecutionBoundary",
     "ChatGptExecutionError",
