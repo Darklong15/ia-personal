@@ -39,6 +39,7 @@ REQUIRED_PATHS = (
 TEXT_SUFFIXES = {
     ".md",
     ".py",
+    ".svg",
     ".toml",
     ".txt",
     ".yaml",

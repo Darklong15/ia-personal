@@ -2,14 +2,19 @@
   <title id="title">ia-personal</title>
   <desc id="desc">Local-First, Governed Multi-Model AI Workspace</desc>
   <defs>
+    <clipPath id="banner-edge">
+      <rect width="1200" height="320" rx="20"/>
+    </clipPath>
     <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
       <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#334155" stroke-width="1" opacity="0.35"/>
     </pattern>
   </defs>
 
-  <rect width="1200" height="320" rx="20" fill="#0F172A"/>
-  <rect width="1200" height="320" rx="20" fill="url(#grid)"/>
-  <path d="M0 250 C210 188 360 302 570 238 S960 172 1200 234 V320 H0Z" fill="#1E293B" opacity="0.72"/>
+  <g clip-path="url(#banner-edge)">
+    <rect width="1200" height="320" fill="#0F172A"/>
+    <rect width="1200" height="320" fill="url(#grid)"/>
+    <path d="M0 250 C210 188 360 302 570 238 S960 172 1200 234 V320 H0Z" fill="#1E293B" opacity="0.72"/>
+  </g>
 
   <g transform="translate(92 57)">
     <path d="M88 0 164 28v60c0 52-31 92-76 113C43 180 12 140 12 88V28Z" fill="#1E293B" stroke="#38BDF8" stroke-width="4"/>
@@ -33,7 +38,7 @@
     <g font-size="15" font-weight="600" text-anchor="middle">
       <g transform="translate(313 202)">
         <rect width="116" height="34" rx="17" fill="#172554" stroke="#38BDF8"/>
-        <text x="58" y="22" fill="#BAE6FD">v0.1.0</text>
+        <text x="58" y="22" fill="#BAE6FD">Python 3.11+</text>
       </g>
       <g transform="translate(445 202)">
         <rect width="170" height="34" rx="17" fill="#132E2A" stroke="#10B981"/>
