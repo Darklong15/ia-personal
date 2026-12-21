@@ -3,9 +3,9 @@
 </p>
 
 <p align="center">
-  <img alt="release v0.3.0" src="https://img.shields.io/badge/release-v0.3.0-0F766E?style=flat-square">
+  <img alt="release v0.4.0" src="https://img.shields.io/badge/release-v0.4.0-0F766E?style=flat-square">
   <img alt="Python 3.11, 3.12 and 3.13" src="https://img.shields.io/badge/Python-3.11%20%7C%203.12%20%7C%203.13-2563EB?style=flat-square&logo=python&logoColor=white">
-  <img alt="300 tests passing" src="https://img.shields.io/badge/tests-300%20passing-10B981?style=flat-square">
+  <img alt="368 tests" src="https://img.shields.io/badge/tests-368-10B981?style=flat-square">
   <img alt="zero external dependencies" src="https://img.shields.io/badge/dependencies-0%20external%20%2F%20stdlib-334155?style=flat-square">
   <img alt="HMAC-SHA-256 fail-closed security" src="https://img.shields.io/badge/security-HMAC--SHA--256%20%C2%B7%20fail--closed-0F766E?style=flat-square">
   <a href="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml"><img alt="policy-ci status" src="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml/badge.svg?branch=develob"></a>
@@ -66,8 +66,14 @@ la privacidad de los contextos locales y permite integrar herramientas remotas
 - Chat con Ollama en loopback mediante `chat-live` y `chat-ui`, con rostro,
   voz, micrófono Push-to-Talk, activación de skills, perfil local y memoria
   auditable que se administra desde la sesión.
-- Catálogo de siete Agent Skills portables validadas y organizador de archivos
-  `organize` con vista previa, cuarentena de duplicados y reversión por lote.
+- `chat-ui` permite cambiar de workspace en caliente y enrutar a distintos
+  proveedores según la política del proyecto. Incluye vistas Troko de 240×240
+  (Rostro, Pomodoro, Hoy, Hábitos y Recordatorios) y paneles de solo lectura
+  Brief, Rescue y Organize.
+- Siete Agent Skills portables y Organizador Adaptativo con auditoría,
+  detección de perfiles, vista previa, cuarentena y reversión por lote.
+- `brief` resume el día y `rescue` prepara un plan para recuperar el foco.
+  Ambos consultan el estado local en solo lectura.
 - Núcleo construido sólo con la biblioteca estándar de Python: **cero
   dependencias externas obligatorias**; API y voz se instalan mediante extras
   opcionales independientes.
@@ -236,14 +242,30 @@ python -m ai_workspace.cli voice-expression --state idle --emotion neutral
 
 ### Organizador de archivos
 
-Indica dos carpetas existentes. Revisa el plan y confirma cada lote que desees
-aplicar. El último comando solicita revertir el último lote activo.
+Empieza por la auditoría y la vista previa. Usa dos carpetas existentes para
+planificar un lote. `--smart` consulta un LLM solo en loopback ($0).
+`--clean-project-noise` incluye residuos de proyecto de forma voluntaria.
+Revisa el plan antes de aplicar un lote con `--interactive`.
 
 ```bash
-python -m ai_workspace.cli organize --source ./incoming --target ./organized --dry-run
+python -m ai_workspace.cli organize --source ./incoming --audit
+python -m ai_workspace.cli organize --source ./incoming --target ./organized --dry-run --smart
+python -m ai_workspace.cli organize --source ./project --target ./organized --dry-run --profile project --clean-project-noise
 python -m ai_workspace.cli organize --source ./incoming --target ./organized --interactive
 python -m ai_workspace.cli organize --undo
 ```
+
+### Resumen diario y recuperación de foco
+
+```bash
+python -m ai_workspace.cli brief
+python -m ai_workspace.cli rescue --blocker "Demasiadas tareas abiertas" --minutes 15
+```
+
+Los dos comandos admiten `--smart` en loopback. Los paneles de `chat-ui`
+permiten consultar estos resultados y las vistas de auditoría y
+previsualización de Organize. `chat-ui` nunca mueve ni borra archivos desde
+HTTP. Consulta la [guía de operación](docs/operations.md).
 
 ### Validación del repositorio
 
@@ -313,8 +335,9 @@ de Git.
 - **Fase 4 — Experiencia local en PC (`v0.3.0`):** completada con voz
   neuronal opcional, contrato emocional, simulador, chat local, catálogo de
   skills y organización reversible de archivos.
-- **Siguiente horizonte — Pulido interno (`v0.4.0`):** consolidación operativa
-  y refinamiento de la experiencia en PC.
+- **Fase 4B — Experiencia en PC (`v0.4.0`):** completada con workspaces,
+  enrutamiento multi-IA, vistas Troko, Organizador Adaptativo y Brief/Rescue.
+- **Siguiente hito (`v0.5.0`):** Character Engine v2 y rediseño de la interfaz.
 - **Fases posteriores — Hardware y distribución:** prototipo físico ESP32-S3
   con pantalla y Push-to-Talk, seguido de trabajo de distribución.
 

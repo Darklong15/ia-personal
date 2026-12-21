@@ -5,6 +5,46 @@ y usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+## [0.4.0] - 2026-12-20
+
+### Añadido
+
+- Cambio de workspace en caliente en `chat-ui` desde
+  `.ai-workspace/workspaces/<nombre>` y enrutamiento multi-IA gobernado
+  por la política del proyecto (PR #53 y #54).
+- Vistas interactivas tipo Troko en el lienzo 240×240 (`Rostro`, `Pomodoro`,
+  `Hoy`, `Hábitos` y `Recordatorios`), con estado local sanitizado (PR #56).
+- Comandos `brief` y `rescue` en `daily_brief.py` para generar resúmenes
+  ejecutivos diarios y planes de recuperación de foco en solo lectura,
+  con enriquecimiento opcional mediante `--smart` en loopback (PR #60).
+- Paneles de solo lectura Brief, Rescue y Organize en `chat-ui` mediante
+  los endpoints loopback `/api/brief`, `/api/rescue`,
+  `/api/organize/audit` y `/api/organize/preview` (PR #61).
+
+### Cambiado
+
+- Organizador Adaptativo v1.3 con auditoría de solo lectura (`--audit`),
+  autodetección de perfiles (`inbox`, `media`, `workspace`, `project`),
+  categorías `installers` y `databases` y soporte de audio `.ogg`. Project
+  Advisor reconoce `astro`, `react-vite`, `node-monorepo`, `static-web`,
+  `python`, `php-laravel`, `rust` y `go`. La limpieza de residuos del
+  proyecto requiere activar `--clean-project-noise`. La opción `--smart`
+  usa un LLM estrictamente en loopback ($0), con validación fail-closed
+  y fallback determinista (PR #57, #58 y #59).
+
+### Corregido
+
+- El estado `speaking` del rostro sigue la reproducción real del audio
+  (PR #56).
+
+### Seguridad
+
+- El enrutamiento de `chat-ui` bloquea de forma fail-closed los destinos
+  externos para proyectos `private-context` y `local-only` (PR #53 y #54).
+- El organizador protege automáticamente los archivos sensibles sin leer
+  su contenido (PR #57–#59). Los paneles HTTP de `chat-ui` son de solo
+  lectura y nunca mueven ni borran archivos (PR #61).
+
 ## [0.3.0] - 2026-12-16
 
 ### Añadido
