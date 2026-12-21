@@ -73,8 +73,8 @@ flowchart TD
 
 ## 3. Matriz de Trazabilidad Viva
 
-Estado integrado en `develob` hasta el PR #49 y alcance de la preparación de
-`v0.3.0`.
+Estado integrado en `develob` hasta el PR #61 y alcance de la preparación de
+`v0.4.0`.
 
 | Fase | Bloque | Qué resuelve | Estado | Verificación exigida |
 | :--- | :--- | :--- | :--- | :--- |
@@ -90,10 +90,21 @@ Estado integrado en `develob` hasta el PR #49 y alcance de la preparación de
 | Fase 4 · PC | Chat local (PR #43–#44 y #47–#49) | Terminal y consola web con Ollama, rostro, micrófono Push-to-Talk, skills, perfil y memoria auditable. | **Implementado** | Pruebas de conversación, micrófono en RAM, memoria, loopback y renderizado seguro |
 | Fase 4 · PC | Catálogo de skills y organizador (PR #45–#46, endurecimiento en #49) | Siete Agent Skills portables y orden reversible de archivos con cuarentena SHA-256. | **Implementado** | `skills validate` y pruebas de vista previa, confirmación y reversión |
 | Fase 4 · PC | Preparación de `v0.3.0` | Versionado y documentación de las capacidades integradas hasta el PR #49. | **Implementado** | Suite, política de repositorio, siete skills y cuatro proveedores del registro 1.1 |
-| Siguiente horizonte | Pulido interno (`v0.4.0`) | Consolidación operativa y refinamiento de la experiencia en PC. | **Planificado** | Regresión del núcleo y revisión de los flujos locales |
+| Fase 4B · PC | Experiencia local (`v0.4.0`, PR #53–#61) | Workspaces en caliente, enrutamiento gobernado, vistas Troko 240×240, Organizador Adaptativo y Brief/Rescue en CLI y `chat-ui`. | **Completado** | Suite de regresión, política de repositorio, siete skills y cuatro proveedores del registro 1.1 |
+| Siguiente hito | Character Engine v2 (`v0.5.0`) | Evolución del motor de personaje y rediseño de la interfaz. | **Planificado** | Validación de la experiencia en PC |
 | Fases posteriores | Hardware y distribución | Prototipo físico ESP32-S3 con pantalla y Push-to-Talk, seguido de empaquetado y distribución. | **Planificado** | Validación del prototipo y pruebas de instalación |
 
 ---
+
+### Operación local de la fase 4B
+
+Consulta `organize --audit` en solo lectura y previsualiza
+`--clean-project-noise` con `--dry-run` antes de confirmar cambios desde la
+CLI. `brief` y `rescue` consultan el estado local en solo lectura. El modo
+opcional `--smart` usa un LLM estrictamente en loopback ($0) y vuelve al
+resultado determinista si falla. Los paneles Brief, Rescue y Organize de
+`chat-ui` son de solo lectura. `chat-ui` nunca mueve ni borra archivos
+desde HTTP. Consulta los [comandos de operación](operations.md).
 
 ## 4. Protocolo Estándar de Trabajo con IA (Reutilizable)
 

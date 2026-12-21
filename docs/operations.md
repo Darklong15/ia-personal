@@ -71,7 +71,7 @@ Audio y transcripciones existen sólo en memoria durante el procesamiento: no
 actives volcados, registros crudos ni archivos temporales que los persistan. Los
 comandos de voz aceptados por la API se limitan a intents de solo lectura.
 
-## Operación local de v0.3.0
+## Operación local de v0.4.0
 
 ### Voz neuronal opcional
 
@@ -113,7 +113,20 @@ python -m ai_workspace.cli chat-ui --host 127.0.0.1 --port 8766 --voice off
   modelos de transcripción antes de operar offline. Inicia Ollama por separado
   en loopback.
 
+En `chat-ui`, cambia de workspace en caliente desde los workspaces locales
+de `.ai-workspace/workspaces/<nombre>`. Los proyectos `private-context` y
+`local-only` bloquean destinos externos de forma fail-closed. Los paneles
+Brief, Rescue y Organize exponen `/api/brief`, `/api/rescue`,
+`/api/organize/audit` y `/api/organize/preview` en loopback y en solo lectura.
+`chat-ui` nunca mueve ni borra archivos desde HTTP.
+
 ### Organización reversible
+
+Empieza con `--audit` para inspeccionar el directorio en solo lectura.
+`--profile auto` detecta el perfil entre `inbox`, `media`, `workspace` y
+`project`. El organizador protege archivos sensibles sin leer su contenido.
+Para incluir residuos del proyecto, activa `--clean-project-noise` con el
+perfil `project` y revisa las rutas propuestas en `--dry-run` antes de aplicar.
 
 Ejecuta una vista previa de solo lectura antes de aplicar un lote. Revisa
 las rutas y confirma el plan con `--interactive`. Conserva los manifiestos
@@ -123,10 +136,29 @@ verifica los hashes antes de restaurar. Si moviste los manifiestos a un
 directorio alternativo, indica el mismo `--manifests-dir` al revertir.
 
 ```bash
+python -m ai_workspace.cli organize --source ./incoming --audit
+python -m ai_workspace.cli organize --source ./incoming --audit --smart
 python -m ai_workspace.cli organize --source ./incoming --target ./organized --dry-run
+python -m ai_workspace.cli organize --source ./project --target ./organized --dry-run --profile project --clean-project-noise
 python -m ai_workspace.cli organize --source ./incoming --target ./organized --interactive
 python -m ai_workspace.cli organize --undo --batch-id ID_DEL_LOTE
 ```
+
+### Resumen diario y recuperación de foco
+
+Ejecuta `brief` para consultar el resumen diario y `rescue` para generar
+un plan breve a partir de un bloqueo y del tiempo disponible. Los dos
+comandos operan en solo lectura.
+
+```bash
+python -m ai_workspace.cli brief
+python -m ai_workspace.cli rescue --blocker "Demasiadas tareas abiertas" --minutes 15
+```
+
+`--smart` es opcional en `organize`, `brief` y `rescue`. Configura el LLM
+local con una URL estrictamente loopback, como `http://127.0.0.1:11434`. La
+inferencia tiene coste externo de $0. Si falla o devuelve una respuesta
+inválida, se usa el resultado determinista.
 
 ## Actualización segura
 
