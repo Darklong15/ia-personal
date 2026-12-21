@@ -3,12 +3,11 @@
 </p>
 
 <p align="center">
-  <img alt="release v0.4.0" src="https://img.shields.io/badge/release-v0.4.0-0F766E?style=flat-square">
-  <img alt="Python 3.11, 3.12 and 3.13" src="https://img.shields.io/badge/Python-3.11%20%7C%203.12%20%7C%203.13-2563EB?style=flat-square&logo=python&logoColor=white">
-  <img alt="368 tests" src="https://img.shields.io/badge/tests-368-10B981?style=flat-square">
-  <img alt="zero external dependencies" src="https://img.shields.io/badge/dependencies-0%20external%20%2F%20stdlib-334155?style=flat-square">
-  <img alt="HMAC-SHA-256 fail-closed security" src="https://img.shields.io/badge/security-HMAC--SHA--256%20%C2%B7%20fail--closed-0F766E?style=flat-square">
-  <a href="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml"><img alt="policy-ci status" src="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml/badge.svg?branch=develob"></a>
+  <img src="docs/assets/release-badges.svg" alt="v0.4.0 · Python 3.11 | 3.12 | 3.13 · 368 passing · 0 external / stdlib · HMAC-SHA-256 · fail-closed · MIT" width="590">
+</p>
+
+<p align="center">
+  <a href="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml"><img alt="policy-ci" src="https://github.com/Darklong15/ia-personal/actions/workflows/ci.yml/badge.svg?branch=develob"></a>
 </p>
 
 <p align="center">
@@ -26,15 +25,11 @@
 
 ## Visión general
 
-`ia-personal` es un espacio de trabajo de IA modular en Python 3.11+ para
-organizar, investigar, documentar y asistir proyectos sin ceder el control sobre
-qué se ejecuta, dónde se ejecuta ni cuánto cuesta. Su diseño **local-first**
-separa la decisión de la ejecución real mediante clasificación de riesgo,
-políticas verificables, adaptadores aislados y auditoría sanitizada.
-
-No es un chatbot genérico. Es un núcleo gobernado y multiproveedor que conserva
-la privacidad de los contextos locales y permite integrar herramientas remotas
-únicamente cuando la política y el presupuesto lo autorizan.
+`ia-personal` es un espacio de trabajo de IA **local-first** en Python 3.11+
+para organizar archivos, investigar y documentar proyectos. La CLI y la consola
+web permiten trabajar con memoria local y varios proveedores. La política del
+proyecto y el presupuesto determinan dónde puede ejecutarse cada tarea, con
+trazabilidad en una bitácora sanitizada.
 
 > [!IMPORTANT]
 > La frontera de ejecución es **fail-closed**: `main` está protegida, toda ruta
@@ -47,49 +42,35 @@ la privacidad de los contextos locales y permite integrar herramientas remotas
 > no prompts completos, respuestas privadas ni secretos. Los contextos
 > `private-context` y `local-only` nunca se envían a proveedores remotos.
 
-### Qué ofrece `v0.3.0`
+### Experiencia en `v0.4.0`
 
-- CLI unificada para clasificación, planificación, ejecución, diagnóstico,
-  resúmenes, memoria, aprobaciones, auditoría y validación.
-- Orquestación multiproveedor con fallback explícito, límites duros y caché
-  sanitizada opt-in.
-- Ejecución local controlada con lista blanca, `shell=False`, `stdin`, entorno
-  sanitizado, timeout, cancelación y límites de entrada/salida.
-- Memoria local reconstruible desde Markdown mediante SQLite + FTS5.
-- Nodo central con API interna Fail-Safe, consultas de contexto de solo lectura
-  y aprobaciones HMAC remotas con protección anti-replay.
-- Voz local Push-to-Talk en RAM, con Piper por defecto, voz neuronal GPU
-  opcional mediante `[voice-gpu]` y Contrato Emocional y Estados Operativos
-  v1.0 con 15 emociones y 10 estados independientes.
-- Simulador offline de ojos digitales de 240×240 a 60 FPS, con presets,
-  accesorios animados y Character Packs 2D locales.
-- Chat con Ollama en loopback mediante `chat-live` y `chat-ui`, con rostro,
-  voz, micrófono Push-to-Talk, activación de skills, perfil local y memoria
-  auditable que se administra desde la sesión.
-- `chat-ui` permite cambiar de workspace en caliente y enrutar a distintos
-  proveedores según la política del proyecto. Incluye vistas Troko de 240×240
-  (Rostro, Pomodoro, Hoy, Hábitos y Recordatorios) y paneles de solo lectura
-  Brief, Rescue y Organize.
-- Siete Agent Skills portables y Organizador Adaptativo con auditoría,
-  detección de perfiles, vista previa, cuarentena y reversión por lote.
-- `brief` resume el día y `rescue` prepara un plan para recuperar el foco.
-  Ambos consultan el estado local en solo lectura.
-- Núcleo construido sólo con la biblioteca estándar de Python: **cero
-  dependencias externas obligatorias**; API y voz se instalan mediante extras
-  opcionales independientes.
+| Capacidad | Qué puedes hacer |
+| :-------- | :--------------- |
+| **Consola web y Workspaces** | Cambiar de workspace en caliente en `chat-ui`, usar el enrutamiento multi-IA según la política del proyecto y consultar Brief, Rescue y Organize en paneles de solo lectura. |
+| **Rostro y vistas Troko** | Usar el lienzo local de 240×240 para Rostro, Pomodoro, Hoy, Hábitos y Recordatorios. El rostro muestra el estado `speaking` durante la reproducción de audio. |
+| **Organizador Adaptativo** | Auditar y previsualizar lotes con perfiles detectados automáticamente. La CLI permite incluir residuos de proyecto de forma optativa, confirmar movimientos con cuarentena y revertir un lote. |
+| **Brief y Rescue** | Consultar un resumen diario o generar un plan breve para recuperar el foco a partir del estado local, en solo lectura. |
+| **Voz en RAM** | Conversar con Push-to-Talk y síntesis local. Piper es el motor predeterminado y V14 está disponible mediante el extra opcional `[voice-gpu]`. |
+| **API interna Fail-Safe** | Consultar contexto de solo lectura y verificar aprobaciones firmadas con protección contra repetición. La API usa loopback o una interfaz privada validada. |
+
+La CLI también reúne planificación, diagnóstico, aprobaciones, auditoría y
+validación. La memoria por workspace se puede reconstruir desde Markdown con
+SQLite y FTS5. Siete Agent Skills portables están disponibles en el catálogo.
+El núcleo usa la biblioteca estándar de Python. La API y la voz tienen extras
+opcionales independientes.
 
 <a id="architecture"></a>
 
 ## Arquitectura
 
 <p align="center">
-  <img src="docs/assets/architecture-flow.svg" alt="Flujo gobernado desde la CLI hasta los adaptadores, la bitácora y la memoria local" width="100%">
+  <img src="docs/assets/architecture-flow.svg" alt="Arquitectura de ia-personal. CLI y consola web, API Fail-Safe, clasificador, controles de seguridad, orquestador, cuatro adaptadores y capacidades locales." width="100%">
 </p>
 
-Cada solicitud atraviesa la misma secuencia: clasificación, verificación de
-rama/política/presupuesto, aprobación criptográfica cuando corresponda,
-orquestación, adaptador y auditoría. El fallo del registro inicial bloquea la
-ejecución.
+La ejecución gobernada clasifica la solicitud, verifica rama, política y
+presupuesto, y exige aprobación firmada cuando corresponde. El orquestador
+selecciona el adaptador con fallback explícito, límites estrictos y caché
+sanitizada opcional. El fallo del registro inicial bloquea la ejecución.
 
 ### Modos de ejecución
 
@@ -104,6 +85,8 @@ control de seguridad.
 | `quality` | Arquitectura, auditorías y cambios críticos | Planeación profunda, controles estrictos y aprobación humana |
 
 ### Proveedores validados
+
+El registro de proveedores 1.1 incluye cuatro adaptadores.
 
 | Proveedor | Ruta | Garantía principal |
 | :-------- | :--- | :----------------- |
@@ -221,51 +204,69 @@ Tailscale/WireGuard válida. El Push-to-Talk procesa audio y transcripciones só
 en memoria. Consulta [`docs/operations.md`](docs/operations.md) antes de exponer
 el nodo por un túnel privado.
 
-### Chat, rostro y expresión
+### Consola web, chat y vistas Troko
 
-Con Ollama y el modelo disponibles localmente, inicia la consola web o el chat
-de terminal. La voz está desactivada en estos ejemplos.
+Con Ollama y el modelo disponibles localmente, inicia `chat-ui` y abre
+`http://127.0.0.1:8766` en el navegador. El selector de workspaces permite cambiar
+de proyecto durante la sesión. El enrutamiento multi-IA aplica la política del
+proyecto y bloquea destinos externos para `private-context` y `local-only`.
+Los ejemplos inician el chat con la voz desactivada.
 
 ```bash
 python -m ai_workspace.cli chat-ui --host 127.0.0.1 --port 8766 --voice off
 python -m ai_workspace.cli chat-live --voice off --no-face
 ```
 
-Usa el simulador por separado en el puerto 8765 para evitar colisiones. Para
-vincularlo a la terminal, sustituye `--no-face` por
-`--face-url http://127.0.0.1:8765`.
+En la consola, alterna entre Rostro, Pomodoro, Hoy, Hábitos y Recordatorios en
+el lienzo de 240×240. La sesión también ofrece selectores de modelo, voz y
+Agent Skill, micrófono Push-to-Talk y gestión de memoria auditable.
+
+Para usar el simulador independiente con `chat-live`,
+inícialo en el puerto 8765 y sustituye `--no-face` por
+`--face-url http://127.0.0.1:8765`. El simulador admite presets, accesorios y
+Character Packs 2D locales.
 
 ```bash
 python -m ai_workspace.cli face-simulate --host 127.0.0.1 --port 8765
 python -m ai_workspace.cli voice-expression --state idle --emotion neutral
 ```
 
-### Organizador de archivos
+### Organizador Adaptativo
 
-Empieza por la auditoría y la vista previa. Usa dos carpetas existentes para
-planificar un lote. `--smart` consulta un LLM solo en loopback ($0).
-`--clean-project-noise` incluye residuos de proyecto de forma voluntaria.
-Revisa el plan antes de aplicar un lote con `--interactive`.
+Usa carpetas de ejemplo existentes para auditar el origen y previsualizar un
+lote. El organizador detecta los perfiles `inbox`, `media`, `workspace` y
+`project`. En un proyecto, `--clean-project-noise` incluye residuos de forma
+optativa. `--smart` usa un LLM en loopback ($0) con fallback determinista.
 
 ```bash
 python -m ai_workspace.cli organize --source ./incoming --audit
 python -m ai_workspace.cli organize --source ./incoming --target ./organized --dry-run --smart
-python -m ai_workspace.cli organize --source ./project --target ./organized --dry-run --profile project --clean-project-noise
+python -m ai_workspace.cli organize --source ./project --target ./organized \
+  --dry-run --profile project --clean-project-noise
+```
+
+Tras revisar el plan, confirma el lote de forma interactiva. `--undo` permite
+revertir el lote con verificación de integridad.
+
+```bash
 python -m ai_workspace.cli organize --source ./incoming --target ./organized --interactive
 python -m ai_workspace.cli organize --undo
 ```
 
 ### Resumen diario y recuperación de foco
 
+Usa `brief` para consultar el estado del día y `rescue` para preparar un plan
+de recuperación de foco con un bloqueo y un tiempo disponible.
+
 ```bash
 python -m ai_workspace.cli brief
 python -m ai_workspace.cli rescue --blocker "Demasiadas tareas abiertas" --minutes 15
 ```
 
-Los dos comandos admiten `--smart` en loopback. Los paneles de `chat-ui`
-permiten consultar estos resultados y las vistas de auditoría y
-previsualización de Organize. `chat-ui` nunca mueve ni borra archivos desde
-HTTP. Consulta la [guía de operación](docs/operations.md).
+Los dos comandos admiten `--smart` en loopback. En `chat-ui`, los paneles
+Brief y Rescue muestran sus resultados y Organize ofrece auditoría y vista
+previa. Los tres paneles HTTP son de solo lectura. La aplicación y la reversión
+de lotes se ejecutan desde la CLI. [Guía de operación](docs/operations.md)
 
 ### Validación del repositorio
 
