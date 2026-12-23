@@ -111,7 +111,7 @@ from .face_simulator import (
 )
 from .face_style import DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
 from .web_chat_ui import WebChatServer, WebChatSession
-from .workspace_manager import WorkspaceManager
+from .workspace_manager import WorkspaceError, WorkspaceManager
 from .voice_emotion import (
     EMOTION_CATALOG,
     EMOTION_CONTRACT_VERSION,
@@ -321,6 +321,23 @@ def build_parser() -> argparse.ArgumentParser:
     summary_save.add_argument(
         "--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT
     )
+
+    workspaces = subparsers.add_parser("workspaces", help="administra proyectos locales")
+    workspace_commands = workspaces.add_subparsers(dest="workspace_command", required=True)
+    create_workspace = workspace_commands.add_parser("create", help="crea un workspace local")
+    create_workspace.add_argument("name")
+    create_workspace.add_argument("--tone", choices=("work", "academic", "personal"), default="work")
+    create_workspace.add_argument(
+        "--privacy-level", choices=("public", "internal", "private-context", "local-only"),
+        default="local-only",
+    )
+    create_workspace.add_argument("--allow-remote", action="store_true")
+    create_workspace.add_argument("--repo-path", type=Path)
+    set_workspace_repo = workspace_commands.add_parser("set-repo", help="actualiza el repositorio local")
+    set_workspace_repo.add_argument("name")
+    repo_option = set_workspace_repo.add_mutually_exclusive_group(required=True)
+    repo_option.add_argument("--repo-path", type=Path)
+    repo_option.add_argument("--clear", action="store_true")
 
     memory = subparsers.add_parser(
         "memory", help="indexa y busca memoria local sanitizada"
@@ -686,6 +703,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_cache(args)
     if args.command == "summary":
         return _run_summary(args)
+    if args.command == "workspaces":
+        return _run_workspaces(args)
     if args.command == "memory":
         return _run_memory(args)
     if args.command == "resume":
@@ -1347,6 +1366,20 @@ def _chat_remote_turn(provider: str, system: str, prompt: str) -> str:
         "remote_provider_unavailable",
         f"{label} no completó el turno. Revisa su configuración o sesión de acceso.",
     )
+
+
+def _run_workspaces(args: argparse.Namespace) -> int:
+    manager = WorkspaceManager(DEFAULT_MEMORY_ROOT, ROOT / "docs" / "templates")
+    try:
+        if args.workspace_command == "create":
+            manager.create(args.name, args.tone, args.privacy_level, args.allow_remote, args.repo_path)
+        else:
+            manager.set_repo_path(args.name, args.repo_path)
+        print(json.dumps({"name": args.name, "repo_configured": args.repo_path is not None}))
+    except WorkspaceError as error:
+        print(json.dumps({"error": error.code}))
+        return 2
+    return 0
 
 
 def _run_chat_ui(args: argparse.Namespace) -> int:
