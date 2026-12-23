@@ -125,6 +125,7 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
         self.assertIn(b"Micr", html)
         for control in (
             b"chat-workspace", b"workspace-form", b"workspace-reindex", b"chat-provider",
+            b"code-context", b"code-files", b"code-git", b"code-attachments", b"repo-form",
             b"troko-view", b"troko-configure", b"troko-today", b"troko-add-habit",
             b"troko-add-reminder", b"tool-brief", b"tool-rescue", b"tool-organize",
             b"brief-scope", b"brief-smart", b"rescue-blocker", b"rescue-minutes", b"rescue-smart",
@@ -133,6 +134,7 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
         ):
             self.assertIn(b'id="' + control + b'"', html)
         self.assertIn(b"if (renderTroko()) return;", html)
+        self.assertIn(b"qwen2.5-coder:7b", html)
         self.assertNotRegex(html, rb"https?://|<script\s+src=|innerHTML")
         if node := shutil.which("node"):
             script, = re.findall(rb"<script>(.*?)</script>", html, flags=re.S)
@@ -769,6 +771,60 @@ class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
         self.assertEqual(self.api("GET", "/api/workspaces")["active_provider"], "local_llm")
         self.assertEqual(self._turn("publico", "local_llm")["reply"], "Respuesta local")
         self.assertEqual(self.gemini_process.call_count, 4)
+
+    def test_code_context_is_explicit_revision_bound_and_absent_from_audit(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        source = "value = 'offline source fixture'"
+        (repo / "main.py").write_text(source, encoding="utf-8")
+        (repo / ".env").write_text("hidden env fixture", encoding="utf-8")
+        self.api("POST", "/api/workspaces", {
+            "name": "codigo", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        selected = self._select("codigo")
+        listing = self.api("GET", "/api/code-context")
+        self.assertEqual(listing, {"files": ["main.py"], "repo_revision": selected["repo_revision"]})
+        self.api("POST", "/api/config", {"model": "qwen2.5-coder:7b"})
+        attachments = {"files": ["main.py"], "include_git": True, "repo_revision": listing["repo_revision"]}
+        turn = {
+            "text": "consulta con código",
+            "route": {"workspace": "codigo", "provider": "local_llm"},
+        }
+        self.api("POST", "/api/chat", turn | {"code_context": attachments})
+        attached = self.ollama.requests[-1][1]
+        self.api("POST", "/api/chat", turn)
+        ordinary = self.ollama.requests[-1][1]
+        self.assertIn(source, json.dumps(attached["messages"]))
+        self.assertIn("git status --short", json.dumps(attached["messages"]))
+        self.assertNotIn(source, json.dumps(ordinary["messages"]))
+        self.assertEqual(attached["model"], "qwen2.5-coder:7b")
+
+        for files in ([".env"], ["../main.py"], ["main.py"] * 6):
+            self.api("POST", "/api/chat", turn | {"code_context": attachments | {"files": files}}, status=400)
+        self.assertEqual(len(self.ollama.requests), 2)
+
+        self.assertIsNone(self._provider("gemini_cli")["model"])
+        self.assertIsNone(self.api("GET", "/api/state")["model"])
+        self.api("POST", "/api/config", {"model": "qwen2.5-coder:7b"}, status=400)
+        remote_turn = turn | {"route": turn["route"] | {"provider": "gemini_cli"}}
+        self.api("POST", "/api/chat", remote_turn | {"code_context": attachments})
+        prompt = self.gemini_process.call_args.args[1].decode()
+        self.assertIn(source, prompt)
+        self.assertNotIn("hidden env fixture", prompt)
+        audit = self.audit.read_text(encoding="utf-8")
+        for private in (source, "offline source fixture", turn["text"], str(repo), str(repo).replace(chr(92), "/")):
+            self.assertNotIn(private, audit)
+
+        calls = self.gemini_process.call_count
+        updated = self.api("POST", "/api/workspaces/repo", {"name": "codigo", "repo_path": str(repo)})
+        self.assertNotEqual(updated["repo_revision"], listing["repo_revision"])
+        self.api("POST", "/api/chat", remote_turn | {"code_context": attachments}, status=409)
+        self.assertEqual(self.gemini_process.call_count, calls)
+        self.assertEqual(self._provider("local_llm")["model"], "qwen2.5-coder:7b")
+        cleared = self.api("POST", "/api/workspaces/repo", {"name": "codigo", "repo_path": None})
+        self.assertIsNone(cleared["repo_revision"])
+        self.api("GET", "/api/code-context", status=400)
 
     def test_local_diagnostics_use_http_status_and_discard_response_body(self):
         private = "fixture private detail"

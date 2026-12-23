@@ -12,6 +12,7 @@ import re
 from threading import Event, Lock, Thread
 from typing import Callable
 
+from .code_context import CodeContextError, MAX_ATTACHMENTS, build_code_context_block, list_repo_files
 from .conversation_bridge import (
     PRIVATE_KEY_HEADER,
     VOICE_MODES,
@@ -191,7 +192,7 @@ class WebChatSession:
                 for skill in self.bridge.list_skills()
             ],
             "voice": self.bridge.voice_mode,
-            "model": self.model,
+            "model": self.model if self.bridge.active_provider == "local_llm" else None,
             "mic": {
                 "recording": recording,
                 "sounddevice_available": self.sounddevice_available,
@@ -217,17 +218,58 @@ class WebChatSession:
 
     def workspaces(self) -> dict[str, object]:
         active = self.bridge.active_workspace
+        try:
+            repo = self.workspace_manager.read_repo(active.settings.name) if active is not None else None
+        except WorkspaceError:
+            repo = None
         return {
             "workspaces": [asdict(item) for item in self.workspace_manager.list_workspaces()],
             "active_workspace": asdict(active.settings) if active is not None else None,
             "active_provider": self.bridge.active_provider,
             "remote_allowed": self.bridge.remote_allowed,
+            "repo_revision": repo[1] if repo else None,
+            "model": self.model if self.bridge.active_provider == "local_llm" else None,
         }
 
     def select_workspace(self, name: str | None) -> dict[str, object]:
         workspace = self.workspace_manager.read_context(name) if name is not None else None
         self.bridge.set_workspace(workspace)
         return self.workspaces()
+
+    def _active_repo(self) -> tuple[str, str]:
+        workspace = self.bridge.active_workspace
+        repo = self.workspace_manager.read_repo(workspace.settings.name) if workspace else None
+        if repo is None:
+            raise CodeContextError("repo_not_configured")
+        return repo
+
+    def code_files(self) -> dict[str, object]:
+        if not self.operation.acquire(blocking=False):
+            raise _RequestError(409, "Ya hay una operación en curso.")
+        try:
+            repo, revision = self._active_repo()
+            return {"files": list_repo_files(repo), "repo_revision": revision}
+        finally:
+            self.operation.release()
+
+    def prepare_code_context(self, selection: object, route: object) -> str:
+        if selection is None:
+            return ""
+        self.check_route(route)
+        if type(selection) is not dict or selection.keys() != {"files", "include_git", "repo_revision"}:
+            raise CodeContextError("invalid_code_selection")
+        files = selection["files"]
+        include_git = selection["include_git"]
+        if (
+            type(files) is not list or len(files) > MAX_ATTACHMENTS
+            or any(type(name) is not str for name in files) or len(set(files)) != len(files)
+            or type(include_git) is not bool or not (files or include_git)
+        ):
+            raise CodeContextError("invalid_code_selection")
+        repo, revision = self._active_repo()
+        if selection["repo_revision"] != revision:
+            raise _RequestError(409, "El repositorio cambió. Revisa los adjuntos.")
+        return build_code_context_block(repo, files, include_git=include_git)
 
     def troko_snapshot(self, section: str | None = None, data: dict | None = None) -> dict:
         snapshot = self.troko.update(section, data)
@@ -256,6 +298,9 @@ class WebChatSession:
             raise ValueError("invalid configuration keys")
         skill = change.get("skill")
         voice = change.get("voice", self.bridge.voice_mode)
+        local = self.bridge.active_provider == "local_llm"
+        if "model" in change and not local:
+            raise _RequestError(400, "El proveedor remoto usa el modelo de su configuración.")
         model = _model_name(change.get("model", self.model))
         if skill is not None and type(skill) is not str:
             raise ValueError("invalid skill")
@@ -275,7 +320,7 @@ class WebChatSession:
             raise
         self.model = model
         self.bridge.set_voice_mode(voice)
-        return {"skill": self.bridge.active_skill, "voice": voice, "model": self.model}
+        return {"skill": self.bridge.active_skill, "voice": voice, "model": self.model if local else None}
 
     def turn_payload(self, turn: ConversationTurn) -> dict[str, object]:
         expression = self.expression
@@ -289,23 +334,24 @@ class WebChatSession:
             "expression": expression.to_dict(),
         }
 
-    def text_turn(self, prompt: str) -> dict[str, object]:
+    def text_turn(self, prompt: str, *, code_context: str = "") -> dict[str, object]:
         self.send(create_expression_state(operational_state="listening", emotion="curious"))
-        return self.turn_payload(self.bridge.process_turn(prompt))
+        return self.turn_payload(self.bridge.process_turn(prompt, code_context=code_context))
 
-    def start_mic(self, *, route: object = None) -> dict[str, bool]:
+    def start_mic(self, *, route: object = None, selection: object = None) -> dict[str, bool]:
         with self._capture_lock:
             if self._closed or not self.operation.acquire(blocking=False):
                 raise _RequestError(409, "Ya hay una operación en curso.")
-            if route is not None:
-                try:
+            try:
+                if route is not None:
                     self.check_route(route)
-                except _RequestError:
-                    self.operation.release()
-                    raise
+                code_context = self.prepare_code_context(selection, route)
+            except Exception:
+                self.operation.release()
+                raise
             capture = self._capture = _Capture()
             try:
-                Thread(target=self._voice_turn, args=(capture,), daemon=True).start()
+                Thread(target=self._voice_turn, args=(capture, code_context), daemon=True).start()
             except RuntimeError:
                 self.operation.release()
                 self._capture = None
@@ -319,7 +365,7 @@ class WebChatSession:
             raise _RequestError(400, "La captura ya terminó.")
         return {"recording": True}
 
-    def _voice_turn(self, capture: _Capture) -> None:
+    def _voice_turn(self, capture: _Capture, code_context: str) -> None:
         transcript = ""
 
         def accept_output(line: str) -> None:
@@ -331,6 +377,7 @@ class WebChatSession:
             turn = self.bridge.process_voice_turn(
                 stop=capture.stop, cancel=capture.cancel, on_started=capture.ready.set,
                 before_transcription=capture.submitted.is_set, output_func=accept_output,
+                code_context=code_context,
             )
             result = self.turn_payload(turn) if turn is not None else {
                 "reply": "", "emotion": self.expression.emotion,
@@ -412,6 +459,12 @@ class _WebChatHandler(_FaceRequestHandler):
             result = action()
         except _RequestError as error:
             self._json(error.status, {"error": str(error)})
+        except CodeContextError as error:
+            self._json(400, {"error": str(error), "message": {
+                "unsafe_repo_file": "Un archivo no es seguro, no está disponible o no es texto UTF-8.",
+                "invalid_repo_path": "La carpeta del repositorio no está disponible.",
+                "git_context_unavailable": "No se pudo consultar el repositorio.",
+            }.get(str(error), "Revisa la selección de contexto de código.")})
         except WorkspaceError as error:
             status = {"workspace_exists": 409, "workspace_not_found": 404}.get(error.code, 400)
             self._json(status, {"error": error.code})
@@ -463,6 +516,8 @@ class _WebChatHandler(_FaceRequestHandler):
             self._run(self.server.session.memory)
         elif self.path == "/api/workspaces":
             self._run(self.server.session.workspaces)
+        elif self.path == "/api/code-context":
+            self._run(self.server.session.code_files)
         elif self.path == "/api/troko":
             self._run(self.server.session.troko_snapshot)
         else:
@@ -487,7 +542,7 @@ class _WebChatHandler(_FaceRequestHandler):
             "/api/chat", "/api/chat/reset", "/api/config", "/api/memory/remember",
             "/api/memory/forget", "/api/mic/start", "/api/mic/stop",
             "/api/workspaces", "/api/workspaces/select", "/api/workspaces/reindex",
-            "/api/provider",
+            "/api/provider", "/api/workspaces/repo",
         }:
             self.send_error(404)
             return
@@ -578,19 +633,21 @@ class _WebChatHandler(_FaceRequestHandler):
         data = self._read_object()
         session = self.server.session
         route = data.pop("route", None) if self.path in {"/api/chat", "/api/mic/start"} else None
+        selection = data.pop("code_context", None) if self.path in {"/api/chat", "/api/mic/start"} else None
         if self.path in {
             "/api/chat/reset", "/api/mic/start", "/api/mic/stop", "/api/workspaces/reindex",
         } and data:
             raise ValueError("expected an empty object")
         if self.path == "/api/mic/start":
-            return session.start_mic(route=route)
+            return session.start_mic(route=route, selection=selection)
         if self.path == "/api/mic/stop":
             return session.stop_mic()
         if not session.operation.acquire(blocking=False):
             raise _RequestError(409, "Ya hay una operación en curso.")
         try:
             if self.path == "/api/workspaces":
-                if data.keys() != {"name", "tone", "privacy_level", "allow_remote"}:
+                required = {"name", "tone", "privacy_level", "allow_remote"}
+                if not required <= data.keys() or data.keys() - required - {"repo_path"}:
                     raise WorkspaceError("invalid_workspace_policy")
                 workspace = session.workspace_manager.create(**data)
                 return session.workspaces() | {"created": asdict(workspace)}
@@ -598,6 +655,12 @@ class _WebChatHandler(_FaceRequestHandler):
                 if data.keys() != {"name"}:
                     raise WorkspaceError("invalid_workspace_name")
                 return session.select_workspace(data["name"])
+            if self.path == "/api/workspaces/repo":
+                active = session.bridge.active_workspace
+                if data.keys() != {"name", "repo_path"} or active is None or data["name"] != active.settings.name:
+                    raise _RequestError(409, "El proyecto activo cambió. Revisa la selección.")
+                session.workspace_manager.set_repo_path(active.settings.name, data["repo_path"])
+                return session.workspaces()
             if self.path == "/api/workspaces/reindex":
                 return session.reindex_workspace()
             if self.path == "/api/provider":
@@ -612,7 +675,7 @@ class _WebChatHandler(_FaceRequestHandler):
                 if route is not None:
                     session.check_route(route)
                 prompt = self._required_text(data, "text")
-                return session.text_turn(prompt)
+                return session.text_turn(prompt, code_context=session.prepare_code_context(selection, route))
             if self.path == "/api/memory/remember":
                 note = asdict(session.bridge.notes_store.remember(self._required_text(data, "text")))
                 note["text"] = _public_text(note["text"])
@@ -703,6 +766,12 @@ h1 { font-size: 1.65rem; letter-spacing: -.025em; }
 .chat-controls input:not([type]) { width: 150px; }
 #workspace-fields { margin: 8px 0 0; padding: 8px; border: 1px solid var(--edge); }
 #workspace-fields .remote-consent { display: flex; align-items: center; }
+#repo-fields, #code-fields { min-width: 0; margin: 8px 0 0; padding: 8px; border: 1px solid var(--edge); }
+#code-fields { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px; }
+#code-fields label[for], #code-files { grid-column: 1 / -1; min-width: 0; }
+#code-load { justify-self: start; }
+#code-attachments { margin: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
+#workspace-repo summary, #code-context summary { cursor: pointer; }
 input:not([type]), textarea { color: inherit; background: #101622; border: 1px solid #4b586f;
   border-radius: 7px; font: inherit; padding: 7px 9px; box-sizing: border-box; }
 button { border-radius: 7px; min-height: 30px; }
@@ -833,15 +902,40 @@ _AVATAR_END = """
       </select></label>
       <label class="remote-consent"><input type="checkbox" id="workspace-remote" disabled>
         Permitir proveedores remotos</label>
+      <label>Carpeta del repositorio (opcional) <input id="workspace-new-repo" maxlength="1024"
+        autocomplete="off" spellcheck="false"></label>
       <button type="submit">Crear y activar</button>
     </fieldset>
   </form>
 </details>
+<details id="workspace-repo" hidden>
+  <summary>Carpeta del repositorio</summary>
+  <form id="repo-form">
+    <fieldset id="repo-fields" class="chat-controls">
+      <label>Ruta local <input id="repo-path" required maxlength="1024" autocomplete="off" spellcheck="false"></label>
+      <button type="submit">Guardar</button>
+      <button type="button" id="repo-clear" hidden>Desvincular</button>
+    </fieldset>
+  </form>
+</details>
+<details id="code-context" hidden>
+  <summary>Contexto de código (Solo lectura)</summary>
+  <fieldset id="code-fields">
+    <button type="button" id="code-load">Cargar archivos</button>
+    <label for="code-files">Archivos para el siguiente turno (hasta 5)</label>
+    <select id="code-files" multiple size="4" aria-describedby="code-attachments"></select>
+    <label><input type="checkbox" id="code-git"> Adjuntar git status + git diff</label>
+    <button type="button" id="code-clear">Quitar adjuntos</button>
+  </fieldset>
+</details>
+<p id="code-attachments" role="status" hidden></p>
 <div class="chat-controls">
   <label>Skill <select id="chat-skill"><option value="">Off</option></select></label>
   <label>Voz <select id="chat-voice"><option>off</option><option>piper</option><option>v14</option></select></label>
   <form id="model-form" class="chat-controls">
-    <label>Modelo <input id="chat-model" required maxlength="128" autocomplete="off"></label>
+    <label>Modelo <input id="chat-model" required maxlength="128" autocomplete="off" list="local-models"
+      placeholder="qwen2.5-coder:7b"></label>
+    <datalist id="local-models"><option value="qwen2.5-coder:7b"></option></datalist>
     <button type="submit">Aplicar</button>
   </form>
   <button id="chat-reset">Limpiar chat</button>
@@ -909,7 +1003,7 @@ _AVATAR_END = """
 
 _SCRIPT = r"""
 const chatControls = ["chat-skill", "chat-voice", "chat-model", "chat-reset", "send",
-  "chat-workspace", "chat-provider", "workspace-fields"];
+  "chat-workspace", "chat-provider", "workspace-fields", "repo-fields", "code-fields"];
 let chatBusy = false;
 let micActive = false;
 let workspaceState = null;
@@ -1445,7 +1539,9 @@ function syncControls() {
   $("chat-provider").disabled ||= !workspaceState;
   $("chat-workspace").disabled ||= !workspaceState;
   $("workspace-reindex").disabled = chatBusy || micActive || !workspaceState?.active_workspace;
-  $("model-form").querySelector("button").disabled = chatBusy || micActive;
+  const remote = activeRoute().provider !== "local_llm";
+  $("chat-model").disabled ||= remote;
+  $("model-form").querySelector("button").disabled = chatBusy || micActive || remote;
   $("mic").disabled = chatBusy;
   $("mic").textContent = micActive ? "Detener y enviar" : "Micrófono PTT";
   $("mic").setAttribute("aria-pressed", String(micActive));
@@ -1470,7 +1566,12 @@ async function chatAction(action) {
 function configFields(data) {
   $("chat-skill").value = data.skill || "";
   $("chat-voice").value = data.voice;
-  $("chat-model").value = data.model;
+  modelFields(data.model);
+}
+
+function modelFields(model) {
+  $("chat-model").value = model ?? "";
+  $("chat-model").placeholder = model === null ? "Modelo del proveedor" : "qwen2.5-coder:7b";
 }
 
 function activeRoute() {
@@ -1480,8 +1581,67 @@ function activeRoute() {
   };
 }
 
+function codeSelection() {
+  const files = Array.from($("code-files").selectedOptions, entry => entry.value);
+  const include_git = $("code-git").checked;
+  if (!files.length && !include_git) return null;
+  return {files, include_git, repo_revision: workspaceState.repo_revision};
+}
+
+function showAttachments() {
+  const selection = codeSelection();
+  const parts = selection ? selection.files.slice() : [];
+  if (selection?.include_git) parts.push("git status + git diff");
+  $("code-attachments").textContent = parts.length ? "Adjuntos: " + parts.join(", ") : "Sin adjuntos";
+}
+
+function clearAttachments() {
+  for (const entry of $("code-files").options) entry.selected = false;
+  $("code-git").checked = false;
+  showAttachments();
+}
+
+$("code-files").onchange = () => {
+  const selected = Array.from($("code-files").selectedOptions);
+  for (const entry of selected.slice(5)) entry.selected = false;
+  $("chat-status").textContent = selected.length > 5 ? "Puedes adjuntar hasta 5 archivos." : "";
+  showAttachments();
+};
+$("code-git").onchange = showAttachments;
+$("code-clear").onclick = clearAttachments;
+$("code-load").onclick = () => chatAction(async () => {
+  const data = await api("/api/code-context");
+  if (data.repo_revision !== workspaceState.repo_revision) {
+    workspaceFields(await api("/api/workspaces"));
+    throw new Error("El repositorio cambió. Vuelve a cargar los archivos.");
+  }
+  const previous = new Set(codeSelection()?.files ?? []);
+  $("code-files").replaceChildren(...data.files.map(path => {
+    const entry = option(path, path);
+    entry.selected = previous.has(path);
+    return entry;
+  }));
+  showAttachments();
+  if (!data.files.length) $("chat-status").textContent = "No se encontraron archivos disponibles.";
+});
+$("repo-form").onsubmit = event => {
+  event.preventDefault();
+  chatAction(async () => {
+    workspaceFields(await api("/api/workspaces/repo", {
+      name: activeRoute().workspace, repo_path: $("repo-path").value.trim()
+    }));
+    event.target.reset();
+    $("workspace-repo").open = false;
+  });
+};
+$("repo-clear").onclick = () => chatAction(async () => {
+  workspaceFields(await api("/api/workspaces/repo", {name: activeRoute().workspace, repo_path: null}));
+  $("repo-form").reset();
+});
+
 function workspaceFields(data) {
-  const before = activeRoute().workspace;
+  const before = activeRoute();
+  const oldRevision = workspaceState?.repo_revision;
   workspaceState = data;
   const active = data.active_workspace;
   $("chat-workspace").replaceChildren(option("", "Sin proyecto"),
@@ -1496,7 +1656,17 @@ function workspaceFields(data) {
   $("chat-provider").value = data.active_provider;
   const provider = $("chat-provider").selectedOptions[0].textContent;
   $("workspace-badge").textContent = (active?.privacy_level ?? "Sin proyecto") + " · " + provider;
-  if (before !== activeRoute().workspace) {
+  const after = activeRoute();
+  if ($("chat-model").value === "" || before.provider !== after.provider) modelFields(data.model);
+  $("workspace-repo").hidden = !active;
+  $("repo-clear").hidden = !data.repo_revision;
+  $("code-context").hidden = $("code-attachments").hidden = !data.repo_revision;
+  if (oldRevision !== data.repo_revision || before.workspace !== after.workspace) {
+    $("code-files").replaceChildren();
+    clearAttachments();
+  }
+  if (before.workspace !== after.workspace) {
+    $("repo-form").reset();
     $("messages").replaceChildren();
     $("prompt").value = "";
     if (trokoState?.view === "today") refreshTroko();
@@ -1517,7 +1687,8 @@ $("workspace-form").onsubmit = event => {
       name: $("workspace-name").value,
       tone: $("workspace-tone").value,
       privacy_level: $("workspace-privacy").value,
-      allow_remote: $("workspace-remote").checked
+      allow_remote: $("workspace-remote").checked,
+      repo_path: $("workspace-new-repo").value.trim() || null
     });
     workspaceFields(data);
     workspaceFields(await api("/api/workspaces/select", {name: data.created.name}));
@@ -1552,20 +1723,24 @@ $("chat-skill").onchange = event => chatAction(() => configure({skill: event.tar
 $("chat-voice").onchange = event => chatAction(() => configure({voice: event.target.value}));
 $("model-form").onsubmit = event => {
   event.preventDefault();
-  chatAction(() => configure({model: $("chat-model").value.trim()}));
+  if (activeRoute().provider === "local_llm") {
+    chatAction(() => configure({model: $("chat-model").value.trim()}));
+  }
 };
 $("chat-reset").onclick = () => chatAction(async () => {
   await api("/api/chat/reset", {});
   $("messages").replaceChildren();
+  clearAttachments();
 });
 $("composer").onsubmit = event => {
   event.preventDefault();
   const text = $("prompt").value.trim();
   if (!text || micActive) return;
   chatAction(async () => {
-    $("prompt").value = "";
+    const turn = await api("/api/chat", {text, route: activeRoute(), code_context: codeSelection()});
+    if ($("prompt").value.trim() === text) $("prompt").value = "";
+    clearAttachments();
     message("user", text);
-    const turn = await api("/api/chat", {text, route: activeRoute()});
     message("assistant", turn.reply);
     if (turn.voice_warning) {
       $("chat-status").textContent = turn.voice_warning;
@@ -1580,13 +1755,16 @@ $("prompt").onkeydown = event => {
 };
 $("mic").onclick = () => chatAction(async () => {
   if (!micActive) {
-    await api("/api/mic/start", {route: activeRoute()});
+    await api("/api/mic/start", {route: activeRoute(), code_context: codeSelection()});
     micActive = true;
     return;
   }
   try {
     const turn = await api("/api/mic/stop", {});
-    if (turn.transcript) message("user", turn.transcript);
+    if (turn.transcript) {
+      clearAttachments();
+      message("user", turn.transcript);
+    }
     if (turn.reply) {
       message("assistant", turn.reply);
       if (turn.voice_warning) {
