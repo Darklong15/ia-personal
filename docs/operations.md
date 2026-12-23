@@ -237,3 +237,27 @@ emitirse de nuevo para su alcance exacto. Rota las claves API en el panel del
 proveedor, actualiza solo las variables de entorno del proceso y revoca las
 credenciales anteriores. Nunca escribas claves HMAC, tokens API, prompts ni
 respuestas privadas en Git, documentación, bitácoras o salidas compartidas.
+
+## Inicio en un clic (Windows)
+
+Con IA Personal ya instalado en el entorno virtual `.venv`, abre
+`scripts/start-ia-personal.cmd` con doble clic. No requiere PowerShell ni
+cambiar la política de ejecución. Opcionalmente, ejecuta
+`scripts/create_desktop_shortcut.ps1` si tu política permite scripts para
+crear el acceso directo **IA Personal** en el Escritorio.
+
+El comando detecta Ollama en el puerto configurado de `127.0.0.1`,
+intenta iniciarlo si está disponible y selecciona un modelo instalado.
+No descarga modelos ni expone puertos fuera del equipo. Si Ollama no
+responde, las vistas locales siguen disponibles. El puerto inicial del
+chat es 8766; si está ocupado, se prueba un puerto vecino.
+Mantén abierta la consola mientras uses el chat; Ctrl+C lo detiene.
+
+```powershell
+python -m ai_workspace.cli launch --dry-run --json
+python -m ai_workspace.cli launch --model qwen2.5:7b --voice off
+python -m ai_workspace.cli launch --no-browser --no-auto-ollama
+```
+
+La simulación consulta únicamente servicios locales y no inicia Ollama,
+el servidor de chat ni el navegador.

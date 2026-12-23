@@ -110,6 +110,7 @@ from .face_simulator import (
     FaceSimulatorServer,
 )
 from .face_style import DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
+from .launcher import DEFAULT_HOST, DEFAULT_PORT, LauncherError, prepare_launch_plan
 from .web_chat_ui import WebChatServer, WebChatSession
 from .workspace_manager import WorkspaceError, WorkspaceManager
 from .voice_emotion import (
@@ -615,6 +616,15 @@ def build_parser() -> argparse.ArgumentParser:
     chat_ui.add_argument("--packs-dir", type=Path, default=DEFAULT_PACKS_DIR)
     chat_ui.add_argument("--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG)
     chat_ui.add_argument("--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG)
+    launch = subparsers.add_parser("launch", help="inicia IA Personal y detecta Ollama local")
+    launch.add_argument("--host", default=DEFAULT_HOST)
+    launch.add_argument("--port", type=int, default=DEFAULT_PORT)
+    launch.add_argument("--model")
+    launch.add_argument("--voice", choices=("off", "piper", "v14"), default="off")
+    launch.add_argument("--no-browser", action="store_true")
+    launch.add_argument("--no-auto-ollama", action="store_true")
+    launch.add_argument("--dry-run", action="store_true")
+    launch.add_argument("--json", action="store_true")
     return parser
 
 
@@ -685,6 +695,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "chat-live":
         return _run_chat_live(args)
+    if args.command == "launch":
+        return _run_launch(args)
     if args.command == "chat-ui":
         return _run_chat_ui(args)
     if args.command == "face-simulate":
@@ -1382,7 +1394,45 @@ def _run_workspaces(args: argparse.Namespace) -> int:
     return 0
 
 
-def _run_chat_ui(args: argparse.Namespace) -> int:
+def _run_launch(args: argparse.Namespace) -> int:
+    try:
+        llm_config = LocalLlmConfig.from_file(DEFAULT_LOCAL_LLM_CONFIG, workspace_root=ROOT)
+        if llm_config.host != DEFAULT_HOST:
+            raise LauncherError("invalid_host", "Configura Ollama en 127.0.0.1.")
+        plan = prepare_launch_plan(
+            host=args.host, port=args.port, model=args.model, voice=args.voice,
+            auto_start=not args.no_auto_ollama, dry_run=args.dry_run,
+            ollama_port=llm_config.port,
+        )
+    except LauncherError as error:
+        if args.json or args.dry_run:
+            print(json.dumps({"error": error.code, "message": str(error)}, ensure_ascii=False))
+        else:
+            print(str(error))
+        return 2
+    except LocalLlmExecutionError:
+        print(json.dumps({"error": "invalid_local_llm_config", "message": "Revisa la configuración local de Ollama."}))
+        return 2
+    except KeyboardInterrupt:
+        return 0
+    if args.dry_run:
+        print(json.dumps(plan, indent=2, ensure_ascii=False))
+        return 0
+
+    chat_args = build_parser().parse_args([
+        "chat-ui", "--host", plan["host"], "--port", str(plan["port"]),
+        "--model", plan["selected_model"], "--voice", plan["voice"],
+        *(["--no-browser"] if args.no_browser else []),
+    ])
+    return _run_chat_ui(
+        chat_args, launch_plan=plan, launch_json=args.json, launch_llm_port=llm_config.port,
+    )
+
+
+def _run_chat_ui(
+    args: argparse.Namespace, *, launch_plan: dict[str, object] | None = None,
+    launch_json: bool = False, launch_llm_port: int | None = None,
+) -> int:
     from .web_chat_ui import _model_name
 
     try:
@@ -1428,6 +1478,11 @@ def _run_chat_ui(args: argparse.Namespace) -> int:
             },
             workspace_policy=manager.read_settings,
         )
+        if launch_plan is not None and (
+            bridge.chat_client.config.host != DEFAULT_HOST
+            or bridge.chat_client.config.port != launch_llm_port
+        ):
+            raise ValueError("local LLM address changed")
         if args.workspace is not None:
             bridge.set_workspace(manager.read_context(args.workspace))
         session = WebChatSession(
@@ -1435,13 +1490,27 @@ def _run_chat_ui(args: argparse.Namespace) -> int:
             workspace_manager=manager,
         )
         with WebChatServer(config, session) as server:
-            print(json.dumps({"url": server.url}), flush=True)
+            if launch_plan is None:
+                print(json.dumps({"url": server.url}), flush=True)
+            elif launch_json:
+                print(json.dumps(launch_plan, ensure_ascii=False), flush=True)
+            else:
+                print(f"IA Personal lista en {server.url}", flush=True)
+                print(f"Modelo: {launch_plan['selected_model']} | Voz: {launch_plan['voice']}", flush=True)
+                for warning in launch_plan["warnings"]:
+                    print(f"Aviso: {warning}", flush=True)
             if not args.no_browser:
                 from threading import Thread
 
                 Thread(target=_open_face_browser, args=(server.url,), daemon=True).start()
             server.serve_forever()
-    except (ConversationBridgeError, FaceSimulatorError, OSError, KeyError, ValueError):
+    except FaceSimulatorError as error:
+        if launch_plan is not None and str(error) == "could not bind the local simulator":
+            print(json.dumps({"error": "port_in_use", "message": "No se pudo reservar el puerto local."}))
+        else:
+            print(json.dumps({"error": "No se pudo iniciar el chat local."}))
+        return 2
+    except (ConversationBridgeError, OSError, KeyError, ValueError):
         print(json.dumps({"error": "No se pudo iniciar el chat local."}))
         return 2
     except KeyboardInterrupt:
