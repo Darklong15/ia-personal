@@ -110,7 +110,7 @@ from .face_simulator import (
     FaceSimulatorServer,
 )
 from .face_style import DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
-from .launcher import DEFAULT_HOST, DEFAULT_PORT, LauncherError, prepare_launch_plan
+from .launcher import DEFAULT_HOST, DEFAULT_PORT, LauncherError, open_app_window, prepare_launch_plan
 from .web_chat_ui import WebChatServer, WebChatSession
 from .workspace_manager import WorkspaceError, WorkspaceManager
 from .voice_emotion import (
@@ -621,6 +621,7 @@ def build_parser() -> argparse.ArgumentParser:
     launch.add_argument("--port", type=int, default=DEFAULT_PORT)
     launch.add_argument("--model")
     launch.add_argument("--voice", choices=("off", "piper", "v14"), default="off")
+    launch.add_argument("--window-mode", choices=("app", "tab"), default="app")
     launch.add_argument("--no-browser", action="store_true")
     launch.add_argument("--no-auto-ollama", action="store_true")
     launch.add_argument("--dry-run", action="store_true")
@@ -1415,6 +1416,7 @@ def _run_launch(args: argparse.Namespace) -> int:
         return 2
     except KeyboardInterrupt:
         return 0
+    plan["window_mode"] = args.window_mode
     if args.dry_run:
         print(json.dumps(plan, indent=2, ensure_ascii=False))
         return 0
@@ -1502,7 +1504,12 @@ def _run_chat_ui(
             if not args.no_browser:
                 from threading import Thread
 
-                Thread(target=_open_face_browser, args=(server.url,), daemon=True).start()
+                opener = (
+                    open_app_window
+                    if launch_plan is not None and launch_plan.get("window_mode") == "app"
+                    else _open_face_browser
+                )
+                Thread(target=opener, args=(server.url,), daemon=True).start()
             server.serve_forever()
     except FaceSimulatorError as error:
         if launch_plan is not None and str(error) == "could not bind the local simulator":

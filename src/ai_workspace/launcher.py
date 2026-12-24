@@ -9,12 +9,14 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
 from threading import Timer
 import time
 from typing import Iterable
+import webbrowser
 
 from .local_llm_execution import MODEL_PATTERN
 from .web_chat_ui import _model_name
@@ -40,6 +42,81 @@ def _validate_address(host: str, port: int) -> None:
         raise LauncherError("invalid_host", "Solo se permite 127.0.0.1.")
     if type(port) is not int or not 1 <= port <= 65535:
         raise LauncherError("invalid_port", "El puerto debe estar entre 1 y 65535.")
+
+
+def find_app_browser() -> Path | None:
+    """Find an installed Chromium-based browser without executing discovery commands."""
+    windows = os.name == "nt"
+    # Ignore relative PATH entries (including implicit current-directory lookup).
+    path_dirs = [
+        Path(entry) for entry in os.environ.get("PATH", os.defpath).split(os.pathsep)
+        if Path(entry).is_absolute() and Path(entry) != Path.cwd()
+    ]
+    search_path = os.pathsep.join(map(str, path_dirs))
+    if windows:
+        roots = [
+            Path(value) for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)")
+            if (value := os.environ.get(key)) and Path(value).is_absolute()
+        ]
+        browsers = (
+            (("msedge.exe",), Path("Microsoft/Edge/Application/msedge.exe")),
+            (("chrome.exe",), Path("Google/Chrome/Application/chrome.exe")),
+            (("chromium.exe",), Path("Chromium/Application/chrome.exe")),
+        )
+    else:
+        roots = []
+        browsers = (
+            (("msedge", "microsoft-edge"), None),
+            (("chrome", "google-chrome"), None),
+            (("chromium", "chromium-browser"), None),
+        )
+    for names, relative in browsers:
+        if relative is not None:
+            for root in roots:
+                candidate = root / relative
+                if candidate.is_file():
+                    return candidate
+        if search_path:
+            for name in names:
+                found = shutil.which(name, path=search_path)
+                if found:
+                    candidate = Path(found)
+                    if (candidate.is_absolute() and candidate.parent in path_dirs
+                            and candidate.suffix.lower() not in {".cmd", ".bat"}
+                            and (not windows or candidate.suffix.lower() == ".exe")
+                            and candidate.is_file()):
+                        return candidate
+    return None
+
+
+def open_app_window(url: str, *, browser_finder=None, popen=None, fallback_opener=None) -> None:
+    """Open only a literal loopback origin in a detached app window, or a normal tab."""
+    if not isinstance(url, str) or not (match := re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", url)):
+        raise LauncherError("invalid_url", "Solo se permite una URL HTTP local con puerto.")
+    _validate_address(DEFAULT_HOST, int(match.group(1)))
+    browser_finder = browser_finder if browser_finder is not None else find_app_browser
+    popen = popen if popen is not None else subprocess.Popen
+    fallback_opener = fallback_opener if fallback_opener is not None else webbrowser.open
+    detached = (
+        {"creationflags": subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP}
+        if os.name == "nt" else {"start_new_session": True}
+    )
+    try:
+        executable = browser_finder()
+        if executable is not None:
+            popen(
+                [str(executable), f"--app={url}"], shell=False,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                **detached,
+            )
+            return
+    except (OSError, ValueError):
+        pass
+    try:
+        fallback_opener(url)
+    except (OSError, webbrowser.Error):
+        # The CLI has already printed the URL for manual use.
+        pass
 
 
 def _valid_model(value: object) -> bool:
