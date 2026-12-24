@@ -16,7 +16,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 
@@ -127,6 +127,7 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
         for control in (
             b"chat-workspace", b"workspace-form", b"workspace-reindex", b"chat-provider",
             b"code-context", b"code-files", b"code-git", b"code-attachments", b"repo-form",
+            b"code-test-runner", b"code-test-run", b"code-test-send", b"code-test-output",
             b"troko-view", b"troko-configure", b"troko-today", b"troko-add-habit",
             b"troko-add-reminder", b"tool-brief", b"tool-rescue", b"tool-organize",
             b"brief-scope", b"brief-smart", b"rescue-blocker", b"rescue-minutes", b"rescue-smart",
@@ -231,7 +232,8 @@ nextTimer(); assert.deepEqual(displayed, work);
         for zone in ("workspace-sidebar", "workspace-main", "workspace-companion"):
             self.assertIn(zone, ids)
         groups = {
-            "module-conversation": ("messages", "composer", "mic", "send", "code-context", "code-git"),
+            "module-conversation": ("messages", "composer", "mic", "send", "code-context", "code-git",
+                                    "code-test-run", "code-test-send"),
             "module-projects": ("chat-workspace", "workspace-form", "repo-form", "workspace-reindex"),
             "module-focus": ("brief-form", "rescue-form", "tool-result"),
             "module-organizer": ("organize-form", "organize-result"),
@@ -977,6 +979,77 @@ class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
         cleared = self.api("POST", "/api/workspaces/repo", {"name": "codigo", "repo_path": None})
         self.assertIsNone(cleared["repo_revision"])
         self.api("GET", "/api/code-context", status=400)
+
+    def test_code_test_http_explicit_scope_and_no_audit_output(self):
+        self.assertEqual(self.api("GET", "/api/code-tests/runners")["runners"], [])
+        repo = self.root / "test-repo"
+        (repo / "tests").mkdir(parents=True)
+        fixture = "offline failure output fixture"
+        (repo / "tests" / "test_example.py").write_text(
+            "import unittest\nclass Example(unittest.TestCase):\n"
+            "    def test_failure(self): self.fail(" + repr(fixture) + ")\n", encoding="utf-8",
+        )
+        self.api("POST", "/api/workspaces", {
+            "name": "testing", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        selected = self._select("testing")
+        listing = self.api("GET", "/api/code-tests/runners")
+        self.assertIn("python_unittest", listing["runners"])
+        self.assertEqual(listing["repo_revision"], selected["repo_revision"])
+        self.assertEqual(listing["workspace"], "testing")
+        body = {"runner_id": "python_unittest", "workspace": "testing",
+                "repo_revision": listing["repo_revision"]}
+        path = "/api/code-tests/run"
+        origin = {"Origin": self.server.url}
+        for headers in ({}, {"Origin": "https://foreign.example"}, {"Origin": "null"}):
+            self.assertEqual(self.request("POST", path, body, headers=headers)[0], 400)
+        for extra in ({"runner_id": "arbitrary"}, {"target_file": "../outside.py"},
+                      {"command": "echo unsafe"}):
+            self.assertEqual(self.request("POST", path, body | extra, headers=origin)[0], 400)
+        self.assertEqual(self.request("POST", path, body | {"repo_revision": "old"}, headers=origin)[0], 409)
+        status, _, raw = self.request("POST", path, body, headers=origin)
+        self.assertEqual(status, 200, raw)
+        result = json.loads(raw)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertIn(fixture, result["output_excerpt"])
+        self.assertNotIn(str(repo), result["output_excerpt"])
+        self.assertEqual(self.ollama.requests, [])
+        if self.audit.exists():
+            self.assertNotIn(fixture, self.audit.read_text(encoding="utf-8"))
+        self._provider("gemini_cli")
+        self.api("POST", "/api/chat", {
+            "text": "Analiza estas pruebas: " + result["output_excerpt"],
+            "route": {"workspace": "testing", "provider": "gemini_cli"},
+        })
+        self.assertIn(fixture, self.gemini_process.call_args.args[1].decode())
+        audit = self.audit.read_text(encoding="utf-8")
+        self.assertNotIn(fixture, audit)
+        self.assertNotIn(str(repo), audit)
+
+        # A running request must not prevent changing the workspace, and its
+        # result must be discarded even when the user switches away and back.
+        entered, release = Event(), Event()
+        responses = []
+
+        def slow(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return result
+
+        with patch("ai_workspace.web_chat_ui.run_repo_tests", side_effect=slow):
+            worker = Thread(target=lambda: responses.append(self.request("POST", path, body, headers=origin)),
+                            daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                self._select(None)
+                self._select("testing")
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertEqual(responses[0][0], 409)
+        self.assertNotIn(fixture.encode(), responses[0][2])
 
     def test_local_diagnostics_use_http_status_and_discard_response_body(self):
         private = "fixture private detail"
