@@ -5,7 +5,9 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 from threading import Thread
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -16,6 +18,8 @@ from ai_workspace.launcher import (
     OllamaStatus,
     check_port_available,
     ensure_ollama_running,
+    find_app_browser,
+    open_app_window,
     prepare_launch_plan,
     probe_ollama,
     select_best_model,
@@ -208,6 +212,98 @@ class EnsureOllamaTests(unittest.TestCase):
         self.assertIn("terminó", status.warning)
 
 
+class AppWindowTests(unittest.TestCase):
+    url = "http://127.0.0.1:8766"
+
+    def setUp(self):
+        self.exe = Path.cwd() / "browser.exe"
+        self.finder = Mock(return_value=self.exe)
+        self.popen = Mock()
+        self.fallback = Mock()
+
+    def open(self, url=None):
+        return open_app_window(
+            self.url if url is None else url, browser_finder=self.finder,
+            popen=self.popen, fallback_opener=self.fallback,
+        )
+
+    def test_app_launch_is_detached_and_uses_no_shell(self):
+        self.open()
+        args, kwargs = self.popen.call_args
+        self.assertEqual(([str(self.exe), f"--app={self.url}"],), args)
+        self.assertFalse(kwargs["shell"])
+        for stream in ("stdin", "stdout", "stderr"):
+            self.assertEqual(subprocess.DEVNULL, kwargs[stream])
+        if os.name == "nt":
+            self.assertTrue(kwargs["creationflags"] & subprocess.DETACHED_PROCESS)
+            self.assertTrue(kwargs["creationflags"] & subprocess.CREATE_NEW_PROCESS_GROUP)
+        else:
+            self.assertTrue(kwargs["start_new_session"])
+        self.fallback.assert_not_called()
+
+    def test_missing_browser_and_spawn_failure_degrade_to_default(self):
+        self.finder.return_value = None
+        self.open()
+        self.popen.assert_not_called()
+        self.fallback.assert_called_once_with(self.url)
+        self.fallback.reset_mock()
+        self.finder.return_value = self.exe
+        self.popen.side_effect = OSError("private browser details")
+        self.open()
+        self.fallback.assert_called_once_with(self.url)
+
+    def test_invalid_urls_do_not_discover_launch_or_fallback(self):
+        for url in (
+            "http://localhost:8766", "http://127.0.0.2:8766", "http://[::1]:8766",
+            "http://example.invalid:8766", "https://127.0.0.1:8766",
+            "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:65536",
+            "http://127.0.0.1:8766@elsewhere.invalid", "http://127.0.0.1:8766/path",
+            "http://127.0.0.1:8766?test=1", "http://127.0.0.1:8766#fragment",
+            "http://127.0.0.1:8766\n", " http://127.0.0.1:8766",
+        ):
+            with self.subTest(url=url), self.assertRaises(LauncherError):
+                self.open(url)
+        for mocked in (self.finder, self.popen, self.fallback):
+            mocked.assert_not_called()
+
+    def test_discovery_prefers_edge_and_ignores_relative_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            edge = root / ("msedge.exe" if os.name == "nt" else "msedge")
+            chrome = root / ("chrome.exe" if os.name == "nt" else "chrome")
+            edge.touch()
+            chrome.touch()
+            with patch.dict(os.environ, {"PATH": os.pathsep.join((".", str(root)))}, clear=True):
+                with patch("ai_workspace.launcher.shutil.which", return_value=str(edge)) as which:
+                    self.assertEqual(edge, find_app_browser())
+                    self.assertEqual(str(root), which.call_args.kwargs["path"])
+                    self.assertEqual(edge.name, which.call_args.args[0])
+                with patch("ai_workspace.launcher.shutil.which", side_effect=lambda name, **_: (
+                    str(chrome) if name == chrome.name else None
+                )):
+                    self.assertEqual(chrome, find_app_browser())
+                with patch("ai_workspace.launcher.shutil.which", return_value=None):
+                    self.assertIsNone(find_app_browser())
+
+    @unittest.skipUnless(os.name == "nt", "Windows Program Files discovery")
+    def test_discovery_prefers_standard_edge_over_chrome(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            edge_root = root / "program-x86"
+            chrome_root = root / "program"
+            edge = edge_root / "Microsoft/Edge/Application/msedge.exe"
+            chrome = chrome_root / "Google/Chrome/Application/chrome.exe"
+            for executable in (edge, chrome):
+                executable.parent.mkdir(parents=True)
+                executable.touch()
+            with patch.dict(os.environ, {
+                "PATH": "", "ProgramFiles": str(chrome_root), "ProgramFiles(x86)": str(edge_root),
+            }, clear=True):
+                self.assertEqual(edge, find_app_browser())
+                edge.unlink()
+                self.assertEqual(chrome, find_app_browser())
+
+
 class LaunchPlanTests(unittest.TestCase):
     def test_port_fallback_and_no_available_ports(self):
         with patch("ai_workspace.launcher.ensure_ollama_running", return_value=OllamaStatus(
@@ -244,9 +340,50 @@ class LaunchPlanTests(unittest.TestCase):
         self.assertFalse(plan["model_installed"])
         self.assertEqual("qwen2.5:7b", plan["selected_model"])
         self.assertEqual("piper", plan["voice"])
+        self.assertEqual("app", plan["window_mode"])
         probe.assert_called_once()
         for mocked in (which, popen, server, browser, sockets):
             mocked.assert_not_called()
+
+    def test_explicit_window_modes_in_dry_run_json(self):
+        for mode in ("app", "tab"):
+            output = io.StringIO()
+            with self.subTest(mode=mode), contextlib.redirect_stdout(output), patch(
+                "ai_workspace.launcher.probe_ollama", return_value=(True, ["llama3.2"]),
+            ), patch("ai_workspace.launcher.check_port_available", return_value=True), patch(
+                "ai_workspace.cli.open_app_window",
+            ) as app, patch("ai_workspace.cli._open_face_browser") as tab:
+                self.assertEqual(0, main(["launch", "--dry-run", "--json", "--window-mode", mode]))
+                self.assertEqual(mode, json.loads(output.getvalue())["window_mode"])
+                app.assert_not_called()
+                tab.assert_not_called()
+
+    def test_browser_routing_preserves_chat_ui_and_no_browser(self):
+        for arguments, expected in (
+            (["launch"], "app"),
+            (["launch", "--window-mode", "app"], "app"),
+            (["launch", "--window-mode", "tab"], "tab"),
+            (["launch", "--no-browser"], None),
+            (["chat-ui"], "tab"),
+        ):
+            server = MagicMock()
+            server.__enter__.return_value.url = "http://127.0.0.1:8766"
+            with self.subTest(arguments=arguments), contextlib.redirect_stdout(io.StringIO()), patch(
+                "ai_workspace.launcher.probe_ollama", return_value=(True, ["llama3.2"]),
+            ), patch("ai_workspace.launcher.check_port_available", return_value=True), patch(
+                "ai_workspace.cli.WebChatServer", return_value=server,
+            ), patch("ai_workspace.cli.open_app_window") as app, patch(
+                "ai_workspace.cli._open_face_browser",
+            ) as tab, patch("threading.Thread") as thread:
+                self.assertEqual(0, main(arguments))
+                if expected is None:
+                    thread.assert_not_called()
+                else:
+                    thread.assert_called_once_with(
+                        target=app if expected == "app" else tab,
+                        args=("http://127.0.0.1:8766",), daemon=True,
+                    )
+                    thread.return_value.start.assert_called_once()
 
     def test_normal_launch_delegates_to_chat_ui_with_selected_model_and_port(self):
         with patch("ai_workspace.launcher.probe_ollama", return_value=(True, ["llama3.2:latest"])), patch(

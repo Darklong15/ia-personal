@@ -246,6 +246,13 @@ cambiar la política de ejecución. Opcionalmente, ejecuta
 `scripts/create_desktop_shortcut.ps1` si tu política permite scripts para
 crear el acceso directo **IA Personal** en el Escritorio.
 
+El lanzador abre una ventana independiente (modo `app`), sin barra de
+direcciones ni pestañas, con Edge de preferencia y Chrome/Chromium como
+alternativas. Si no encuentra un navegador compatible o no puede iniciarlo,
+abre el navegador predeterminado. Usa `--window-mode tab` para abrir una
+pestaña normal. `chat-ui` conserva su comportamiento anterior y
+`--no-browser` evita abrir cualquier ventana.
+
 El comando detecta Ollama en el puerto configurado de `127.0.0.1`,
 intenta iniciarlo si está disponible y selecciona un modelo instalado.
 No descarga modelos ni expone puertos fuera del equipo. Si Ollama no
@@ -256,6 +263,7 @@ Mantén abierta la consola mientras uses el chat; Ctrl+C lo detiene.
 ```powershell
 python -m ai_workspace.cli launch --dry-run --json
 python -m ai_workspace.cli launch --model qwen2.5:7b --voice off
+python -m ai_workspace.cli launch --window-mode tab
 python -m ai_workspace.cli launch --no-browser --no-auto-ollama
 ```
 

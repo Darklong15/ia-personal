@@ -8,7 +8,7 @@ if not exist ".venv\Scripts\python.exe" (
     pause
     exit /b 1
 )
-".venv\Scripts\python.exe" -m ai_workspace.cli launch
+".venv\Scripts\python.exe" -m ai_workspace.cli launch --window-mode app
 set "IA_EXIT=%ERRORLEVEL%"
 popd
 if not "%IA_EXIT%"=="0" pause
