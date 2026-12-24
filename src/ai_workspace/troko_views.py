@@ -305,7 +305,7 @@ class TrokoStore:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def update(self, section: str | None = None, data: dict | None = None) -> dict:
+    def update(self, section: str | None = None, data: dict | None = None, *, chat_action: bool = False) -> dict:
         """Get a snapshot or apply a validated mutation and return the new snapshot."""
         if section is not None and type(data) is not dict:
             raise ValueError("invalid Troko request")
@@ -318,11 +318,26 @@ class TrokoStore:
             if section == "view" and data.keys() == {"view"} and data["view"] in VIEWS:
                 state["view"] = data["view"]
             elif section == "pomodoro":
+                if chat_action and data.keys() == {"action", "minutes"} and data["action"] == "start":
+                    work = _integer(data["minutes"], 1, 90)
+                    if timer["work_minutes"] != work or timer["phase"] != "work":
+                        _pomodoro(timer, {"action": "configure", "work_minutes": work,
+                                         "break_minutes": timer["break_minutes"]}, now)
+                    data = {"action": "start"}
                 _pomodoro(timer, data, now)
             elif section in ("habits", "reminders"):
+                if chat_action and section == "habits" and data.keys() == {"action", "title"} and data["action"] == "toggle_name":
+                    query = _title(data["title"]).casefold()
+                    exact = [item for item in state[section] if item["title"].casefold() == query]
+                    matches = exact or [item for item in state[section] if query in item["title"].casefold()]
+                    if len(matches) != 1:
+                        raise ValueError("habit not found or ambiguous")
+                    data = {"action": "toggle", "id": matches[0]["id"]}
                 _change_items(state[section], data, today, habits=section == "habits")
             elif section is not None:
                 raise ValueError("invalid Troko view or section")
+            if chat_action and section in ("pomodoro", "habits", "reminders"):
+                state["view"] = section
             if advanced or section is not None:
                 self._save(state)
             return {

@@ -143,6 +143,41 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             checked = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
 
+    def test_chat_actions_confirm_cancel_and_replay_without_llm(self):
+        self.chat.chat = Mock(side_effect=AssertionError("must not call LLM"))
+        proposal = self.api("POST", "/api/chat", {"text": "pomodoro 35"})["pending_action"]
+        self.assertEqual(self.api("GET", "/api/troko")["pomodoro"]["state"], "idle")
+        action_id = proposal["action_id"]
+        status, _, _ = self.request("POST", "/api/actions/confirm", {"action_id": action_id},
+                                    headers={"Origin": "https://foreign.example"})
+        self.assertEqual(status, 400)
+        result = self.api("POST", "/api/actions/confirm", {"action_id": action_id})
+        self.assertEqual(result["troko"]["view"], "pomodoro")
+        self.assertEqual(result["troko"]["pomodoro"]["work_minutes"], 35)
+        self.api("POST", "/api/actions/confirm", {"action_id": action_id}, status=400)
+        proposal = self.api("POST", "/api/chat", {"text": "agrega hábito: tomar agua"})["pending_action"]
+        action_id = proposal["action_id"]
+        self.api("POST", "/api/actions/cancel", {"action_id": action_id})
+        self.api("POST", "/api/actions/confirm", {"action_id": action_id}, status=400)
+        self.assertEqual(self.api("GET", "/api/troko")["habits"], [])
+        self.api("POST", "/api/actions/confirm", {"action_id": "invalid"}, status=400)
+        self.chat.chat.assert_not_called()
+
+    def test_chat_action_workspace_change_invalidates_pending_task(self):
+        self.api("POST", "/api/chat", {"text": "anota tarea: revisar"}, status=400)
+        self._tool_workspace("first")
+        self._tool_workspace("second")
+        self.api("POST", "/api/workspaces/select", {"name": "first"})
+        proposal = self.api("POST", "/api/chat", {"text": "anota tarea: revisar"})["pending_action"]
+        self.api("POST", "/api/workspaces/select", {"name": "second"})
+        self.api("POST", "/api/actions/confirm", {"action_id": proposal["action_id"]}, status=400)
+        proposal = self.api("POST", "/api/chat", {"text": "anota tarea: revisar"})["pending_action"]
+        result = self.api("POST", "/api/actions/confirm", {"action_id": proposal["action_id"]})
+        self.assertEqual(result["troko"]["view"], "today")
+        self.assertEqual(result["troko"]["today"]["items"][0]["title"], "revisar")
+        self.assertNotIn("revisar", (self.manager.root / "first" / "TASKS.md").read_text(encoding="utf-8"))
+        self.assertIn("revisar", (self.manager.root / "second" / "TASKS.md").read_text(encoding="utf-8"))
+
     def _tool_workspace(self, name, *tasks):
         self.api("POST", "/api/workspaces", {
             "name": name, "tone": "work", "privacy_level": "local-only", "allow_remote": False,
