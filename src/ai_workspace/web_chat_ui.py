@@ -14,6 +14,10 @@ from typing import Callable
 
 from .chat_actions import ChatAction, ChatActionError, PendingActionStore, detect_chat_action, execute_chat_action
 from .code_context import CodeContextError, MAX_ATTACHMENTS, build_code_context_block, list_repo_files
+from .code_patches import (
+    MAX_REPLY_BYTES, PendingPatchStore, apply_patch_proposal, build_patch_proposal,
+    extract_patch_edits_from_reply, undo_last_patch,
+)
 from .code_test_runner import detect_test_runners, run_repo_tests
 from .conversation_bridge import (
     PRIVATE_KEY_HEADER,
@@ -149,6 +153,7 @@ class WebChatSession:
         self.workspace_manager = workspace_manager or WorkspaceManager()
         self.troko = TrokoStore(self.workspace_manager.memory_root)
         self.actions = PendingActionStore(self.execute_action)
+        self.patches = PendingPatchStore()
         self._expressions = deque([(0, expression)], maxlen=24)
         self._expression_lock = Lock()
         self.operation = Lock()
@@ -238,6 +243,7 @@ class WebChatSession:
     def select_workspace(self, name: str | None) -> dict[str, object]:
         workspace = self.workspace_manager.read_context(name) if name is not None else None
         self.actions.clear()
+        self.patches.invalidate()
         self.bridge.set_workspace(workspace)
         self._code_test_epoch += 1
         return self.workspaces()
@@ -311,6 +317,45 @@ class WebChatSession:
             if current != scope:
                 raise _RequestError(409, "El proyecto cambió. Resultado descartado.")
             return result | {"workspace": workspace, "repo_revision": revision}
+        finally:
+            self.operation.release()
+
+    def _patch_scope(self):
+        return self._test_scope() + (self.bridge.active_provider,)
+
+    def propose_patch(self, data):
+        if data.keys() not in ({"edits"}, {"edits", "title"}):
+            raise CodeContextError("invalid_patch_request")
+        scope = self._patch_scope()
+        proposal = build_patch_proposal(scope[1], data["edits"], title=data.get("title", "Parche de código"))
+        return self.patches.propose(proposal, scope=scope)
+
+    def code_patch_request(self, operation, data):
+        if not self.operation.acquire(blocking=False):
+            raise _RequestError(409, "Ya hay una operación en curso.")
+        try:
+            if operation == "propose":
+                return self.propose_patch(data)
+            if operation == "undo":
+                if data.keys() not in (set(), {"patch_id"}) or ("patch_id" in data and type(data["patch_id"]) is not str):
+                    raise CodeContextError("invalid_patch_request")
+                result = undo_last_patch(self._active_repo()[0], patch_id=data.get("patch_id"))
+            else:
+                if data.keys() != {"patch_id"} or type(data["patch_id"]) is not str:
+                    raise CodeContextError("invalid_patch_request")
+                scope = self._patch_scope()
+                if operation == "cancel":
+                    result = self.patches.cancel(data["patch_id"], scope=scope)
+                    self.send(create_expression_state(emotion="empathetic", operational_state="idle"))
+                    return result
+                result = apply_patch_proposal(self.patches.confirm(data["patch_id"], scope=scope))
+            self.patches.invalidate()
+            self._code_test_epoch += 1
+            self.send(create_expression_state(emotion="happy", operational_state="completed"))
+            return result
+        except (CodeContextError, WorkspaceError):
+            self.send(create_expression_state(emotion="concerned", operational_state="error"))
+            raise
         finally:
             self.operation.release()
 
@@ -411,8 +456,23 @@ class WebChatSession:
         }
 
     def text_turn(self, prompt: str, *, code_context: str = "") -> dict[str, object]:
+        if code_context:
+            code_context += (
+                '\nSi el usuario solicita editar código, propone exclusivamente archivos existentes '
+                'mediante un bloque JSON cercado con {"code_patch":{"title":"...","edits":'
+                '[{"path":"rel/file.py","old_text":"...","new_text":"..."}]}}. '
+                'No afirmes que se aplicó: requiere confirmación humana.'
+            )
         self.send(create_expression_state(operational_state="listening", emotion="curious"))
-        return self.turn_payload(self.bridge.process_turn(prompt, code_context=code_context))
+        turn = self.bridge.process_turn(prompt, code_context=code_context)
+        result = self.turn_payload(turn)
+        edits = extract_patch_edits_from_reply(turn.reply)
+        if edits is not None:
+            try:
+                result["pending_patch"] = self.propose_patch(edits)
+            except (CodeContextError, WorkspaceError):
+                pass  # A model reply never grants file access or write permission.
+        return result
 
     def start_mic(self, *, route: object = None, selection: object = None) -> dict[str, bool]:
         with self._capture_lock:
@@ -484,6 +544,7 @@ class WebChatSession:
 
     def close(self) -> None:
         self.actions.clear()
+        self.patches.invalidate()
         with self._capture_lock:
             self._closed = True
             if self._capture is not None:
@@ -500,7 +561,7 @@ class _WebChatHandler(_FaceRequestHandler):
             pack["name"] = _public_text(pack["name"])
         return payload
 
-    def _read_object(self, *, optional: bool = False) -> dict[str, object]:
+    def _read_object(self, *, optional: bool = False, max_bytes: int = MAX_REQUEST_BYTES) -> dict[str, object]:
         origins = self.headers.get_all("Origin")
         lengths = self.headers.get_all("Content-Length", [])
         if (
@@ -517,11 +578,11 @@ class _WebChatHandler(_FaceRequestHandler):
             or len(lengths) != 1
             or not lengths[0].isascii()
             or not lengths[0].isdecimal()
-            or len(lengths[0]) > len(str(MAX_REQUEST_BYTES))
+            or len(lengths[0]) > len(str(max_bytes))
         ):
             raise ValueError("invalid headers")
         size = int(lengths[0])
-        if not 0 < size <= MAX_REQUEST_BYTES:
+        if not 0 < size <= max_bytes:
             raise ValueError("invalid length")
         body = self.rfile.read(size)
         if len(body) != size:
@@ -614,6 +675,14 @@ class _WebChatHandler(_FaceRequestHandler):
             return
         if self.path in {"/api/style", "/api/expression"}:
             super().do_POST()
+            return
+        if self.path in {"/api/code-patches/" + action for action in ("propose", "apply", "cancel", "undo")}:
+            if self.headers.get_all("Origin") != [self.server.url]:
+                self.send_error(400)
+                return
+            action = self.path.rsplit("/", 1)[1]
+            limit = MAX_REPLY_BYTES if action == "propose" else MAX_REQUEST_BYTES
+            self._run(lambda: self.server.session.code_patch_request(action, self._read_object(max_bytes=limit)))
             return
         if self.path == "/api/code-tests/run":
             if self.headers.get_all("Origin") != [self.server.url]:
@@ -752,17 +821,20 @@ class _WebChatHandler(_FaceRequestHandler):
                     raise _RequestError(409, "El proyecto activo cambió. Revisa la selección.")
                 session.workspace_manager.set_repo_path(active.settings.name, data["repo_path"])
                 session._code_test_epoch += 1
+                session.patches.invalidate()
                 return session.workspaces()
             if self.path == "/api/workspaces/reindex":
                 return session.reindex_workspace()
             if self.path == "/api/provider":
                 session.bridge.set_provider(self._required_text(data, "provider"))
                 session.actions.clear()
+                session.patches.invalidate()
                 return session.workspaces()
             if self.path == "/api/config":
                 return session.configure(data)
             if self.path == "/api/chat/reset":
                 session.actions.clear()
+                session.patches.invalidate()
                 session.bridge.reset()
                 return {"reset": True}
             if self.path == "/api/chat":
@@ -935,6 +1007,10 @@ p { margin: 0; }
 #workspace-repo { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--edge); }
 #workspace-fields .remote-consent { display: flex; align-items: center; }
 #code-context[open] { max-height: 45vh; overflow: auto; }
+.patch-diff { max-height: 300px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.patch-diff span { display: block; }
+.patch-diff .added { color: #36c78e; }
+.patch-diff .removed { color: #ed887e; }
 #code-test-fields { min-width: 0; margin: 10px 0 0; padding: 10px; border: 1px solid var(--edge);
   border-radius: 8px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 #code-test-fields small, #code-test-summary, #code-test-output { width: 100%; margin: 0; }
@@ -1119,6 +1195,13 @@ _AVATAR_START = """
     <label><input type="checkbox" id="code-git"> Adjuntar git status + git diff</label>
     <button type="button" id="code-clear">Quitar adjuntos</button>
   </fieldset>
+  <section id="code-patch-controls">
+    <p id="code-patch-status" role="status"></p>
+    <div id="code-patch-preview"></div>
+    <button type="button" id="code-patch-review" hidden>Revisar parche pendiente</button>
+    <button type="button" id="code-patch-undo" hidden>Deshacer último parche</button>
+    <button type="button" id="code-patch-tests" hidden>Ejecutar tests</button>
+  </section>
   <fieldset id="code-test-fields">
     <legend>Pruebas del repositorio</legend>
     <small>Ejecuta código local. Usa únicamente repositorios de confianza.</small>
@@ -1970,6 +2053,103 @@ function message(role, text) {
   $("messages").scrollTop = $("messages").scrollHeight;
 }
 
+let patchReview = null;
+let patchUndo = null;
+function resetPatchControls() {
+  if (patchReview) patchReview.expire();
+  patchReview = patchUndo = null;
+  $("code-patch-review").hidden = $("code-patch-undo").hidden = $("code-patch-tests").hidden = true;
+  $("code-patch-status").textContent = "";
+  $("code-patch-preview").replaceChildren();
+}
+function patchCard(patch) {
+  if (patchReview) patchReview.expire();
+  const card = element("section");
+  card.className = "action-card";
+  card.append(element("strong", patch.title), element("p", patch.files.join(", ")),
+    element("p", "+" + patch.added + " / -" + patch.removed + " líneas. Revisa antes de aplicar."));
+  const diff = element("pre");
+  diff.className = "patch-diff";
+  // Group adjacent lines of the same kind to avoid thousands of DOM nodes.
+  let group = null, kind = null;
+  for (const line of patch.diff.split("\n")) {
+    const next = line.startsWith("+") ? "added" : line.startsWith("-") ? "removed" : "";
+    if (kind !== next) {
+      group = element("span");
+      group.className = next;
+      diff.append(group);
+      kind = next;
+    }
+    group.append(document.createTextNode(line + "\n"));
+  }
+  card.append(diff);
+  const apply = element("button", "Aplicar parche"), cancel = element("button", "Cancelar");
+  const status = element("p", "Caduca en " + patch.expires_in + " s.");
+  card.append(apply, cancel, status);
+  const expire = () => {
+    clearTimeout(timer);
+    apply.disabled = cancel.disabled = true;
+    status.textContent = "Propuesta no disponible.";
+    if (patchReview?.card === card) {
+      patchReview = null;
+      $("code-patch-review").hidden = true;
+      $("code-patch-preview").replaceChildren();
+    }
+  };
+  const timer = setTimeout(expire, patch.expires_in * 1000);
+  patchReview = {card, expire};
+  $("code-patch-preview").replaceChildren(element("strong", patch.title),
+    element("p", patch.files.join(", ") + " · +" + patch.added + " / -" + patch.removed));
+  $("code-patch-review").hidden = false;
+  $("code-patch-review").onclick = () => card.scrollIntoView({block: "center"});
+  const finish = async action => {
+    if (apply.disabled || chatBusy || micActive || testRunning) return;
+    expire();
+    await chatAction(async () => {
+      try {
+        const result = await api("/api/code-patches/" + action, {patch_id: patch.patch_id});
+        status.textContent = action === "apply" ? "Parche aplicado." : "Parche cancelado.";
+        if (action === "apply") {
+          patchUndo = result.patch_id;
+          $("code-patch-undo").hidden = $("code-patch-tests").hidden = false;
+          $("code-context").open = true;
+          resetCodeTests();
+          loadCodeTestRunners();
+        }
+        reactToAction(action === "apply" ? "confirmed" : "cancelled");
+      } catch (error) {
+        status.textContent = error.message;
+        reactToAction("error");
+      }
+    });
+  };
+  apply.onclick = () => finish("apply");
+  cancel.onclick = () => finish("cancel");
+  $("messages").lastElementChild.append(card);
+}
+$("code-patch-undo").onclick = () => {
+  if (!patchUndo || chatBusy || micActive || testRunning) return;
+  chatAction(async () => {
+    try {
+      await api("/api/code-patches/undo", {patch_id: patchUndo});
+      patchUndo = null;
+      $("code-patch-undo").hidden = true;
+      $("code-patch-status").textContent = "Parche revertido.";
+      if (patchReview) patchReview.expire();
+      resetCodeTests();
+      loadCodeTestRunners();
+      reactToAction("confirmed");
+    } catch (error) {
+      $("code-patch-status").textContent = error.message;
+      reactToAction("error");
+    }
+  });
+};
+$("code-patch-tests").onclick = async () => {
+  $("code-context").open = true;
+  await loadCodeTestRunners();
+  $("code-test-runner").focus();
+};
 function actionCard(action) {
   const card = element("section");
   card.className = "action-card";
@@ -2288,9 +2468,11 @@ function workspaceFields(data) {
   if (oldRevision !== data.repo_revision || before.workspace !== after.workspace) {
     $("code-files").replaceChildren();
     clearAttachments();
+    resetPatchControls();
     resetCodeTests();
     if ($("code-context").open) loadCodeTestRunners();
   }
+  if (before.provider !== after.provider) resetPatchControls();
   if (before.workspace !== after.workspace) {
     $("repo-form").reset();
     $("messages").replaceChildren();
@@ -2355,6 +2537,7 @@ $("model-form").onsubmit = event => {
 };
 $("chat-reset").onclick = () => chatAction(async () => {
   await api("/api/chat/reset", {});
+  resetPatchControls();
   $("messages").replaceChildren();
   clearAttachments();
 });
@@ -2372,6 +2555,7 @@ $("composer").onsubmit = event => {
     message("user", text);
     message("assistant", turn.reply);
     if (turn.pending_action) actionCard(turn.pending_action);
+    if (turn.pending_patch) patchCard(turn.pending_patch);
     if (turn.voice_warning) {
       $("chat-status").textContent = turn.voice_warning;
     }
