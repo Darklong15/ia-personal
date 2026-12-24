@@ -12,6 +12,7 @@ import re
 from threading import Event, Lock, Thread
 from typing import Callable
 
+from .chat_actions import ChatAction, ChatActionError, PendingActionStore, detect_chat_action, execute_chat_action
 from .code_context import CodeContextError, MAX_ATTACHMENTS, build_code_context_block, list_repo_files
 from .conversation_bridge import (
     PRIVATE_KEY_HEADER,
@@ -146,6 +147,7 @@ class WebChatSession:
         self.model = _model_name(model)
         self.workspace_manager = workspace_manager or WorkspaceManager()
         self.troko = TrokoStore(self.workspace_manager.memory_root)
+        self.actions = PendingActionStore(self.execute_action)
         self._expressions = deque([(0, expression)], maxlen=24)
         self._expression_lock = Lock()
         self.operation = Lock()
@@ -233,6 +235,7 @@ class WebChatSession:
 
     def select_workspace(self, name: str | None) -> dict[str, object]:
         workspace = self.workspace_manager.read_context(name) if name is not None else None
+        self.actions.clear()
         self.bridge.set_workspace(workspace)
         return self.workspaces()
 
@@ -276,6 +279,20 @@ class WebChatSession:
         active = self.bridge.active_workspace
         tasks = self.workspace_manager.read_tasks(active.settings.name) if active else None
         return snapshot | {"today": summarize_today(tasks, selected=active is not None)}
+
+    def execute_action(self, action: ChatAction) -> dict:
+        active = self.bridge.active_workspace
+        name = active.settings.name if active else None
+        result = execute_chat_action(action, self.troko, self.workspace_manager, name)
+        if result["view"] == "today":
+            try:
+                result["troko"] = self.troko_snapshot("view", {"view": "today"})
+            except (OSError, ValueError):
+                result["summary"] += " No se pudo actualizar la vista de Troko."
+        elif "troko" in result:
+            tasks = self.workspace_manager.read_tasks(name) if name else None
+            result["troko"]["today"] = summarize_today(tasks, selected=active is not None)
+        return result
 
     def reindex_workspace(self) -> dict[str, object]:
         workspace = self.bridge.active_workspace
@@ -407,6 +424,7 @@ class WebChatSession:
                     self._capture = None
 
     def close(self) -> None:
+        self.actions.clear()
         with self._capture_lock:
             self._closed = True
             if self._capture is not None:
@@ -457,6 +475,8 @@ class _WebChatHandler(_FaceRequestHandler):
     def _run(self, action: Callable[[], dict[str, object]]) -> None:
         try:
             result = action()
+        except ChatActionError as error:
+            self._json(400, {"error": str(error)})
         except _RequestError as error:
             self._json(error.status, {"error": str(error)})
         except CodeContextError as error:
@@ -542,7 +562,7 @@ class _WebChatHandler(_FaceRequestHandler):
             "/api/chat", "/api/chat/reset", "/api/config", "/api/memory/remember",
             "/api/memory/forget", "/api/mic/start", "/api/mic/stop",
             "/api/workspaces", "/api/workspaces/select", "/api/workspaces/reindex",
-            "/api/provider", "/api/workspaces/repo",
+            "/api/provider", "/api/workspaces/repo", "/api/actions/confirm", "/api/actions/cancel",
         }:
             self.send_error(404)
             return
@@ -665,17 +685,34 @@ class _WebChatHandler(_FaceRequestHandler):
                 return session.reindex_workspace()
             if self.path == "/api/provider":
                 session.bridge.set_provider(self._required_text(data, "provider"))
+                session.actions.clear()
                 return session.workspaces()
             if self.path == "/api/config":
                 return session.configure(data)
             if self.path == "/api/chat/reset":
+                session.actions.clear()
                 session.bridge.reset()
                 return {"reset": True}
             if self.path == "/api/chat":
                 if route is not None:
                     session.check_route(route)
                 prompt = self._required_text(data, "text")
+                action = detect_chat_action(prompt)
+                if action is not None:
+                    if action.kind == "task_add" and session.bridge.active_workspace is None:
+                        raise ChatActionError("Selecciona un workspace antes de añadir una tarea.")
+                    if selection is not None:
+                        raise ChatActionError("Retira los adjuntos antes de proponer una acción.")
+                    return {
+                        "reply": "Confirma o cancela la acción propuesta.",
+                        "pending_action": session.actions.propose(action),
+                    }
                 return session.text_turn(prompt, code_context=session.prepare_code_context(selection, route))
+            if self.path in {"/api/actions/confirm", "/api/actions/cancel"}:
+                action_id = self._required_text(data, "action_id")
+                if self.path.endswith("/confirm"):
+                    return session.actions.confirm(action_id)
+                return session.actions.cancel(action_id)
             if self.path == "/api/memory/remember":
                 note = asdict(session.bridge.notes_store.remember(self._required_text(data, "text")))
                 note["text"] = _public_text(note["text"])
@@ -756,6 +793,12 @@ h1 { font-size: 1.65rem; letter-spacing: -.025em; }
 #troko-status:empty { display: none; }
 .troko-readable { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden;
   clip-path: inset(50%); white-space: nowrap; }
+.action-card { border: 1px solid #42617b; border-left: 3px solid #75b7ec; border-radius: 10px;
+  padding: 12px; margin-top: 10px; background: #17263a; overflow-wrap: anywhere; }
+.action-card p { margin: 8px 0; }
+.action-card .action-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.action-card button:disabled { opacity: .55; }
+.action-card code { white-space: pre-wrap; }
 .badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
 .badge { border: 1px solid #42617b; background: #1d3046; border-radius: 100px;
   padding: 4px 10px; font: 13px system-ui, sans-serif; }
@@ -1534,6 +1577,59 @@ function message(role, text) {
   $("messages").scrollTop = $("messages").scrollHeight;
 }
 
+function actionCard(action) {
+  const card = element("section");
+  card.className = "action-card";
+  const labels = {
+    pomodoro_start: "Pomodoro", pomodoro_pause: "Pomodoro", pomodoro_reset: "Pomodoro",
+    reminder_add: "Recordatorio", habit_add: "Hábito", habit_toggle: "Hábito",
+    task_add: "Tarea", organize_audit: "Auditoría · solo lectura",
+  };
+  card.append(element("strong", labels[action.type] || "Acción"), element("p", action.summary));
+  const buttons = element("div");
+  buttons.className = "action-buttons";
+  const confirm = element("button", "Confirmar");
+  const cancel = element("button", "Cancelar");
+  const status = element("p", "Caduca en " + action.expires_in + " s.");
+  status.setAttribute("role", "status");
+  buttons.append(confirm, cancel);
+  card.append(buttons, status);
+  const finish = async choice => {
+    if (confirm.disabled || chatBusy || micActive || trokoBusy) return;
+    confirm.disabled = cancel.disabled = true;
+    clearTimeout(expiry);
+    trokoBusy = true;
+    trokoRevision++;
+    try {
+      const result = await api("/api/actions/" + choice, {action_id: action.action_id});
+      status.textContent = result.summary;
+      if (result.troko) showTroko(result.troko);
+      for (const command of result.commands || []) {
+        const line = element("p");
+        const copy = element("button", "Copiar");
+        copy.onclick = async () => {
+          try { await navigator.clipboard.writeText(command); copy.textContent = "Copiado"; }
+          catch { copy.textContent = "Selecciona el comando para copiarlo"; }
+        };
+        line.append(element("code", command), copy);
+        card.append(line);
+      }
+    } catch {
+      status.textContent = "No se pudo completar. Verifica el estado y solicita otra propuesta.";
+    } finally {
+      trokoBusy = false;
+    }
+  };
+  const expiry = setTimeout(() => {
+    confirm.disabled = cancel.disabled = true;
+    status.textContent = "La propuesta caducó.";
+  }, action.expires_in * 1000);
+  confirm.onclick = () => finish("confirm");
+  cancel.onclick = () => finish("cancel");
+  $("messages").lastElementChild.append(card);
+  $("messages").scrollTop = $("messages").scrollHeight;
+}
+
 function syncControls() {
   for (const id of chatControls) $(id).disabled = chatBusy || micActive;
   $("chat-provider").disabled ||= !workspaceState;
@@ -1742,6 +1838,7 @@ $("composer").onsubmit = event => {
     clearAttachments();
     message("user", text);
     message("assistant", turn.reply);
+    if (turn.pending_action) actionCard(turn.pending_action);
     if (turn.voice_warning) {
       $("chat-status").textContent = turn.voice_warning;
     }

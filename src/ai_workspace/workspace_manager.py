@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import date
 import json
+import os
 from pathlib import Path
 import re
 import stat
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Lock
 from uuid import uuid4
 
 from .code_context import CodeContextError, normalize_repo_path
@@ -112,6 +114,7 @@ class WorkspaceManager:
     ) -> None:
         self.memory_root = Path(memory_root).absolute()
         self.root = self.memory_root / "workspaces"
+        self._task_lock = Lock()
         self.templates_dir = (
             Path(__file__).resolve().parents[2] / "docs" / "templates"
             if templates_dir is None else Path(templates_dir)
@@ -195,6 +198,52 @@ class WorkspaceManager:
             return _read(self._workspace_dir(name) / "TASKS.md")
         except (OSError, ValueError):
             return None
+
+    def add_task(self, name: str, title: str) -> None:
+        """Append a single safe checkbox with an atomic replacement."""
+        from .troko_views import REDACTED, _title
+
+        if _title(title) != title or title == REDACTED:
+            raise WorkspaceError("unsafe_task_title")
+        with self._task_lock:
+            temporary = None
+            try:
+                directory = self._workspace_dir(name)
+                path = directory / "TASKS.md"
+                before = path.lstat()
+                _check_path(path, directory=False)
+                if before.st_nlink != 1:
+                    raise WorkspaceError("unsafe_workspace_path")
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                with os.fdopen(os.open(path, flags), "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                        raise WorkspaceError("unsafe_workspace_path")
+                    raw = stream.read(_MAX_FILE_BYTES + 1)
+                raw.decode("utf-8-sig")
+                newline = b"\r\n" if b"\r\n" in raw else b"\n"
+                updated = raw + (newline if raw and not raw.endswith(b"\n") else b"")
+                updated += ("- [ ] " + title).encode("utf-8") + newline
+                if len(updated) > _MAX_FILE_BYTES:
+                    raise WorkspaceError("workspace_file_too_large")
+                with NamedTemporaryFile(dir=directory, prefix=".tasks-", delete=False) as stream:
+                    temporary = Path(stream.name)
+                    stream.write(updated)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                self._workspace_dir(name)
+                _check_path(path, directory=False)
+                current = path.lstat()
+                if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
+                    before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns
+                ) or current.st_nlink != 1:
+                    raise WorkspaceError("unsafe_workspace_path")
+                os.replace(temporary, path)
+            except (OSError, UnicodeError):
+                raise WorkspaceError("workspace_task_write_failed") from None
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
 
     def _repo_metadata(self, repo_path: str | Path) -> dict[str, str]:
         if self.memory_root.name != ".ai-workspace":
