@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 from dataclasses import replace
 from http.client import HTTPConnection
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
@@ -142,6 +143,84 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             path.write_bytes(script)
             checked = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_workspace_modules_theme_and_control_placement(self):
+        class LayoutParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stack = []
+                self.nodes = {}
+                self.navigation = []
+
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                if "id" in attrs:
+                    node_id = attrs["id"]
+                    if node_id in self.nodes:
+                        raise AssertionError("Duplicate element ID: " + node_id)
+                    self.nodes[node_id] = (tag, attrs, tuple(item[1] for item in self.stack))
+                if "data-module" in attrs:
+                    self.navigation.append(attrs)
+                if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                               "link", "meta", "param", "source", "track", "wbr"}:
+                    self.stack.append((tag, attrs.get("id")))
+
+            def handle_startendtag(self, tag, attrs):
+                self.handle_starttag(tag, attrs)
+                self.handle_endtag(tag)
+
+            def handle_endtag(self, tag):
+                for index in range(len(self.stack) - 1, -1, -1):
+                    if self.stack[index][0] == tag:
+                        del self.stack[index:]
+                        break
+
+        status, _, html = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        parser = LayoutParser()
+        parser.feed(html.decode("utf-8"))
+        ids = parser.nodes
+        modules = ("conversation", "projects", "focus", "organizer", "memory", "appearance", "settings")
+        self.assertEqual([item["data-module"] for item in parser.navigation], list(modules))
+        self.assertEqual([item["data-module"] for item in parser.navigation
+                          if item.get("aria-current") == "page"], ["conversation"])
+        for item in parser.navigation:
+            module = item["data-module"]
+            self.assertEqual(item["aria-controls"], "module-" + module)
+            _, attrs, ancestors = ids["module-" + module]
+            self.assertIn("workspace-main", ancestors)
+            self.assertEqual("inert" in attrs, module != "conversation")
+        for zone in ("workspace-sidebar", "workspace-main", "workspace-companion"):
+            self.assertIn(zone, ids)
+        groups = {
+            "module-conversation": ("messages", "composer", "mic", "send", "code-context", "code-git"),
+            "module-projects": ("chat-workspace", "workspace-form", "repo-form", "workspace-reindex"),
+            "module-focus": ("brief-form", "rescue-form", "tool-result"),
+            "module-organizer": ("organize-form", "organize-result"),
+            "module-memory": ("profile-status", "notes", "memory-form"),
+            "module-appearance": ("appearance-controls",),
+            "module-settings": ("chat-provider", "chat-model", "chat-skill", "chat-voice", "theme-select"),
+            "workspace-companion": ("live-state", "live-emotion", "zoom", "troko-view", "customize-face"),
+            "workspace-sidebar": ("module-nav", "sidebar-workspace", "sidebar-provider",
+                                  "sidebar-model", "sidebar-privacy"),
+        }
+        for zone, controls in groups.items():
+            for control in controls:
+                with self.subTest(zone=zone, control=control):
+                    self.assertIn(zone, ids[control][2])
+        self.assertIn(b'$("appearance-controls").append($("style-title").closest("section"))', html)
+        for control in ("presets", "shape", "left_color", "eyewear", "headwear", "pack_id"):
+            self.assertIn(control, ids)
+        for theme in (b"dark", b"minimal", b"cyberpunk"):
+            self.assertIn(b'<option value="' + theme + b'">', html)
+        for theme in (b"minimal", b"cyberpunk"):
+            self.assertIn(b'[data-theme="' + theme + b'"]', html)
+        self.assertIn(b"prefers-reduced-motion: reduce", html)
+        self.assertIn(b"opacity 160ms", html)
+        self.assertIn(b"localStorage.getItem(themeKey)", html)
+        self.assertIn(b"localStorage.setItem(themeKey,", html)
+        self.assertNotRegex(html, rb"(?i)<(?:link|iframe)\b|\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b")
+        self.assertNotRegex(html, rb"(?i)@import|url\s*\(\s*['\"]?https?:")
 
     def test_chat_actions_confirm_cancel_and_replay_without_llm(self):
         self.chat.chat = Mock(side_effect=AssertionError("must not call LLM"))
