@@ -25,7 +25,9 @@ from ai_workspace import (
     create_expression_state,
 )
 from ai_workspace.cli import main
-from ai_workspace.face_simulator import MAX_EXPRESSION_BYTES
+from ai_workspace.face_simulator import (
+    EMOTION_PAD, MAX_EXPRESSION_BYTES, emotion_pad, interpolate_pad,
+)
 
 
 EXPRESSION_PATH = "/api/expression"
@@ -48,6 +50,47 @@ def install_pack(packs_dir: Path) -> Path:
         "speaking_sprites": {"neutral": "speaking/open mouth.svg"},
     }), encoding="utf-8")
     return directory
+
+
+class ExpressionPadTests(unittest.TestCase):
+    def test_pad_covers_exactly_the_closed_catalog(self) -> None:
+        self.assertEqual(set(EMOTION_CATALOG), set(EMOTION_PAD))
+        self.assertEqual(15, len(EMOTION_PAD))
+        self.assertEqual((0.0, 0.0, 0.0), emotion_pad("neutral"))
+        for emotion in EMOTION_CATALOG:
+            with self.subTest(emotion=emotion):
+                vector = emotion_pad(emotion)
+                self.assertEqual(3, len(vector))
+                self.assertTrue(all(-1.0 <= value <= 1.0 for value in vector))
+                self.assertEqual(EMOTION_PAD[emotion], vector)
+        self.assertGreater(emotion_pad("happy")[0], 0)
+        self.assertLess(emotion_pad("sad")[0], 0)
+        self.assertGreater(emotion_pad("alert")[1], emotion_pad("sleepy")[1])
+
+    def test_unknown_values_fail_closed(self) -> None:
+        for value in ("angry", "calm", "Neutral", "constructor", "__proto__", None, [], {}):
+            with self.subTest(value=value):
+                self.assertEqual((0.0, 0.0, 0.0), emotion_pad(value))
+
+    def test_interpolation_endpoints_ease_out_and_cross_pole(self) -> None:
+        start = (-1.0, 1.0, -0.5)
+        end = (1.0, -1.0, 0.5)
+        self.assertEqual(start, interpolate_pad(start, end, 0.0))
+        self.assertEqual((0.75, -0.75, 0.375), interpolate_pad(start, end, 0.5))
+        self.assertEqual(end, interpolate_pad(start, end, 1.0))
+        self.assertEqual(start, interpolate_pad(start, end, -1.0))
+        self.assertEqual(end, interpolate_pad(start, end, 2.0))
+        previous = start[0]
+        for i in range(101):
+            point = interpolate_pad(start, end, i / 100)
+            self.assertGreaterEqual(point[0], previous)
+            self.assertTrue(all(-1.0 <= value <= 1.0 for value in point))
+            previous = point[0]
+        self.assertAlmostEqual(0.0, interpolate_pad(start, end, 1 - .5 ** (1 / 3))[0])
+        with self.assertRaises(ValueError):
+            interpolate_pad(start, end, float("nan"))
+        with self.assertRaises(ValueError):
+            interpolate_pad((2.0, 0.0, 0.0), end, 0.5)
 
 
 class FaceSimulatorConfigTests(unittest.TestCase):
@@ -130,6 +173,42 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         checked = subprocess.run(
             ["node", "--check", "-"], input=script.encode("utf-8"),
             capture_output=True, timeout=10, check=False,
+        )
+        self.assertEqual(0, checked.returncode, checked.stderr.decode("utf-8"))
+
+    @unittest.skipUnless(which("node"), "Node.js unavailable")
+    def test_canvas_pad_samples_retarget_without_a_jump_and_reduce_motion(self) -> None:
+        html = self.request("GET", "/")[2].decode("utf-8")
+        self.assertNotIn("innerHTML", html)
+        self.assertIn('id="pad-halftone"', html)
+        script = html.split("<script>", 1)[1].split("function apply(data)", 1)[0]
+        harness = """
+const assert = require("node:assert/strict");
+const media = {matches: false};
+globalThis.matchMedia = query => { assert.equal(query, "(prefers-reduced-motion: reduce)"); return media; };
+globalThis.document = {querySelector: () => ({getContext: () => ({})})};
+""" + script + """
+assert.deepEqual(padFor("constructor"), [0, 0, 0]);
+assert.deepEqual(padFor("angry"), [0, 0, 0]);
+assert.deepEqual(Object.keys(padCatalog).sort(), [...emotionNames].sort());
+assert.deepEqual(interpolatePad([-1, 1, -.5], [1, -1, .5], .5), [.75, -.75, .375]);
+const sad = {...initial, emotion: "sad", intensity: 1};
+const happy = {...initial, emotion: "happy", intensity: 1};
+from = visual(sad); target = visual(happy); started = 100; duration = 400;
+assert.deepEqual(sample(100).pad, padFor("sad"));
+const mid = sample(300);
+assert(mid.pad[0] > 0 && mid.pad[0] < target.pad[0]);
+assert(mid.eyes[1][0] !== target.eyes[1][0]);
+assert.deepEqual(sample(500).pad, padFor("happy"));
+from = mid; target = visual({...initial, emotion: "alert"}); started = 300;
+assert.deepEqual(sample(300), mid);
+media.matches = true;
+assert.deepEqual(sample(301), target);
+media.matches = false; duration = 0;
+assert.deepEqual(sample(301), target);
+"""
+        checked = subprocess.run(
+            ["node", "-"], input=harness.encode("utf-8"), capture_output=True, timeout=10,
         )
         self.assertEqual(0, checked.returncode, checked.stderr.decode("utf-8"))
 

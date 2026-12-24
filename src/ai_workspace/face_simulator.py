@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import math
 from pathlib import Path
 import socket
 from socketserver import TCPServer
 from threading import Lock
+from types import MappingProxyType
 from urllib.parse import quote, unquote
 
 from .face_style import (
@@ -39,6 +41,52 @@ _STYLE_PATH = "/api/style"
 _PACKS_PATH = "/api/packs/"
 _MAX_STYLE_BYTES = 1024
 _DEFAULT_EXPRESSION = create_expression_state(operational_state="idle")
+
+
+# PAD is presentation metadata, never part of ExpressionStateContract v1.0.
+PadVector = tuple[float, float, float]
+_NEUTRAL_PAD: PadVector = (0.0, 0.0, 0.0)
+EMOTION_PAD = MappingProxyType({
+    "neutral": _NEUTRAL_PAD,
+    "happy": (0.85, 0.45, 0.45),
+    "excited": (0.95, 0.9, 0.65),
+    "curious": (0.35, 0.5, 0.15),
+    "thinking": (0.05, -0.1, 0.3),
+    "focused": (0.2, 0.35, 0.75),
+    "surprised": (0.1, 0.95, -0.55),
+    "concerned": (-0.55, 0.4, -0.35),
+    "empathetic": (0.45, -0.2, 0.1),
+    "sad": (-0.8, -0.55, -0.65),
+    "wink": (0.7, 0.25, 0.55),
+    "confused": (-0.35, 0.3, -0.6),
+    "serious": (-0.15, 0.2, 0.65),
+    "sleepy": (0.05, -0.95, -0.4),
+    "alert": (-0.25, 0.85, 0.5),
+})
+
+
+def emotion_pad(emotion: object) -> PadVector:
+    """Return the closed-catalog PAD vector, otherwise the neutral vector."""
+    return EMOTION_PAD.get(emotion, _NEUTRAL_PAD) if type(emotion) is str else _NEUTRAL_PAD
+
+
+def interpolate_pad(current: PadVector, target: PadVector, t: float) -> PadVector:
+    """Interpolate bounded PAD coordinates with a monotonic cubic ease-out."""
+    if not math.isfinite(t):
+        raise ValueError("PAD progress must be finite")
+    progress = max(0.0, min(1.0, t))
+    eased = 1.0 - (1.0 - progress) ** 3
+    if len(current) != 3 or len(target) != 3 or any(
+        not math.isfinite(value) or not -1.0 <= value <= 1.0
+        for value in (*current, *target)
+    ):
+        raise ValueError("PAD coordinates must be finite and bounded")
+    if progress == 0.0:
+        return current
+    if progress == 1.0:
+        return target
+    p, a, d = (start + (end - start) * eased for start, end in zip(current, target))
+    return (p, a, d)
 
 
 class FaceSimulatorError(ValueError):
@@ -369,6 +417,7 @@ __AVATAR_START__
 <figure class="screen">
 <div class="viewport"><canvas width="240" height="240" aria-label="Digital eyes"></canvas></div>
 <figcaption><span>240 × 240 px</span><button id="zoom" aria-pressed="false">Zoom 1x / 2x</button></figcaption>
+<label><input id="pad-halftone" type="checkbox" checked> Trama suave</label>
 </figure>
 __CANVAS_CONTROLS__
 <aside aria-label="Expression and style controls">
@@ -385,7 +434,8 @@ __CANVAS_CONTROLS__
 <button id="fallback">Test invalid emotion</button></div>
 <p id="status" role="status"></p>
 </section>
-<section><h2>Expression JSON v1.0</h2><pre id="contract"></pre></section>
+<section><h2>Expression JSON v1.0</h2><pre id="contract"></pre>
+<p>PAD objetivo (P / A / D): <output id="pad-vector"></output></p></section>
 <section aria-labelledby="style-title">
 <h2 id="style-title">Estilo y Character Pack</h2>
 <div class="buttons" id="presets" role="group" aria-label="Presets"></div>
@@ -419,6 +469,19 @@ __AVATAR_END__
 const endpoint = "/api/expression";
 const catalogs = __CATALOGS__;
 const initial = __INITIAL__;
+const padCatalog = __PAD_CATALOG__;
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+const neutralPad = [0, 0, 0];
+const padFor = emotion => typeof emotion === "string" && Object.hasOwn(padCatalog, emotion)
+  ? padCatalog[emotion] : neutralPad;
+const padEase = t => 1 - (1 - Math.max(0, Math.min(1, t))) ** 3;
+const interpolatePad = (current, target, t) => {
+  if (t <= 0) return current.slice();
+  if (t >= 1) return target.slice();
+  const eased = padEase(t);
+  return current.map((value, i) => value + (target[i] - value) * eased);
+};
+const emotionNames = catalogs.emotion;
 // Eye parameters: width, height, vertical offset, slant, corner radius,
 // upper and lower curve (positive shifts down). Each has a left/right value.
 const poses = {
@@ -451,6 +514,11 @@ const ease = value => {
 };
 const states = catalogs.operational_state;
 let contract, started, duration, from, target;
+let currentPad = neutralPad;
+let currentEmotions = Object.fromEntries(emotionNames.map(name => [name, 0]));
+let currentVariants = currentEmotions;
+const emotionWeight = name => currentEmotions[name] || 0;
+const pupilScale = () => 1 + .15 * currentPad[1] - .08 * currentPad[2];
 let emotionSince = -Infinity, shadesSince = -Infinity;
 const lowerShades = data => data.emotion === "wink" || data.operational_state === "completed";
 const frameInterval = 1000 / 60;
@@ -459,20 +527,31 @@ let blinkAt = performance.now() + 2100;
 let pending = 0, revision = 0, writes = Promise.resolve();
 
 function visual(data) {
-  const strength = data.emotion === "wink"
+  const emotion = Object.hasOwn(poses, data.emotion) ? data.emotion : "neutral";
+  const strength = emotion === "wink"
     ? 1 - (1 - data.intensity) ** 3 : data.intensity;
-  const eyes = poses[data.emotion].map((pair, i) =>
+  const eyes = poses[emotion].map((pair, i) =>
     pair.map((value, side) => mix(poses.neutral[i][side], value, strength)));
+  const pad = padFor(emotion).map(value => value * data.intensity);
   return {
     eyes,
+    pad,
+    emotions: emotionNames.map(name => name === emotion ? data.intensity : 0),
+    variants: emotionNames.map(name => Number(name === emotion)),
     weights: states.map(state => Number(state === data.operational_state)),
     rhythm: Number(data.speaking || data.operational_state === "speaking")
   };
 }
 
 function sample(now) {
-  const t = ease((now - started) / duration);
+  const progress = reducedMotion.matches || duration === 0 ? 1 : (now - started) / duration;
+  if (progress <= 0) return from;
+  if (progress >= 1) return target;
+  const t = padEase(progress);
   return {
+    pad: interpolatePad(from.pad, target.pad, progress),
+    emotions: from.emotions.map((v, i) => mix(v, target.emotions[i], t)),
+    variants: from.variants.map((v, i) => mix(v, target.variants[i], t)),
     eyes: from.eyes.map((pair, i) => pair.map((v, side) => mix(v, target.eyes[i][side], t))),
     weights: from.weights.map((v, i) => mix(v, target.weights[i], t)),
     rhythm: mix(from.rhythm, target.rhythm, t)
@@ -487,11 +566,12 @@ function apply(data) {
   from = contract ? sample(now) : next;
   target = next;
   started = now;
-  duration = data.transition_ms;
+  duration = reducedMotion.matches ? 0 : Math.max(350, Math.min(450, data.transition_ms));
   if (contract && data.emotion !== contract.emotion) emotionSince = now;
   if (contract && lowerShades(data) !== lowerShades(contract)) shadesSince = now;
   contract = data;
   $("contract").textContent = json;
+  $("pad-vector").textContent = next.pad.map(value => value.toFixed(2)).join(" / ");
   for (const [field, values] of Object.entries(catalogs)) {
     for (const value of values) {
       $(field + "-" + value).setAttribute("aria-pressed", String(data[field] === value));
@@ -503,6 +583,14 @@ function apply(data) {
   }
   $("speaking").checked = data.speaking;
 }
+
+reducedMotion.addEventListener("change", () => {
+  if (contract) {
+    from = target;
+    duration = 0;
+    started = performance.now();
+  }
+});
 
 async function expressionRequest(options) {
   const response = await fetch(endpoint, {cache: "no-store", ...options});
@@ -712,11 +800,13 @@ function drawPack(t) {
   const mouth = contract.speaking
     ? loadedSprite(speakingSprites[emotion])
     : null;
-  const image = mouth && (!resting || Math.sin(t * 23) > 0) ? mouth : resting;
+  const image = mouth && (!resting || (!reducedMotion.matches && Math.sin(t * 23) > 0))
+    ? mouth : resting;
   if (!image) return false;
   const scale = Math.min(224 / image.naturalWidth, 224 / image.naturalHeight);
   const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
-  const bounce = contract.speaking && !mouth ? Math.abs(Math.sin(t * 14)) * 4 : 0;
+  const bounce = !reducedMotion.matches && contract.speaking && !mouth
+    ? Math.abs(Math.sin(t * 14)) * 4 : 0;
   ctx.drawImage(image, (240 - w) / 2, (240 - h) / 2 - bounce, w, h);
   return true;
 }
@@ -782,22 +872,26 @@ const brows = {
 
 function drawBrow(w, y, color, direction, width, open) {
   if (open < .35) return;
-  const {emotion, intensity} = contract;
-  const [outer, inner, arch] = brows[emotion] || [0, 0, 7];
-  const offset = ["curious", "confused", "thinking", "wink"].includes(emotion)
-    ? direction * intensity * 5 : 0;
+  let outer = 0, inner = 0, arch = 7;
+  for (const [name, [o, i, a]] of Object.entries(brows)) {
+    const weight = emotionWeight(name);
+    outer += o * weight;
+    inner += i * weight;
+    arch += (a - 7) * weight;
+  }
+  const offset = direction * 5 * ["curious", "confused", "thinking", "wink"]
+    .reduce((sum, name) => sum + emotionWeight(name), 0);
   ctx.beginPath();
-  ctx.moveTo(-direction * w, y + outer * intensity + offset);
-  ctx.quadraticCurveTo(-direction * w * .12, y - mix(7, arch, intensity) + offset,
-    direction * w, y + inner * intensity + offset);
+  ctx.moveTo(-direction * w, y + outer + offset);
+  ctx.quadraticCurveTo(-direction * w * .12, y - arch + offset,
+    direction * w, y + inner + offset);
   ctx.lineWidth = width;
   ctx.lineCap = "round";
   ctx.strokeStyle = color;
   ctx.stroke();
 }
 
-function comicEye(w, h, top, bottom, color, direction, open) {
-  const {emotion, intensity} = contract;
+function comicEye(w, h, top, bottom, color, direction, open, emotion, intensity) {
   const uneven = ["confused", "curious", "wink", "thinking"].includes(emotion);
   w *= 1 + (uneven ? direction * .12 * intensity : 0);
   ctx.lineCap = ctx.lineJoin = "round";
@@ -838,13 +932,13 @@ function glossyIris(x, y, rx, ry, color, direction) {
   ctx.strokeStyle = "#FFFFFFA8";
   ctx.lineWidth = Math.min(2.4, ry * .18);
   ctx.stroke();
-  ellipse(x, y - ry * .08, rx * .47, ry * .58, "#100E1E");
+  const pupil = pupilScale();
+  ellipse(x, y - ry * .08, rx * .47 * pupil, ry * .58 * pupil, "#100E1E");
   ellipse(x - direction * rx * .31, y - ry * .32, rx * .28, ry * .24, "#FFFFFF");
   ellipse(x + direction * rx * .37, y + ry * .36, rx * .12, ry * .11, "#FFFFFF");
 }
 
-function chibiEye(w, h, color, side, time, gaze, open) {
-  const {emotion, intensity} = contract;
+function chibiEye(w, h, color, side, time, gaze, open, emotion, intensity) {
   const direction = side === 0 ? 1 : -1;
   const expressive = intensity > .2;
   h *= 1.12;
@@ -922,10 +1016,8 @@ function mangaEye(w, h, color, direction, open, gaze) {
     eyeMark(w, 0, 0, color);
     return;
   }
-  const {emotion, intensity} = contract;
-  const charged = emotion === "excited" || emotion === "alert";
-  const attack = charged || emotion === "focused" || emotion === "serious";
-  const furrow = attack ? intensity : 0;
+  const charged = emotionWeight("excited") + emotionWeight("alert");
+  const furrow = charged + emotionWeight("focused") + emotionWeight("serious");
   const outer = -h * (.66 + .15 * furrow);
   const inner = h * (-.45 + .43 * furrow);
   const ridge = -h * .75;
@@ -941,8 +1033,9 @@ function mangaEye(w, h, color, direction, open, gaze) {
   const radius = Math.min(w * .32, h * .57);
   ellipse(x, -.14 * h, radius, radius * 1.17, "#141B2E");
   ellipse(x, -.14 * h, radius * .82, radius, color);
-  ellipse(x, -.13 * h, radius * .35, radius * .63, "#0C1221");
-  const glint = radius * (charged ? mix(.18, .35, intensity) : .18);
+  const pupil = pupilScale();
+  ellipse(x, -.13 * h, radius * .35 * pupil, radius * .63 * pupil, "#0C1221");
+  const glint = radius * mix(.18, .35, charged);
   ellipse(x - radius * .26, -.14 * h, glint, glint * .75, "#FFFFFF");
   ctx.restore();
 
@@ -954,7 +1047,7 @@ function mangaEye(w, h, color, direction, open, gaze) {
   if (open > .35) {
     ctx.lineWidth = 5.5;
     ctx.lineCap = "round";
-    ctx.shadowBlur = charged ? 9 * intensity * style.glow : 0;
+    ctx.shadowBlur = 9 * charged * style.glow;
     stroke([[-w * .91, outer - 7 - furrow * 4], [-w * .35, ridge - 7],
       [w * .83, inner - 6]], color);
   }
@@ -998,6 +1091,20 @@ function animeEye(w, h, top, bottom, color, direction, open, gaze) {
   drawBrow(w * .77, Math.min(-h * .84, crown * .73) - 8, color, direction, 2.8, open);
 }
 
+// Crossfade special comic/chibi drawings instead of switching their shapes abruptly.
+function blendEyeVariants(draw) {
+  const alpha = ctx.globalAlpha;
+  const entries = Object.entries(currentVariants).filter(([, weight]) => weight > .002);
+  const total = entries.reduce((sum, [, weight]) => sum + weight, 0);
+  for (const [emotion, weight] of entries) {
+    ctx.save();
+    ctx.globalAlpha = alpha * weight / total;
+    ctx.beginPath();
+    draw(emotion, Math.min(1, emotionWeight(emotion) / weight));
+    ctx.restore();
+  }
+}
+
 function eye(x, y, width, height, angle, radius, top, bottom, color, side, open, gaze, t) {
   ctx.save();
   ctx.translate(x, y);
@@ -1006,7 +1113,7 @@ function eye(x, y, width, height, angle, radius, top, bottom, color, side, open,
   const direction = side === 0 ? 1 : -1;
   ctx.fillStyle = color;
   ctx.shadowColor = color;
-  ctx.shadowBlur = 18 * style.glow;
+  ctx.shadowBlur = 18 * style.glow * (1 + .24 * currentPad[1]);
   ctx.beginPath();
   switch (style.shape) {
     case "circle":
@@ -1033,11 +1140,13 @@ function eye(x, y, width, height, angle, radius, top, bottom, color, side, open,
       ctx.restore();
       return;
     case "comic_eyes":
-      comicEye(w, h, top, bottom, color, direction, open);
+      blendEyeVariants((emotion, intensity) =>
+        comicEye(w, h, top, bottom, color, direction, open, emotion, intensity));
       ctx.restore();
       return;
     case "chibi_meme":
-      chibiEye(w, h, color, side, t, gaze, open);
+      blendEyeVariants((emotion, intensity) =>
+        chibiEye(w, h, color, side, t, gaze, open, emotion, intensity));
       ctx.restore();
       return;
     default:
@@ -1047,12 +1156,11 @@ function eye(x, y, width, height, angle, radius, top, bottom, color, side, open,
   ctx.restore();
 }
 
-function drawAura(t, state, inactive) {
-  const {emotion, intensity} = contract;
+function drawAura(t, inactive, emotion, intensity) {
   ctx.save();
   ctx.globalAlpha = (1 - inactive) * intensity;
-  if (emotion === "excited" || emotion === "alert" || state.error > .5) {
-    const color = emotion === "alert" || state.error > .5 ? style.alert_color : style.right_color;
+  if (emotion === "excited" || emotion === "alert") {
+    const color = emotion === "alert" ? style.alert_color : style.right_color;
     ctx.fillStyle = color;
     ctx.shadowColor = color;
     ctx.shadowBlur = 13 * style.glow;
@@ -1104,7 +1212,6 @@ function rebound(age) {
 }
 
 function drawDetails(t, rhythm, spacing) {
-  const {emotion, intensity} = contract;
   if (style.show_blush) {
     ctx.save();
     ctx.lineCap = "round";
@@ -1130,20 +1237,26 @@ function drawDetails(t, rhythm, spacing) {
     const opening = 2 + rhythm * (2 + 6 * Math.abs(Math.sin(t * 14) * Math.cos(t * 4)));
     ellipse(120, 192, 11, opening, color);
     ellipse(120, 192, 8, opening * .57, "#221423");
-  } else if (emotion === "surprised" || emotion === "alert") {
-    ctx.beginPath();
-    ctx.ellipse(120, 192, 5, 4 + intensity * 4, 0, 0, fullTurn);
-    ctx.strokeStyle = color;
-    ctx.stroke();
   } else {
-    let curve = 0;
-    if (["happy", "excited", "wink"].includes(emotion)) curve = 17 * intensity;
-    if (emotion === "sad" || emotion === "concerned") curve = -10 * intensity;
+    const surprise = emotionWeight("surprised") + emotionWeight("alert");
+    if (surprise > .002) {
+      ctx.save();
+      ctx.globalAlpha *= surprise;
+      ctx.beginPath();
+      ctx.ellipse(120, 192, 5, 4 + surprise * 4, 0, 0, fullTurn);
+      ctx.strokeStyle = color;
+      ctx.stroke();
+      ctx.restore();
+    }
+    ctx.save();
+    ctx.globalAlpha *= 1 - surprise;
+    const curve = currentPad[0] * 16;
     ctx.beginPath();
     ctx.moveTo(109, 191);
     ctx.quadraticCurveTo(120, 191 + curve, 131, 191);
     ctx.strokeStyle = color;
     ctx.stroke();
+    ctx.restore();
   }
 }
 
@@ -1158,7 +1271,7 @@ function drawEyewear(now, t, spacing, bob, shine) {
   let y = 110 + bob;
   if (tinted) {
     const lowered = lowerShades(contract);
-    const spring = rebound((now - shadesSince) / 1000);
+    const spring = reducedMotion.matches ? 0 : rebound((now - shadesSince) / 1000);
     y += 12 * (lowered ? 1 - spring : spring) - 10;
   }
 
@@ -1248,10 +1361,9 @@ function drawEyewear(now, t, spacing, bob, shine) {
 function drawHeadwear(now, t, bob, listening, rhythm) {
   const kind = style.headwear;
   if (kind === "none") return;
-  const {emotion, intensity} = contract;
-  const droop = emotion === "sad" || emotion === "sleepy";
+  const droop = emotionWeight("sad") + emotionWeight("sleepy");
   const age = (now - emotionSince) / 1000;
-  const bounce = age < 1 ? Math.exp(-5 * age) * Math.sin(19 * age) : 0;
+  const bounce = !reducedMotion.matches && age < 1 ? Math.exp(-5 * age) * Math.sin(19 * age) : 0;
   const color = style.accessory_color;
   const edge = "#21182E";
   ctx.save();
@@ -1319,7 +1431,7 @@ function drawHeadwear(now, t, bob, listening, rhythm) {
       ctx.stroke();
       break;
     case "bow":
-      ctx.rotate(-.12 + (droop ? .27 * intensity : 0) + bounce * .1);
+      ctx.rotate(-.12 + .27 * droop + bounce * .1);
       for (const side of [-1, 1]) {
         ctx.save();
         ctx.scale(side, 1);
@@ -1356,7 +1468,7 @@ function drawHeadwear(now, t, bob, listening, rhythm) {
         ctx.save();
         ctx.translate(55 * side, 6);
         ctx.scale(side, 1);
-        ctx.rotate(droop ? .43 * intensity : bounce * .19);
+        ctx.rotate(.43 * droop + (1 - droop) * bounce * .19);
         ctx.beginPath();
         ctx.moveTo(-24, 9);
         ctx.bezierCurveTo(-18, -1, -5, -31, 10, -34);
@@ -1448,17 +1560,65 @@ const cues = {
   }
 };
 
+function mixColor(base, accent, amount) {
+  const rgb = color => [1, 3, 5].map(i => Number.parseInt(color.slice(i, i + 2), 16));
+  const to = rgb(accent);
+  return "#" + rgb(base).map((value, i) => Math.round(mix(value, to[i], amount))
+    .toString(16).padStart(2, "0")).join("");
+}
+
+function reactiveColor(base) {
+  const [pleasure, arousal] = currentPad;
+  const warmth = Math.abs(pleasure) * .18;
+  const tint = pleasure >= 0 ? "#FFDAA0" : "#A8B9FF";
+  return mixColor(mixColor(base, tint, warmth), "#FFFFFF", Math.max(0, arousal) * .08);
+}
+
+// Cache a tiny repeating tile once; no per-frame dot loops or external assets.
+let halftonePattern;
+function drawPadBackground(inactive) {
+  const [pleasure, arousal] = currentPad;
+  const alpha = Math.min(.13, .035 + Math.abs(pleasure) * .05 + Math.max(0, arousal) * .045);
+  if (!style.glow || inactive >= 1) return;
+  ctx.save();
+  const glow = ctx.createRadialGradient(120, 112, 8, 120, 112, 112);
+  glow.addColorStop(0, reactiveColor(style.right_color));
+  glow.addColorStop(1, style.background_color);
+  ctx.globalAlpha = alpha * Math.min(1, style.glow) * (1 - inactive);
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, 240, 240);
+  if (!reducedMotion.matches && $("pad-halftone").checked) {
+    if (!halftonePattern) {
+      const tile = document.createElement("canvas");
+      tile.width = tile.height = 6;
+      const dot = tile.getContext("2d");
+      dot.fillStyle = "#FFFFFF";
+      dot.fillRect(1, 1, 1, 1);
+      halftonePattern = ctx.createPattern(tile, "repeat");
+    }
+    ctx.globalAlpha = alpha * .4 * (1 - inactive);
+    ctx.fillStyle = halftonePattern;
+    ctx.fillRect(0, 0, 240, 240);
+  }
+  ctx.restore();
+}
+
 function render(now) {
   requestAnimationFrame(render);
   if (now + .5 < nextFrame) return;
-  nextFrame += frameInterval;
-  if (nextFrame <= now) nextFrame = now + frameInterval;
+  const interval = reducedMotion.matches ? 1000 / 15 : frameInterval;
+  nextFrame += interval;
+  if (nextFrame <= now) nextFrame = now + interval;
 __BEFORE_FACE__
-  const {eyes, weights, rhythm} = sample(now);
+  const {eyes, weights, rhythm, pad, emotions, variants} = sample(now);
+  currentPad = pad;
+  currentEmotions = Object.fromEntries(emotionNames.map((name, i) => [name, emotions[i]]));
+  currentVariants = Object.fromEntries(emotionNames.map((name, i) => [name, variants[i]]));
   const state = Object.fromEntries(states.map((name, i) => [name, weights[i]]));
-  const t = now / 1000;
+  const t = reducedMotion.matches ? 0 : now / 1000;
   if (now > blinkAt + 180) blinkAt = now + 2400 + Math.random() * 2700;
-  const blink = ease((now - blinkAt) / 65) * (1 - ease((now - blinkAt - 65) / 115));
+  const blink = reducedMotion.matches ? 0
+    : ease((now - blinkAt) / 65) * (1 - ease((now - blinkAt - 65) / 115));
   const inactive = state.suspended + state.offline;
   const pulse = rhythm * (2 * Math.sin(t * 13) + Math.sin(t * 21));
   const lookPhase = t % 5.6;
@@ -1473,9 +1633,14 @@ __BEFORE_FACE__
   ctx.fillStyle = style.background_color;
   ctx.fillRect(0, 0, 240, 240);
   if (style.render_mode === "pack" && drawPack(t)) return;
+  drawPadBackground(inactive);
   const manga = style.shape === "manga_hero" || style.shape === "anime_shonen";
   if (manga || style.shape === "comic_eyes" || style.shape === "chibi_meme") {
-    drawAura(t, state, inactive);
+    for (const emotion of ["excited", "alert", "sleepy", "confused", "concerned"]) {
+      const intensity = emotion === "alert" ? Math.max(state.error, emotionWeight(emotion))
+        : emotionWeight(emotion);
+      if (intensity > .002) drawAura(t, inactive, emotion, intensity);
+    }
   }
   // The two closed lids give way to a single low-power line when offline.
   ctx.globalAlpha = faceOpacity;
@@ -1487,15 +1652,17 @@ __BEFORE_FACE__
     const x = 120 + (i === 0 ? -spacing : spacing) + gaze;
     const center = 110 + y * (1 - inactive) + bob;
     let color = i === 0 ? style.left_color : style.right_color;
-    if (manga && contract.emotion === "excited") color = i === 0 ? style.right_color : style.left_color;
-    if (contract.emotion === "alert" || state.error > .5) color = style.alert_color;
+    if (manga) color = mixColor(color, i === 0 ? style.right_color : style.left_color,
+      emotionWeight("excited"));
+    color = reactiveColor(mixColor(color, style.alert_color,
+      Math.max(emotionWeight("alert"), state.error)));
     eye(x, center, width, height, slant * (1 - inactive),
       r * style.eye_scale * style.corner_radius / .6, top * open, bottom * open, color, i, open, gaze, t);
   }
   ctx.globalAlpha = faceOpacity * (1 - inactive);
   drawDetails(t, rhythm, spacing);
   const shine = Math.max(state.thinking,
-    ["thinking", "focused"].includes(contract.emotion) ? contract.intensity : 0);
+    emotionWeight("thinking") + emotionWeight("focused"));
   drawEyewear(now, t, spacing, bob, shine);
   drawHeadwear(now, t, bob, state.listening, rhythm);
   ctx.lineWidth = 2;
@@ -1524,6 +1691,7 @@ requestAnimationFrame(render);
         json.dumps({"emotion": EMOTION_CATALOG, "operational_state": OPERATIONAL_STATES}),
     )
     .replace("__INITIAL__", json.dumps(_DEFAULT_EXPRESSION.to_dict()))
+    .replace("__PAD_CATALOG__", json.dumps(dict(EMOTION_PAD)))
     .replace("__DEFAULT_STYLE__", json.dumps(FACE_STYLE_PRESETS["cyber_cyan"].to_dict()))
     .replace("__STYLE_RANGES__", json.dumps(dict(STYLE_RANGES)))
 )
