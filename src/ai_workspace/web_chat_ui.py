@@ -764,115 +764,439 @@ class WebChatServer(FaceSimulatorServer):
 
 
 _CSS = """
-:root { color: #e9edf5; --surface: #151b28; --edge: #323d50; --muted: #aab7cc; }
-body { background: #0d111a; }
-main { max-width: 1260px; padding: 28px 20px; }
-h1 { font-size: 1.65rem; letter-spacing: -.025em; }
-.layout { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 20px; }
-.avatar, .conversation, .memory { background: var(--surface); border: 1px solid var(--edge);
-  border-radius: 14px; padding: 16px; }
-.avatar { width: 330px; max-width: calc(100vw - 75px); }
-.avatar:has(canvas.zoom) { width: 488px; }
-.avatar aside > section:not(:last-child) { display: none; }
-.avatar section { margin: 16px 0 0; }
-.avatar .viewport { max-width: calc(100% - 8px); margin: auto; }
-.avatar .style-grid { grid-template-columns: 1fr; }
-.avatar.troko-open aside { display: none; }
-#troko-controls { margin: 10px auto; max-width: 330px; }
-#troko-controls label { color: var(--muted); font-size: 13px; }
-.troko-form, .troko-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; }
-.troko-form { margin-top: 8px; }
-.troko-form label { display: grid; gap: 4px; }
-.troko-form input[type="number"] { width: 64px; }
-.troko-form input:not([type]) { width: 100%; min-width: 0; }
-#troko-controls [hidden] { display: none; }
-#troko-controls ul { list-style: none; padding: 0; }
-#troko-controls li { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
-#troko-controls li label { flex: 1; overflow-wrap: anywhere; }
-#troko-status { color: #ffbcaa; margin: 6px 0; }
-#troko-status:empty { display: none; }
-.troko-readable { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden;
-  clip-path: inset(50%); white-space: nowrap; }
-.action-card { border: 1px solid #42617b; border-left: 3px solid #75b7ec; border-radius: 10px;
-  padding: 12px; margin-top: 10px; background: #17263a; overflow-wrap: anywhere; }
-.action-card p { margin: 8px 0; }
-.action-card .action-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
-.action-card button:disabled { opacity: .55; }
-.action-card code { white-space: pre-wrap; }
-.badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 12px; }
-.badge { border: 1px solid #42617b; background: #1d3046; border-radius: 100px;
-  padding: 4px 10px; font: 13px system-ui, sans-serif; }
-.chat-column { min-width: 0; display: grid; gap: 12px; }
-.conversation { min-width: 0; display: flex; flex-direction: column; gap: 12px; }
-.chat-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
-.chat-controls label { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
-.chat-controls input:not([type]) { width: 150px; }
-#workspace-fields { margin: 8px 0 0; padding: 8px; border: 1px solid var(--edge); }
+:root {
+  color-scheme: dark;
+  --bg: #101418; --surface: #171d23; --raised: #202830; --field: #12181d;
+  --edge: #3b4853; --text: #edf4f7; --muted: #aebdc7; --accent: #72e4d4;
+  --on-accent: #102724; --selected: #203c3c; --user: #20383d; --warning: #ffc2ad;
+  --focus: #72e4d4; --shadow: #0004;
+}
+:root[data-theme="minimal"] {
+  color-scheme: light;
+  --bg: #f1f3f4; --surface: #fff; --raised: #e8edf0; --field: #f7f9fa;
+  --edge: #a4b1b9; --text: #202b31; --muted: #52636d; --accent: #245e58;
+  --on-accent: #fff; --selected: #dcebe8; --user: #e0eeec; --warning: #983b23;
+  --focus: #245e58; --shadow: #23303a12;
+}
+:root[data-theme="cyberpunk"] {
+  --bg: #0b0a18; --surface: #151329; --raised: #211d38; --field: #0f1021;
+  --edge: #574e77; --text: #f6f1ff; --muted: #c2b6de; --accent: #e7a0ff;
+  --on-accent: #261037; --selected: #39254d; --user: #302646; --warning: #ffd1a9;
+  --focus: #78f5ed; --shadow: #0006;
+}
+* { box-sizing: border-box; }
+:root { color: var(--text); }
+body { margin: 0; background: var(--bg); color: var(--text); }
+main { max-width: none; height: 100vh; height: 100dvh; margin: 0; padding: 0; }
+main > h1 { display: none; }
+.layout { display: grid; grid-template-columns: 220px minmax(0, 1fr) 300px;
+  height: 100%; gap: 0; align-items: stretch; }
+.layout > *, .module-panel > * { min-width: 0; }
+[hidden] { display: none !important; }
+section { margin-bottom: 0; }
+h1, h2, h3, h4 { margin: 0; }
+button, select, input:not([type]), input[type="time"], input[type="number"], textarea {
+  color: var(--text); background: var(--field); border: 1px solid var(--edge);
+  border-radius: 8px; font: inherit; padding: 8px 10px; min-width: 0;
+}
+button { background: var(--raised); min-height: 36px; cursor: pointer; }
+button:hover:not(:disabled), summary:hover { border-color: var(--accent); }
+button[aria-pressed="true"] { background: var(--selected); border-color: var(--accent); }
+button:disabled, select:disabled { opacity: .6; cursor: default; }
+:focus-visible { outline: 2px solid var(--focus) !important; outline-offset: 2px; }
+input { accent-color: var(--accent); }
+textarea { resize: vertical; }
+pre { background: var(--field); border-color: var(--edge); }
+summary { cursor: pointer; font-weight: 600; }
+p { margin: 0; }
+.sidebar, .avatar { background: var(--surface); padding: 18px 12px; overflow: auto; }
+.sidebar { border-right: 1px solid var(--edge); display: flex; flex-direction: column; gap: 22px; }
+.brand { display: flex; align-items: center; gap: 10px; padding: 4px 6px; }
+.brand-mark { width: 34px; height: 34px; display: grid; place-items: center; flex-shrink: 0;
+  border: 1px solid var(--accent); background: var(--selected); border-radius: 11px;
+  color: var(--accent); font-size: 14px; font-weight: 700; }
+.brand strong { display: block; font-size: 16px; letter-spacing: -.02em; }
+.brand small, .sidebar-footer small { color: var(--muted); font-size: 12px; }
+#nav-toggle { display: none; }
+.module-nav { display: grid; gap: 5px; }
+.module-nav button { display: flex; align-items: center; gap: 10px; padding: 10px 11px;
+  border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--muted);
+  text-align: left; font-size: 14px; }
+.module-nav button[aria-current="page"] { background: var(--selected); border-color: var(--edge);
+  color: var(--text); font-weight: 650; }
+.module-nav button[aria-current="page"] .nav-icon { color: var(--accent); }
+.nav-icon { width: 18px; height: 18px; flex-shrink: 0; fill: none; stroke: currentColor;
+  stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.sidebar-footer { margin-top: auto; padding: 12px 8px 0; border-top: 1px solid var(--edge);
+  display: grid; gap: 5px; overflow-wrap: anywhere; }
+.sidebar-footer strong { font-size: 13px; }
+.sidebar-footer .badge { justify-self: start; margin-top: 3px; }
+.workspace-main { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
+.module-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 10px; padding: 20px 24px 14px; border-bottom: 1px solid var(--edge); background: var(--surface); }
+.module-header h1 { font-size: 1.45rem; letter-spacing: -.035em; }
+.header-status { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.badges { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; }
+.badge { display: inline-block; max-width: 100%; border: 1px solid var(--edge); background: var(--raised);
+  color: var(--muted); border-radius: 100px; padding: 3px 9px; font-size: 12px; overflow-wrap: anywhere; }
+#privacy-badge, #sidebar-privacy { color: var(--accent); border-color: var(--accent); }
+#chat-status { color: var(--warning); padding: 8px 24px 0; font-size: 13px; overflow-wrap: anywhere; }
+#chat-status:empty { display: none; }
+.module-deck { position: relative; flex: 1; min-height: 0; }
+.module-panel { position: absolute; inset: 0; overflow: auto; padding: 20px 24px;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity 160ms ease, visibility 160ms; }
+.module-panel.is-active { opacity: 1; visibility: visible; pointer-events: auto; z-index: 1; }
+.panel-card { background: var(--surface); border: 1px solid var(--edge); border-radius: 12px;
+  padding: 16px; margin-bottom: 14px; }
+.panel-card h2 { margin-bottom: 12px; font-size: 1rem; }
+.panel-card > p { color: var(--muted); margin-bottom: 10px; }
+.conversation { display: flex; flex-direction: column; gap: 12px; overflow: hidden; }
+.chat-top { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+.chat-top details { flex: 1 1 240px; min-width: 0; }
+.chat-top details summary { color: var(--accent); font-size: 13px; }
+.chat-controls { display: flex; align-items: end; flex-wrap: wrap; gap: 12px; }
+.chat-controls label { display: grid; gap: 5px; color: var(--muted); font-size: 13px; min-width: 0; }
+.chat-controls label input:not([type]) { width: 100%; }
+#workspace-fields, #repo-fields, #code-fields { min-width: 0; margin: 10px 0 0; padding: 12px;
+  border: 1px solid var(--edge); border-radius: 8px; }
+#workspace-repo { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--edge); }
 #workspace-fields .remote-consent { display: flex; align-items: center; }
-#repo-fields, #code-fields { min-width: 0; margin: 8px 0 0; padding: 8px; border: 1px solid var(--edge); }
-#code-fields { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 6px; }
+#code-context[open] { max-height: 36vh; overflow: auto; }
+#code-fields { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 #code-fields label[for], #code-files { grid-column: 1 / -1; min-width: 0; }
 #code-load { justify-self: start; }
-#code-attachments { margin: 0; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
-#workspace-repo summary, #code-context summary { cursor: pointer; }
-input:not([type]), textarea { color: inherit; background: #101622; border: 1px solid #4b586f;
-  border-radius: 7px; font: inherit; padding: 7px 9px; box-sizing: border-box; }
-button { border-radius: 7px; min-height: 30px; }
-button:disabled, select:disabled { opacity: .6; cursor: default; }
-textarea:focus-visible, select:focus-visible { outline: 2px solid #38F2FF; }
-#messages { min-height: 240px; height: min(54vh, 560px); overflow: auto;
-  padding: 12px; background: #101622; border: 1px solid var(--edge); border-radius: 9px; }
-.message { width: fit-content; max-width: 90%; margin: 0 0 10px; padding: 10px 12px;
-  border: 1px solid var(--edge); border-radius: 10px; overflow-wrap: anywhere; }
-.message.user { margin-left: auto; background: #1b304a; }
-.message.assistant { background: #1d2535; }
+#code-attachments { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+#messages { flex: 1 1 auto; min-height: 0; overflow: auto; overscroll-behavior: contain;
+  padding: 10px 3px; scrollbar-gutter: stable; }
+#messages:empty::before { content: "¿En qué te ayudo hoy?"; display: block; margin: 12vh auto 0;
+  text-align: center; color: var(--muted); font-size: 1.35rem; letter-spacing: -.015em; }
+.message { width: fit-content; max-width: 92%; margin: 0 0 14px; padding: 12px 15px;
+  border: 1px solid var(--edge); border-radius: 14px; overflow-wrap: anywhere; line-height: 1.55; }
+.message > strong { color: var(--muted); font-size: 12px; }
+.message.user { margin-left: auto; background: var(--user); border-bottom-right-radius: 4px; }
+.message.assistant { background: var(--surface); border-bottom-left-radius: 4px; }
 .message p { white-space: pre-wrap; }
 .message p, .message ul, .message ol { margin: 6px 0; }
 .code-toolbar { display: flex; color: var(--muted); justify-content: space-between;
   align-items: center; gap: 8px; margin-top: 8px; }
 .message pre { margin-top: 4px; white-space: pre; overflow-wrap: normal; }
-#composer { display: grid; grid-template-columns: 1fr auto; gap: 7px; }
-#prompt { grid-column: 1 / -1; resize: vertical; min-height: 52px; }
-#send { justify-self: end; background: #8fddf3; color: #10202d; border-color: #8fddf3; }
-#mic[aria-pressed="true"] { background: #702d40; border-color: #f895ad; }
-#chat-status, #memory-status { margin: 0; color: #ffbcaa; min-height: 1.2em; }
-.memory summary, .local-tools summary { cursor: pointer; }
-.local-tools { min-width: 0; background: var(--surface); border: 1px solid var(--edge);
-  border-radius: 14px; padding: 12px 16px; }
-.tool-tabs, .tool-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px; margin-top: 10px; }
-.tool-tabs button[aria-pressed="true"] { border-color: #8fddf3; }
-.tool-form[hidden] { display: none; }
-.tool-field { display: grid; gap: 4px; color: var(--muted); font-size: 13px; }
+#composer { display: grid; grid-template-columns: 1fr auto; gap: 8px;
+  background: var(--surface); border: 1px solid var(--edge); border-radius: 14px; padding: 10px;
+  box-shadow: 0 4px 16px var(--shadow); }
+#prompt { grid-column: 1 / -1; min-height: 68px; max-height: 26vh; border: 0;
+  background: transparent; padding: 8px; }
+#mic { justify-self: start; }
+#send, .action-card .action-buttons button:first-child { background: var(--accent);
+  color: var(--on-accent); border-color: var(--accent); font-weight: 650; }
+#send { justify-self: end; min-width: 94px; }
+#mic[aria-pressed="true"] { color: var(--warning); border-color: var(--warning); }
+.action-card { border: 1px solid var(--edge); border-left: 3px solid var(--accent); border-radius: 10px;
+  padding: 12px; margin-top: 10px; background: var(--selected); overflow-wrap: anywhere; }
+.action-card p { margin: 8px 0; }
+.action-card .action-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.action-card code { white-space: pre-wrap; }
+.tool-tabs, .tool-form { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-top: 10px; }
+.tool-field { display: grid; gap: 5px; color: var(--muted); font-size: 13px; }
 .tool-path { flex: 1 1 180px; min-width: 0; }
 .tool-field input { width: 100%; }
 .tool-check { align-self: center; }
 #organize-notice { flex-basis: 100%; color: var(--muted); margin: 4px 0 0; }
-.tool-status { color: #ffbcaa; margin: 8px 0 0; }
-.tool-status:empty, .tool-result:empty { display: none; }
-.tool-result { overflow: auto; max-height: 360px; margin-top: 10px; padding: 10px 12px;
-  background: #101622; border: 1px solid var(--edge); border-radius: 9px; overflow-wrap: anywhere; }
-.tool-result h3, .tool-result h4, .tool-result p, .tool-result ul { margin: 6px 0; }
+.tool-status, #memory-status, #style-status, #status, #troko-status { color: var(--warning); margin: 8px 0 0; }
+.tool-status:empty, .tool-result:empty, #troko-status:empty { display: none; }
+.tool-result { overflow: auto; margin-top: 12px; padding: 14px; background: var(--field);
+  border: 1px solid var(--edge); border-radius: 10px; overflow-wrap: anywhere; }
+.tool-result h3, .tool-result h4, .tool-result p, .tool-result ul { margin: 8px 0; }
 .tool-result table { border-collapse: collapse; width: 100%; }
-.tool-result th, .tool-result td { padding: 5px 8px; border-bottom: 1px solid var(--edge); text-align: left; }
+.tool-result th, .tool-result td { padding: 7px 8px; border-bottom: 1px solid var(--edge); text-align: left; }
 .memory ul { padding: 0; list-style-type: none; }
-.memory li { border-top: 1px solid var(--edge); padding: 8px 0; overflow-wrap: anywhere; }
+.memory li { border-top: 1px solid var(--edge); padding: 12px 0; overflow-wrap: anywhere; }
 .memory li code { display: block; color: var(--muted); margin-bottom: 4px; }
 .memory li p { white-space: pre-wrap; margin: 4px 0; }
 #memory-form { display: flex; flex-wrap: wrap; gap: 8px; }
 #note { flex: 1 1 180px; min-width: 0; }
-@media (max-width: 880px) {
+#settings-privacy { margin: 12px 0 0; }
+#appearance-controls .style-grid { gap: 12px; }
+#appearance-controls .style-grid select { max-width: 55%; }
+#appearance-controls #pack-note { color: var(--muted); }
+.avatar { border-left: 1px solid var(--edge); display: flex; flex-direction: column; gap: 12px; }
+.companion-header { display: grid; gap: 8px; }
+.companion-header h2 { font-size: 1rem; }
+.avatar > aside { display: none; }
+.avatar .screen { width: 100%; }
+.avatar .viewport { max-width: 100%; margin: auto; background: var(--field); border-color: var(--edge);
+  border-radius: 12px; overflow: auto; }
+.avatar canvas { max-width: none; }
+.avatar canvas:not(.zoom) { max-width: 100%; height: auto; aspect-ratio: 1; }
+.avatar figcaption { margin: 7px 0 0; color: var(--muted); font-size: 12px; }
+.avatar #zoom { min-height: 32px; font-size: 12px; padding: 4px 7px; }
+#customize-face { width: 100%; color: var(--accent); background: transparent; border-color: var(--edge); }
+#troko-controls { min-width: 0; }
+#troko-controls > label { display: flex; align-items: center; justify-content: space-between; }
+#troko-controls label { color: var(--muted); font-size: 13px; }
+#troko-view { max-width: 70%; }
+.troko-form, .troko-actions { display: flex; flex-wrap: wrap; align-items: end; gap: 6px; margin-top: 8px; }
+.troko-form label { display: grid; gap: 4px; min-width: 0; }
+.troko-form input[type="number"] { width: 72px; }
+.troko-form input:not([type]) { width: 100%; min-width: 0; }
+#troko-controls ul { list-style: none; padding: 0; }
+#troko-controls li { display: flex; align-items: center; gap: 6px; margin: 6px 0; }
+#troko-controls li label { flex: 1; overflow-wrap: anywhere; }
+.troko-readable { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap; }
+@media (min-width: 1250px) {
+  .layout:has(canvas.zoom) { grid-template-columns: 220px minmax(0, 1fr) 510px; }
+}
+@media (max-width: 1000px) {
+  main { height: auto; min-height: 100dvh; }
+  .layout { grid-template-columns: 190px minmax(0, 1fr); height: auto; align-items: start; }
+  .sidebar { grid-row: 1 / span 2; position: sticky; top: 0; min-height: 100dvh; max-height: 100dvh; }
+  .workspace-main { min-height: 74dvh; }
+  .module-panel.is-active { position: relative; min-height: 60dvh; }
+  .conversation.is-active { height: 75dvh; min-height: 420px; }
+  .avatar { grid-column: 2; border-left: 0; border-top: 1px solid var(--edge); }
+  .avatar .screen { max-width: 510px; margin: auto; }
+}
+@media (max-width: 620px) {
   .layout { grid-template-columns: minmax(0, 1fr); }
-  .avatar { width: auto; max-width: none; }
-  .avatar:has(canvas.zoom) { width: auto; }
-  .avatar .style-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sidebar { grid-row: auto; position: static; min-height: 0; max-height: none;
+    border-right: 0; border-bottom: 1px solid var(--edge); gap: 10px; padding: 10px 14px; }
+  .brand { padding: 0; }
+  #nav-toggle { display: block; margin-left: auto; }
+  .sidebar[data-collapsed="true"] .module-nav, .sidebar[data-collapsed="true"] .sidebar-footer { display: none; }
+  .module-nav { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .sidebar-footer { padding: 8px 0 0; }
+  .module-header { padding: 14px; }
+  .module-panel { padding: 12px 14px; }
+  #chat-status { padding-inline: 14px; }
+  .conversation.is-active { height: 72dvh; }
+  .avatar { grid-column: 1; }
+  #appearance-controls .style-grid { grid-template-columns: minmax(0, 1fr); }
+  .message { max-width: 97%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
 }
 """
 
 _AVATAR_START = """
-<div class="avatar">
-<div class="badges" aria-label="Estado del avatar">
-<span class="badge" id="live-state"></span><span class="badge" id="live-emotion"></span>
+<div class="sidebar" id="workspace-sidebar" data-collapsed="true">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">IA</span>
+    <div><strong>IA Personal</strong><small>Local-first</small></div>
+    <button type="button" id="nav-toggle" aria-controls="module-nav sidebar-footer" aria-expanded="false">Menú</button>
+  </div>
+  <nav class="module-nav" id="module-nav" aria-label="Módulos">
+  <button type="button" data-module="conversation" aria-controls="module-conversation" aria-current="page">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg>
+    <span>Conversación</span></button>
+  <button type="button" data-module="projects" aria-controls="module-projects">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 2h9v11H3zM3 7V5h6l2 2"/></svg>
+    <span>Proyectos</span></button>
+  <button type="button" data-module="focus" aria-controls="module-focus">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg>
+    <span>Brief y Foco</span></button>
+  <button type="button" id="tool-organize" data-module="organizer" aria-controls="module-organizer">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 10h16M10 10v10"/></svg>
+    <span>Organizador</span></button>
+  <button type="button" data-module="memory" aria-controls="module-memory">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>
+    <span>Memoria</span></button>
+  <button type="button" data-module="appearance" aria-controls="module-appearance">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12s3-6 9-6 9 6 9 6-3 6-9 6-9-6-9-6z"/><circle cx="12" cy="12" r="3"/></svg>
+    <span>Apariencia</span></button>
+  <button type="button" data-module="settings" aria-controls="module-settings">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+    <span>Ajustes</span></button>
+  </nav>
+  <footer class="sidebar-footer" id="sidebar-footer" aria-label="Estado actual">
+    <small>Workspace activo</small>
+    <strong id="sidebar-workspace">Sin proyecto</strong>
+    <small>Proveedor y modelo</small>
+    <strong id="sidebar-provider">Cargando…</strong>
+    <small id="sidebar-model"></small>
+    <span class="badge" id="sidebar-privacy">Cargando…</span>
+  </footer>
 </div>
+<div class="workspace-main" id="workspace-main">
+  <header class="module-header">
+    <h1 id="module-title">Conversación</h1>
+    <div class="header-status">
+      <span class="badge" id="workspace-badge">Sin proyecto</span>
+      <span class="badge" id="privacy-badge">Cargando…</span>
+    </div>
+  </header>
+  <p id="chat-status" role="status"></p>
+  <div class="module-deck">
+
+<section class="module-panel conversation is-active" id="module-conversation" aria-label="Conversación">
+  <div class="chat-top">
+<details id="code-context" hidden>
+  <summary>Contexto de código (Solo lectura)</summary>
+  <fieldset id="code-fields">
+    <button type="button" id="code-load">Cargar archivos</button>
+    <label for="code-files">Archivos para el siguiente turno (hasta 5)</label>
+    <select id="code-files" multiple size="4" aria-describedby="code-attachments"></select>
+    <label><input type="checkbox" id="code-git"> Adjuntar git status + git diff</label>
+    <button type="button" id="code-clear">Quitar adjuntos</button>
+  </fieldset>
+</details>
+<p id="code-attachments" role="status" hidden></p>
+    <button type="button" id="chat-reset">Limpiar chat</button>
+  </div>
+<div id="messages" role="log" aria-label="Mensajes"></div>
+<form id="composer">
+  <textarea id="prompt" rows="2" maxlength="4000" aria-label="Mensaje"
+    placeholder="Escribe un mensaje"></textarea>
+  <button type="button" id="mic" aria-pressed="false">Micrófono PTT</button>
+  <button type="submit" id="send">Enviar</button>
+</form>
+</section>
+<section class="module-panel" id="module-projects" aria-label="Proyectos" inert>
+  <div class="panel-card">
+    <h2>Workspace activo</h2>
+    <div class="chat-controls">
+<label>Proyecto <select id="chat-workspace"><option value="">Sin proyecto</option></select></label>
+  <button type="button" id="workspace-reindex" disabled>Reindexar</button>
+    </div>
+  </div>
+  <div class="panel-card">
+<details id="workspace-new">
+  <summary>+ Nuevo</summary>
+  <form id="workspace-form">
+    <fieldset id="workspace-fields" class="chat-controls">
+      <legend>Nuevo proyecto</legend>
+      <label>Nombre <input id="workspace-name" required pattern="[a-z0-9][a-z0-9_&#92;-]{0,47}"
+        maxlength="48" placeholder="mi-proyecto" autocomplete="off"></label>
+      <label>Tono <select id="workspace-tone"><option>work</option><option>academic</option>
+        <option>personal</option></select></label>
+      <label>Privacidad <select id="workspace-privacy">
+        <option>local-only</option><option>private-context</option>
+        <option>internal</option><option>public</option>
+      </select></label>
+      <label class="remote-consent"><input type="checkbox" id="workspace-remote" disabled>
+        Permitir proveedores remotos</label>
+      <label>Carpeta del repositorio (opcional) <input id="workspace-new-repo" maxlength="1024"
+        autocomplete="off" spellcheck="false"></label>
+      <button type="submit">Crear y activar</button>
+    </fieldset>
+  </form>
+</details>
+<details id="workspace-repo" hidden>
+  <summary>Carpeta del repositorio</summary>
+  <form id="repo-form">
+    <fieldset id="repo-fields" class="chat-controls">
+      <label>Ruta local <input id="repo-path" required maxlength="1024" autocomplete="off" spellcheck="false"></label>
+      <button type="submit">Guardar</button>
+      <button type="button" id="repo-clear" hidden>Desvincular</button>
+    </fieldset>
+  </form>
+</details>
+  </div>
+</section>
+<section class="module-panel" id="module-focus" aria-label="Brief y Foco" inert>
+  <div class="panel-card">
+    <h2>Resumen diario y enfoque</h2>
+<div class="tool-tabs" role="group" aria-label="Herramientas locales">
+    <button type="button" id="tool-brief" aria-controls="brief-form" aria-pressed="true">Brief</button>
+    <button type="button" id="tool-rescue" aria-controls="rescue-form" aria-pressed="false">Rescue</button>
+  </div>
+<form id="brief-form" class="tool-form">
+    <label class="tool-field">Alcance <select id="brief-scope">
+      <option value="active">Workspace activo</option><option value="all">Todos los workspaces</option>
+    </select></label>
+    <label class="tool-check"><input type="checkbox" id="brief-smart"> Smart (LLM local $0)</label>
+    <button type="submit">Generar resumen</button>
+  </form>
+  <form id="rescue-form" class="tool-form" hidden>
+    <label class="tool-field tool-path">Bloqueo actual (opcional)
+      <input id="rescue-blocker" maxlength="300" autocomplete="off"></label>
+    <label class="tool-field">Minutos <select id="rescue-minutes"><option>15</option><option>25</option></select></label>
+    <label class="tool-check"><input type="checkbox" id="rescue-smart"> Smart (LLM local $0)</label>
+    <button type="submit">Generar plan</button>
+  </form>
+    <p class="tool-status" id="tool-status" role="status"></p>
+    <div class="tool-result" id="tool-result" aria-live="polite"></div>
+  </div>
+</section>
+<section class="module-panel" id="module-organizer" aria-label="Organizador" inert>
+  <div class="panel-card">
+    <h2>Auditoría y vista previa</h2>
+    <p>Solo lectura: revisa los cambios antes de aplicarlos desde la CLI.</p>
+<form id="organize-form" class="tool-form">
+    <label class="tool-field tool-path">Carpeta origen <input id="organize-source" required autocomplete="off"></label>
+    <label class="tool-field tool-path">Carpeta destino (solo para vista previa)
+      <input id="organize-target" autocomplete="off"></label>
+    <label class="tool-field">Perfil <select id="organize-profile">
+      <option>auto</option><option>inbox</option><option>media</option><option>workspace</option><option>project</option>
+    </select></label>
+    <label class="tool-check"><input type="checkbox" id="organize-clean"> Limpiar ruido de proyecto</label>
+    <label class="tool-check"><input type="checkbox" id="organize-smart"> Smart (LLM local $0)</label>
+    <button type="submit" id="organize-audit">Auditar (solo lectura)</button>
+    <button type="submit" id="organize-preview">Vista previa (solo lectura)</button>
+    <p id="organize-notice">En la CLI, usa <code>organize --interactive</code> para revisar y aplicar movimientos
+      y <code>organize --undo</code> para revertirlos.</p>
+  </form>
+    <p class="tool-status" id="organize-status" role="status"></p>
+    <div class="tool-result" id="organize-result" aria-live="polite"></div>
+  </div>
+</section>
+<section class="module-panel memory" id="module-memory" aria-label="Memoria" inert>
+  <div class="panel-card" id="memory">
+    <h2>Memoria y perfil <span id="memory-count"></span></h2>
+<p id="profile-status"></p>
+  <ul id="notes"></ul>
+  <form id="memory-form">
+    <input id="note" aria-label="Nueva nota" placeholder="Nueva nota" required maxlength="300" autocomplete="off">
+    <button type="submit">Guardar nota</button>
+    <button type="button" id="forget-all">Limpiar todas</button>
+  </form>
+  <p id="memory-status" role="status"></p>
+  </div>
+</section>
+<section class="module-panel" id="module-appearance" aria-label="Apariencia" inert>
+  <div class="panel-card" id="appearance-controls" aria-label="Controles del rostro"></div>
+</section>
+<section class="module-panel" id="module-settings" aria-label="Ajustes" inert>
+  <div class="panel-card">
+    <h2>Proveedor, modelo y privacidad</h2>
+    <div class="chat-controls">
+<label>Proveedor <select id="chat-provider">
+    <option value="local_llm">Ollama local ($0)</option>
+    <option value="gemini_cli">Gemini CLI</option>
+    <option value="chatgpt">ChatGPT</option>
+  </select></label>
+<label>Skill <select id="chat-skill"><option value="">Off</option></select></label>
+  <label>Voz <select id="chat-voice"><option>off</option><option>piper</option><option>v14</option></select></label>
+  <form id="model-form" class="chat-controls">
+    <label>Modelo <input id="chat-model" required maxlength="128" autocomplete="off" list="local-models"
+      placeholder="qwen2.5-coder:7b"></label>
+    <datalist id="local-models"><option value="qwen2.5-coder:7b"></option></datalist>
+    <button type="submit">Aplicar</button>
+  </form>
+    </div>
+    <p id="settings-privacy" class="badge"></p>
+  </div>
+  <div class="panel-card">
+    <h2>Tema visual</h2>
+    <label for="theme-select">Tema de la interfaz</label>
+    <select id="theme-select">
+      <option value="dark">Oscuro</option>
+      <option value="minimal">Minimalista</option>
+      <option value="cyberpunk">Cyberpunk</option>
+    </select>
+  </div>
+</section>
+  </div>
+</div>
+
+<div class="avatar" id="workspace-companion" aria-label="Compañero">
+<header class="companion-header">
+  <h2>Compañero</h2>
+  <div class="badges" aria-label="Estado del avatar">
+    <span class="badge" id="live-state">idle</span><span class="badge" id="live-emotion">neutral</span>
+  </div>
+</header>
 """
 
 _TROKO_LABELS = ("Rostro", "Pomodoro", "Hoy", "Hábitos", "Recordatorios")
@@ -917,130 +1241,7 @@ _TROKO_CONTROLS = f"""
 """
 
 _AVATAR_END = """
-</div>
-<div class="chat-column">
-<section class="conversation" aria-label="Conversación">
-<div class="chat-controls">
-  <label>Proyecto <select id="chat-workspace"><option value="">Sin proyecto</option></select></label>
-  <button type="button" id="workspace-reindex" disabled>Reindexar</button>
-  <label>Proveedor <select id="chat-provider">
-    <option value="local_llm">Ollama local ($0)</option>
-    <option value="gemini_cli">Gemini CLI</option>
-    <option value="chatgpt">ChatGPT</option>
-  </select></label>
-  <span class="badge" id="workspace-badge" aria-live="polite"></span>
-</div>
-<details id="workspace-new">
-  <summary>+ Nuevo</summary>
-  <form id="workspace-form">
-    <fieldset id="workspace-fields" class="chat-controls">
-      <legend>Nuevo proyecto</legend>
-      <label>Nombre <input id="workspace-name" required pattern="[a-z0-9][a-z0-9_&#92;-]{0,47}"
-        maxlength="48" placeholder="mi-proyecto" autocomplete="off"></label>
-      <label>Tono <select id="workspace-tone"><option>work</option><option>academic</option>
-        <option>personal</option></select></label>
-      <label>Privacidad <select id="workspace-privacy">
-        <option>local-only</option><option>private-context</option>
-        <option>internal</option><option>public</option>
-      </select></label>
-      <label class="remote-consent"><input type="checkbox" id="workspace-remote" disabled>
-        Permitir proveedores remotos</label>
-      <label>Carpeta del repositorio (opcional) <input id="workspace-new-repo" maxlength="1024"
-        autocomplete="off" spellcheck="false"></label>
-      <button type="submit">Crear y activar</button>
-    </fieldset>
-  </form>
-</details>
-<details id="workspace-repo" hidden>
-  <summary>Carpeta del repositorio</summary>
-  <form id="repo-form">
-    <fieldset id="repo-fields" class="chat-controls">
-      <label>Ruta local <input id="repo-path" required maxlength="1024" autocomplete="off" spellcheck="false"></label>
-      <button type="submit">Guardar</button>
-      <button type="button" id="repo-clear" hidden>Desvincular</button>
-    </fieldset>
-  </form>
-</details>
-<details id="code-context" hidden>
-  <summary>Contexto de código (Solo lectura)</summary>
-  <fieldset id="code-fields">
-    <button type="button" id="code-load">Cargar archivos</button>
-    <label for="code-files">Archivos para el siguiente turno (hasta 5)</label>
-    <select id="code-files" multiple size="4" aria-describedby="code-attachments"></select>
-    <label><input type="checkbox" id="code-git"> Adjuntar git status + git diff</label>
-    <button type="button" id="code-clear">Quitar adjuntos</button>
-  </fieldset>
-</details>
-<p id="code-attachments" role="status" hidden></p>
-<div class="chat-controls">
-  <label>Skill <select id="chat-skill"><option value="">Off</option></select></label>
-  <label>Voz <select id="chat-voice"><option>off</option><option>piper</option><option>v14</option></select></label>
-  <form id="model-form" class="chat-controls">
-    <label>Modelo <input id="chat-model" required maxlength="128" autocomplete="off" list="local-models"
-      placeholder="qwen2.5-coder:7b"></label>
-    <datalist id="local-models"><option value="qwen2.5-coder:7b"></option></datalist>
-    <button type="submit">Aplicar</button>
-  </form>
-  <button id="chat-reset">Limpiar chat</button>
-</div>
-<div id="messages" role="log" aria-label="Mensajes"></div>
-<p id="chat-status" role="status"></p>
-<form id="composer">
-  <textarea id="prompt" rows="2" maxlength="4000" aria-label="Mensaje"
-    placeholder="Escribe un mensaje"></textarea>
-  <button type="button" id="mic" aria-pressed="false">Micrófono PTT</button>
-  <button type="submit" id="send">Enviar</button>
-</form>
-</section>
-<details class="local-tools" id="local-tools">
-  <summary>Herramientas locales</summary>
-  <div class="tool-tabs" role="group" aria-label="Herramientas locales">
-    <button type="button" id="tool-brief" aria-controls="brief-form" aria-pressed="true">Brief</button>
-    <button type="button" id="tool-rescue" aria-controls="rescue-form" aria-pressed="false">Rescue</button>
-    <button type="button" id="tool-organize" aria-controls="organize-form" aria-pressed="false">Organize (Solo lectura)</button>
-  </div>
-  <form id="brief-form" class="tool-form">
-    <label class="tool-field">Alcance <select id="brief-scope">
-      <option value="active">Workspace activo</option><option value="all">Todos los workspaces</option>
-    </select></label>
-    <label class="tool-check"><input type="checkbox" id="brief-smart"> Smart (LLM local $0)</label>
-    <button type="submit">Generar resumen</button>
-  </form>
-  <form id="rescue-form" class="tool-form" hidden>
-    <label class="tool-field tool-path">Bloqueo actual (opcional)
-      <input id="rescue-blocker" maxlength="300" autocomplete="off"></label>
-    <label class="tool-field">Minutos <select id="rescue-minutes"><option>15</option><option>25</option></select></label>
-    <label class="tool-check"><input type="checkbox" id="rescue-smart"> Smart (LLM local $0)</label>
-    <button type="submit">Generar plan</button>
-  </form>
-  <form id="organize-form" class="tool-form" hidden>
-    <label class="tool-field tool-path">Carpeta origen <input id="organize-source" required autocomplete="off"></label>
-    <label class="tool-field tool-path">Carpeta destino (solo para vista previa)
-      <input id="organize-target" autocomplete="off"></label>
-    <label class="tool-field">Perfil <select id="organize-profile">
-      <option>auto</option><option>inbox</option><option>media</option><option>workspace</option><option>project</option>
-    </select></label>
-    <label class="tool-check"><input type="checkbox" id="organize-clean"> Limpiar ruido de proyecto</label>
-    <label class="tool-check"><input type="checkbox" id="organize-smart"> Smart (LLM local $0)</label>
-    <button type="submit" id="organize-audit">Auditar (solo lectura)</button>
-    <button type="submit" id="organize-preview">Vista previa (solo lectura)</button>
-    <p id="organize-notice">En la CLI, usa <code>organize --interactive</code> para revisar y aplicar movimientos
-      y <code>organize --undo</code> para revertirlos.</p>
-  </form>
-  <p class="tool-status" id="tool-status" role="status"></p>
-  <div class="tool-result" id="tool-result" aria-live="polite"></div>
-</details>
-<details class="memory" id="memory">
-  <summary>Memoria y perfil <span id="memory-count"></span></summary>
-  <p id="profile-status"></p>
-  <ul id="notes"></ul>
-  <form id="memory-form">
-    <input id="note" aria-label="Nueva nota" placeholder="Nueva nota" required maxlength="300" autocomplete="off">
-    <button type="submit">Guardar nota</button>
-    <button type="button" id="forget-all">Limpiar todas</button>
-  </form>
-  <p id="memory-status" role="status"></p>
-</details>
+<button type="button" id="customize-face">Personalizar rostro</button>
 </div>
 """
 
@@ -1066,39 +1267,100 @@ async function api(path, data) {
   return result;
 }
 
-const toolResult = $("tool-result");
-const toolStatus = $("tool-status");
-const toolNames = ["brief", "rescue", "organize"];
-let toolRequest = 0;
+// The shared face renderer supplies the existing appearance controls; move the
+// same nodes (and their listeners) into the center, without cloning or HTML parsing.
+$("appearance-controls").append($("style-title").closest("section"));
+const navButtons = Array.from(document.querySelectorAll("[data-module]"));
+const sidebar = $("workspace-sidebar");
+function setNavigationCollapsed(collapsed) {
+  sidebar.dataset.collapsed = String(collapsed);
+  $("nav-toggle").setAttribute("aria-expanded", String(!collapsed));
+}
+$("nav-toggle").onclick = () => setNavigationCollapsed(sidebar.dataset.collapsed !== "true");
+
+function selectModule(name) {
+  const selected = navButtons.find(button => button.dataset.module === name);
+  if (!selected) return;
+  for (const button of navButtons) {
+    const active = button === selected;
+    const panel = $("module-" + button.dataset.module);
+    panel.inert = !active;
+    panel.classList.toggle("is-active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  }
+  $("module-title").textContent = selected.querySelector("span").textContent;
+  if (window.matchMedia("(max-width: 620px)").matches && sidebar.contains(document.activeElement)) {
+    $("module-title").setAttribute("tabindex", "-1");
+    $("module-title").focus();
+  }
+  setNavigationCollapsed(true);
+  if (name === "conversation") {
+    $("messages").scrollTop = $("messages").scrollHeight;
+  } else if (name === "memory") {
+    memoryAction(async () => {});
+  }
+}
+for (const button of navButtons) {
+  button.onclick = () => selectModule(button.dataset.module);
+}
+$("customize-face").onclick = () => {
+  selectModule("appearance");
+  $("module-title").setAttribute("tabindex", "-1");
+  $("module-title").focus();
+};
+
+const themes = ["dark", "minimal", "cyberpunk"];
+const themeKey = "ia-personal.visual-theme";
+function applyTheme(value) {
+  const theme = themes.includes(value) ? value : "dark";
+  document.documentElement.dataset.theme = theme;
+  $("theme-select").value = theme;
+}
+try { applyTheme(localStorage.getItem(themeKey)); }
+catch { applyTheme("dark"); }
+$("theme-select").onchange = event => {
+  applyTheme(event.target.value);
+  try { localStorage.setItem(themeKey, $("theme-select").value); }
+  catch { /* The visual preference is optional when storage is unavailable. */ }
+};
+
+const toolPanels = {
+  focus: {result: $("tool-result"), status: $("tool-status"), request: 0},
+  organize: {result: $("organize-result"), status: $("organize-status"), request: 0}
+};
+const toolNames = ["brief", "rescue"];
 
 for (const name of toolNames) {
   $("tool-" + name).onclick = () => {
-    toolRequest++;
+    const panel = toolPanels.focus;
+    panel.request++;
     for (const tool of toolNames) {
       $("tool-" + tool).setAttribute("aria-pressed", String(tool === name));
       $(tool + "-form").hidden = tool !== name;
     }
-    toolStatus.textContent = "";
-    toolResult.replaceChildren();
+    panel.status.textContent = "";
+    panel.result.replaceChildren();
   };
 }
 
 async function runTool(path, data, render) {
-  // A response from a previous panel or submission must not replace the current result.
-  const request = ++toolRequest;
-  toolResult.replaceChildren();
-  toolStatus.textContent = "Consultando…";
+  const panel = path.startsWith("/api/organize/") ? toolPanels.organize : toolPanels.focus;
+  // A response from an earlier submission must not replace this panel's current result.
+  const request = ++panel.request;
+  panel.result.replaceChildren();
+  panel.status.textContent = "Consultando.";
   try {
     const result = await api(path, data);
-    if (request !== toolRequest) return;
-    render(result);
-    toolStatus.textContent = "Resultado listo.";
+    if (request !== panel.request) return;
+    render(panel.result, result);
+    panel.status.textContent = "Resultado listo.";
   } catch (error) {
-    if (request === toolRequest) toolStatus.textContent = error.message;
+    if (request === panel.request) panel.status.textContent = error.message;
   }
 }
 
-function toolList(title, items, tag = "ul") {
+function toolList(toolResult, title, items, tag = "ul") {
   toolResult.append(element("h4", title));
   if (!items.length) {
     toolResult.append(element("p", "Sin elementos."));
@@ -1109,71 +1371,71 @@ function toolList(title, items, tag = "ul") {
   toolResult.append(list);
 }
 
-function showBrief({brief}) {
+function showBrief(toolResult, {brief}) {
   toolResult.append(element("h3", brief.scope === "all" ? "Brief de todos los workspaces" : "Brief del workspace"));
   for (const workspace of brief.workspaces) {
     const counts = workspace.task_counts;
     toolResult.append(element("p", workspace.name + " · " + counts.open + " abiertas · " + counts.completed + " completadas"));
   }
-  toolList("Prioridades", brief.top_priorities, "ol");
-  toolList("Riesgos abiertos", brief.open_risks);
+  toolList(toolResult, "Prioridades", brief.top_priorities, "ol");
+  toolList(toolResult, "Riesgos abiertos", brief.open_risks);
   const troko = brief.troko_snapshot;
   toolResult.append(element("h3", "Estado Troko"));
-  toolList("Hábitos pendientes", troko.pending_habits);
-  toolList("Recordatorios activos", troko.active_reminders.map(item => item.time + " · " + item.title));
+  toolList(toolResult, "Hábitos pendientes", troko.pending_habits);
+  toolList(toolResult, "Recordatorios activos", troko.active_reminders.map(item => item.time + " · " + item.title));
   const timer = troko.pomodoro;
   toolResult.append(element("p", timer
     ? "Pomodoro · " + timer.state + " · " + trokoTime(timer.remaining_seconds)
     : "Pomodoro no disponible."));
-  showToolSmart(brief);
+  showToolSmart(toolResult, brief);
 }
 
-function showRescue({rescue}) {
+function showRescue(toolResult, {rescue}) {
   toolResult.append(element("h3", "Micro-acción inmediata · " + rescue.recommended_minutes + " min"),
     element("strong", rescue.immediate_action));
-  toolList("Siguientes pasos", rescue.next_steps, "ol");
-  toolList("Para aparcar", rescue.park_for_later);
-  showToolSmart(rescue);
+  toolList(toolResult, "Siguientes pasos", rescue.next_steps, "ol");
+  toolList(toolResult, "Para aparcar", rescue.park_for_later);
+  showToolSmart(toolResult, rescue);
 }
 
-function showToolSmart(result) {
+function showToolSmart(toolResult, result) {
   if (result.smart_summary) toolResult.append(element("p", result.smart_summary));
   if (result.smart_fallback) toolResult.append(element("p", "Smart no disponible. Resultado local sin LLM."));
 }
 
-function showOrganizeProfile(detected, profile) {
+function showOrganizeProfile(toolResult, detected, profile) {
   if (!detected) return;
   toolResult.append(element("p", "Perfil detectado · " + detected.profile
     + (detected.detected_stack ? " · " + detected.detected_stack : "")));
   if (profile && profile !== detected.profile) toolResult.append(element("p", "Perfil de vista previa · " + profile));
 }
 
-function showAudit({audit}) {
+function showAudit(toolResult, {audit}) {
   toolResult.append(element("h3", "Auditoría"), element("p", audit.total_files + " archivos · "
     + audit.total_directories + " carpetas"));
-  showOrganizeProfile(audit.detected_profile);
-  toolList("Archivos sensibles omitidos del análisis de contenido", audit.sensitive_files);
-  toolList("Recomendaciones", audit.recommendations);
+  showOrganizeProfile(toolResult, audit.detected_profile);
+  toolList(toolResult, "Archivos sensibles omitidos del análisis de contenido", audit.sensitive_files);
+  toolList(toolResult, "Recomendaciones", audit.recommendations);
   const advice = audit.project_advice;
   if (advice) {
     toolResult.append(element("h3", "Project Advisor · " + advice.stack),
       element("p", advice.protected_files_count + " archivos de raíz protegidos"));
-    toolList("Comprobaciones", advice.structural_checks);
-    toolList("Sugerencias", advice.recommendations);
-    toolList("Ruido detectado", advice.root_noise_candidates.map(item => item.path + " → " + item.suggested_destination));
+    toolList(toolResult, "Comprobaciones", advice.structural_checks);
+    toolList(toolResult, "Sugerencias", advice.recommendations);
+    toolList(toolResult, "Ruido detectado", advice.root_noise_candidates.map(item => item.path + " → " + item.suggested_destination));
   }
   const smart = audit.smart_advice;
   if (smart) {
-    showToolSmart({smart_summary: smart.summary, smart_fallback: smart.fallback_applied});
-    toolList("Estructura sugerida", smart.suggested_structure);
-    toolList("Acciones prioritarias", smart.priority_actions);
+    showToolSmart(toolResult, {smart_summary: smart.summary, smart_fallback: smart.fallback_applied});
+    toolList(toolResult, "Estructura sugerida", smart.suggested_structure);
+    toolList(toolResult, "Acciones prioritarias", smart.priority_actions);
   }
 }
 
-function showPreview({plan}) {
+function showPreview(toolResult, {plan}) {
   toolResult.append(element("h3", "Vista previa · " + plan.operations.length + " operaciones"));
-  showOrganizeProfile(plan.detected_profile, plan.profile);
-  toolList("Archivos sensibles omitidos", plan.skipped_sensitive);
+  showOrganizeProfile(toolResult, plan.detected_profile, plan.profile);
+  toolList(toolResult, "Archivos sensibles omitidos", plan.skipped_sensitive);
   for (const warning of plan.warnings) toolResult.append(element("p", warning));
   if (plan.operations.length) {
     const table = element("table");
@@ -1193,7 +1455,7 @@ function showPreview({plan}) {
     }
     toolResult.append(table);
   }
-  showToolSmart(plan);
+  showToolSmart(toolResult, plan);
 }
 
 $("brief-form").onsubmit = event => {
@@ -1219,9 +1481,10 @@ $("organize-form").onsubmit = event => {
   }
   const target = $("organize-target").value;
   if (!target.trim()) {
-    toolRequest++;
-    toolResult.replaceChildren();
-    toolStatus.textContent = "Indica una carpeta de destino existente.";
+    const panel = toolPanels.organize;
+    panel.request++;
+    panel.result.replaceChildren();
+    panel.status.textContent = "Indica una carpeta de destino existente.";
     $("organize-target").focus();
     return;
   }
@@ -1667,6 +1930,7 @@ function configFields(data) {
 
 function modelFields(model) {
   $("chat-model").value = model ?? "";
+  $("sidebar-model").textContent = model ?? "Modelo del proveedor";
   $("chat-model").placeholder = model === null ? "Modelo del proveedor" : "qwen2.5-coder:7b";
 }
 
@@ -1751,7 +2015,15 @@ function workspaceFields(data) {
   }
   $("chat-provider").value = data.active_provider;
   const provider = $("chat-provider").selectedOptions[0].textContent;
-  $("workspace-badge").textContent = (active?.privacy_level ?? "Sin proyecto") + " · " + provider;
+  const privacy = data.active_provider === "local_llm" ? "$0 local" : "Remoto";
+  const workspace = active?.name ?? "Sin proyecto";
+  $("workspace-badge").textContent = workspace;
+  $("privacy-badge").textContent = privacy;
+  $("sidebar-workspace").textContent = workspace;
+  $("sidebar-provider").textContent = provider;
+  $("sidebar-privacy").textContent = privacy;
+  $("settings-privacy").textContent = "Privacidad: " + (active?.privacy_level ?? "Sin proyecto") + " · " + privacy;
+  $("sidebar-model").textContent = data.model ?? "Modelo del proveedor";
   const after = activeRoute();
   if ($("chat-model").value === "" || before.provider !== after.provider) modelFields(data.model);
   $("workspace-repo").hidden = !active;
@@ -1905,7 +2177,6 @@ async function memoryAction(action) {
   }
 }
 
-$("memory").ontoggle = () => { if ($("memory").open) memoryAction(async () => {}); };
 $("memory-form").onsubmit = event => {
   event.preventDefault();
   memoryAction(async () => {
@@ -1933,7 +2204,7 @@ chatAction(async () => {
 """
 
 _HTML = render_face_page(
-    title="Chat local", css=_CSS, avatar_start=_AVATAR_START, avatar_end=_AVATAR_END,
+    title="AI Workspace", css=_CSS, avatar_start=_AVATAR_START, avatar_end=_AVATAR_END,
     script=_SCRIPT, start_poll="document.documentElement.lang = 'es'; chatFacePoll();",
     canvas_controls=_TROKO_CONTROLS, before_face="  if (renderTroko()) return;",
 )
