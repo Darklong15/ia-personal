@@ -144,6 +144,44 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             checked = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
             self.assertEqual(checked.returncode, 0, checked.stderr)
 
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_action_reaction_is_visual_only_and_yields_to_live_events(self):
+        html = self.request("GET", "/")[2].decode("utf-8")
+        self.assertIn('reactToAction(choice === "confirm" ? "confirmed" : "cancelled")', html)
+        self.assertIn('reactToAction("error")', html)
+        script = html.split("function displayExpression(expression)", 1)[1].split(
+            "function animateExpressions()", 1
+        )[0]
+        harness = """
+const assert = require("node:assert/strict");
+const initial = {emotion: "neutral", operational_state: "idle", intensity: .5,
+  transition_ms: 250, speaking: false, schema_version: "1.0", fallback_applied: false};
+const reducedMotion = {matches: false};
+let latestExpression = initial, actionReactionTimer = null, displayed, nextTimer, delay;
+const nodes = {};
+const $ = name => nodes[name] ||= {};
+const apply = expression => { displayed = expression; };
+const setTimeout = (callback, ms) => { nextTimer = callback; delay = ms; return 1; };
+const clearTimeout = () => { nextTimer = null; };
+function displayExpression(expression)""" + script + """
+reactToAction("confirmed");
+assert.equal(displayed.emotion, "happy"); assert.equal(delay, 1300);
+showExpression(initial); assert.equal(displayed.emotion, "happy");
+nextTimer(); assert.deepEqual(displayed, initial);
+reactToAction("cancelled"); assert.equal(displayed.emotion, "empathetic");
+reactToAction("error"); assert.equal(displayed.emotion, "concerned");
+const work = {...initial, operational_state: "thinking", emotion: "thinking"};
+showExpression(work); assert.deepEqual(displayed, work);
+assert.equal(actionReactionTimer, null); assert.equal(nextTimer, null);
+reducedMotion.matches = true;
+reactToAction("confirmed"); assert.equal(delay, 450);
+nextTimer(); assert.deepEqual(displayed, work);
+"""
+        checked = subprocess.run(
+            ["node", "-"], input=harness.encode("utf-8"), capture_output=True, timeout=10,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr.decode("utf-8"))
+
     def test_workspace_modules_theme_and_control_placement(self):
         class LayoutParser(HTMLParser):
             def __init__(self):

@@ -1254,6 +1254,8 @@ let workspaceState = null;
 let lastSequence = null;
 const animations = [];
 let animating = false;
+let latestExpression = initial;
+let actionReactionTimer = null;
 
 async function api(path, data) {
   const response = await fetch(path, {
@@ -1532,7 +1534,7 @@ function trokoTodayLabel(today) {
 
 function renderTroko() {
   const data = trokoState;
-  if (!data || data.view === "face") {
+  if (actionReactionTimer !== null || !data || data.view === "face") {
     trokoFrame = null;
     return false;
   }
@@ -1731,10 +1733,42 @@ setInterval(() => {
   if (performance.now() - trokoLastPoll >= interval) refreshTroko();
 }, 500);
 
-function showExpression(expression) {
+function displayExpression(expression) {
   apply(expression);
   $("live-state").textContent = expression.operational_state;
   $("live-emotion").textContent = expression.emotion;
+}
+
+function stopActionReaction() {
+  if (actionReactionTimer !== null) clearTimeout(actionReactionTimer);
+  actionReactionTimer = null;
+}
+
+function showExpression(expression) {
+  latestExpression = expression;
+  if (actionReactionTimer !== null) {
+    // Idle/completed polls must not immediately erase feedback. Real new activity wins.
+    if (["idle", "completed"].includes(expression.operational_state)) return;
+    stopActionReaction();
+  }
+  displayExpression(expression);
+}
+
+function reactToAction(outcome) {
+  stopActionReaction();
+  const reactions = {
+    confirmed: ["happy", "completed", .75],
+    cancelled: ["empathetic", "idle", .45],
+    error: ["concerned", "error", .7]
+  };
+  const [emotion, operational_state, intensity] = reactions[outcome] || reactions.error;
+  const reaction = {...initial, emotion, operational_state, intensity, transition_ms: 400};
+  // Presentation only: do not send a synthetic contract to the server or execute an action.
+  actionReactionTimer = setTimeout(() => {
+    stopActionReaction();
+    displayExpression(latestExpression);
+  }, reducedMotion.matches ? 450 : 1300);
+  displayExpression(reaction);
 }
 
 function animateExpressions() {
@@ -1877,7 +1911,9 @@ function actionCard(action) {
         line.append(element("code", command), copy);
         card.append(line);
       }
+      reactToAction(choice === "confirm" ? "confirmed" : "cancelled");
     } catch {
+      reactToAction("error");
       status.textContent = "No se pudo completar. Verifica el estado y solicita otra propuesta.";
     } finally {
       trokoBusy = false;
@@ -1908,6 +1944,10 @@ function syncControls() {
 
 async function chatAction(action) {
   if (chatBusy) return;
+  if (actionReactionTimer !== null) {
+    stopActionReaction();
+    displayExpression(latestExpression);
+  }
   chatBusy = true;
   syncControls();
   $("chat-status").textContent = "";
