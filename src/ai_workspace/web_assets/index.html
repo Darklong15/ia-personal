@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="es" data-theme="midnight">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Workspace | IA Personal</title>
+<link rel="stylesheet" href="/assets/face.css">
+<link rel="stylesheet" href="/assets/design-system.css">
+<script defer src="/assets/canvas.js"></script>
+<script defer src="/assets/app.js"></script>
+</head>
+<body>
+<main>
+<div class="layout" id="workspace-layout">
+<div class="sidebar" id="workspace-sidebar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">IA</span>
+    <div><strong>IA Personal</strong><small>Local-first</small></div>
+  </div>
+  <nav class="module-nav" id="module-nav" aria-label="Módulos">
+  <button type="button" data-module="conversation" aria-controls="module-conversation" aria-current="page">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v11H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg>
+    <span>Conversación</span></button>
+  <button type="button" data-module="projects" aria-controls="module-projects">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h7l2 2h9v11H3zM3 7V5h6l2 2"/></svg>
+    <span>Proyectos</span></button>
+  <button type="button" data-module="focus" aria-controls="module-focus">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 7v5l3 2"/></svg>
+    <span>Brief y Foco</span></button>
+  <button type="button" id="tool-organize" data-module="organizer" aria-controls="module-organizer">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 10h16M10 10v10"/></svg>
+    <span>Organizador</span></button>
+  <button type="button" data-module="memory" aria-controls="module-memory">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/></svg>
+    <span>Memoria</span></button>
+  <button type="button" data-module="appearance" aria-controls="module-appearance">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12s3-6 9-6 9 6 9 6-3 6-9 6-9-6-9-6z"/><circle cx="12" cy="12" r="3"/></svg>
+    <span>Apariencia</span></button>
+  <button type="button" data-module="settings" aria-controls="module-settings">
+    <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="17" r="2"/></svg>
+    <span>Ajustes</span></button>
+  </nav>
+  <footer class="sidebar-footer" id="sidebar-footer" aria-label="Estado actual">
+    <small>Workspace activo</small>
+    <strong id="sidebar-workspace">Sin proyecto</strong>
+    <small>Proveedor y modelo</small>
+    <strong id="sidebar-provider">Cargando…</strong>
+    <small id="sidebar-model"></small>
+    <span class="badge" id="sidebar-privacy">Cargando…</span>
+  </footer>
+</div>
+<div class="workspace-main" id="workspace-main">
+  <header class="module-header">
+    <div class="header-heading">
+      <button type="button" id="nav-toggle" aria-controls="workspace-sidebar" aria-expanded="true" aria-label="Ocultar navegación">☰</button>
+      <h1 id="module-title">Conversación</h1>
+    </div>
+    <div class="workspace-tools">
+      <label for="workspace-mode">Modo</label>
+      <select id="workspace-mode">
+        <option value="conversation">Conversación</option>
+        <option value="development">Desarrollo</option>
+        <option value="productivity">Productividad</option>
+      </select>
+      <button type="button" id="command-open" aria-haspopup="dialog" aria-keyshortcuts="Control+K">Comandos <kbd>Ctrl K</kbd></button>
+      <button type="button" id="companion-toggle" aria-controls="workspace-companion" aria-expanded="true">Ocultar compañero</button>
+    </div>
+    <div class="header-status">
+      <span class="badge" id="workspace-badge">Sin proyecto</span>
+      <span class="badge" id="privacy-badge">Cargando…</span>
+    </div>
+  </header>
+  <p id="chat-status" role="status"></p>
+  <div class="module-deck">
+
+<section class="module-panel conversation is-active" id="module-conversation" aria-label="Conversación">
+  <div class="chat-top">
+<details id="code-context" hidden>
+  <summary>Contexto de código · Tests y parches</summary>
+  <p id="code-no-repo" hidden>Vincula un repositorio de confianza para usar estas herramientas.
+    <button type="button" id="code-go-projects">Ir a Proyectos</button>
+  </p>
+  <fieldset id="code-fields">
+    <button type="button" id="code-load">Cargar archivos</button>
+    <label for="code-files">Archivos para el siguiente turno (hasta 5)</label>
+    <select id="code-files" multiple size="4" aria-describedby="code-attachments"></select>
+    <label><input type="checkbox" id="code-git"> Adjuntar git status + git diff</label>
+    <button type="button" id="code-clear">Quitar adjuntos</button>
+  </fieldset>
+  <section id="code-patch-controls">
+    <p id="code-patch-status" role="status"></p>
+    <div id="code-patch-preview"></div>
+    <button type="button" id="code-patch-review" hidden>Revisar parche pendiente</button>
+    <button type="button" id="code-patch-undo" hidden>Deshacer último parche</button>
+    <button type="button" id="code-patch-tests" hidden>Ejecutar tests</button>
+  </section>
+  <fieldset id="code-test-fields">
+    <legend>Pruebas del repositorio</legend>
+    <small>Ejecuta código local. Usa únicamente repositorios de confianza.</small>
+    <label for="code-test-runner">Ejecutor</label>
+    <select id="code-test-runner" disabled></select>
+    <button type="button" id="code-test-refresh">Detectar ejecutores</button>
+    <button type="button" id="code-test-run" disabled>Ejecutar tests</button>
+    <span class="badge" id="code-test-badge" role="status">Sin ejecutar</span>
+    <p id="code-test-summary" role="status"></p>
+    <pre id="code-test-output" hidden></pre>
+    <button type="button" id="code-test-send" disabled>Enviar resultado al chat</button>
+  </fieldset>
+</details>
+<p id="code-attachments" role="status" hidden></p>
+    <button type="button" id="chat-reset">Limpiar chat</button>
+  </div>
+<div id="messages" role="log" aria-label="Mensajes"></div>
+<form id="composer">
+  <textarea id="prompt" rows="2" maxlength="4000" aria-label="Mensaje"
+    placeholder="Escribe un mensaje"></textarea>
+  <button type="button" id="mic" aria-pressed="false">Micrófono PTT</button>
+  <button type="submit" id="send">Enviar</button>
+</form>
+</section>
+<section class="module-panel" id="module-projects" aria-label="Proyectos" inert>
+  <div class="panel-card">
+    <h2>Workspace activo</h2>
+    <div class="chat-controls">
+<label>Proyecto <select id="chat-workspace"><option value="">Sin proyecto</option></select></label>
+  <button type="button" id="workspace-reindex" disabled>Reindexar</button>
+    </div>
+  </div>
+  <div class="panel-card">
+<details id="workspace-new">
+  <summary>+ Nuevo</summary>
+  <form id="workspace-form">
+    <fieldset id="workspace-fields" class="chat-controls">
+      <legend>Nuevo proyecto</legend>
+      <label>Nombre <input id="workspace-name" required pattern="[a-z0-9][a-z0-9_&#92;-]{0,47}"
+        maxlength="48" placeholder="mi-proyecto" autocomplete="off"></label>
+      <label>Tono <select id="workspace-tone"><option>work</option><option>academic</option>
+        <option>personal</option></select></label>
+      <label>Privacidad <select id="workspace-privacy">
+        <option>local-only</option><option>private-context</option>
+        <option>internal</option><option>public</option>
+      </select></label>
+      <label class="remote-consent"><input type="checkbox" id="workspace-remote" disabled>
+        Permitir proveedores remotos</label>
+      <label>Carpeta del repositorio (opcional) <input id="workspace-new-repo" maxlength="1024"
+        autocomplete="off" spellcheck="false"></label>
+      <button type="submit">Crear y activar</button>
+    </fieldset>
+  </form>
+</details>
+<details id="workspace-repo" hidden>
+  <summary>Carpeta del repositorio</summary>
+  <form id="repo-form">
+    <fieldset id="repo-fields" class="chat-controls">
+      <label>Ruta local <input id="repo-path" required maxlength="1024" autocomplete="off" spellcheck="false"></label>
+      <button type="submit">Guardar</button>
+      <button type="button" id="repo-clear" hidden>Desvincular</button>
+    </fieldset>
+  </form>
+</details>
+  </div>
+</section>
+<section class="module-panel" id="module-focus" aria-label="Brief y Foco" inert>
+  <div class="panel-card">
+    <h2>Resumen diario y enfoque</h2>
+<div class="tool-tabs" role="group" aria-label="Herramientas locales">
+    <button type="button" id="tool-brief" aria-controls="brief-form" aria-pressed="true">Brief</button>
+    <button type="button" id="tool-rescue" aria-controls="rescue-form" aria-pressed="false">Rescue</button>
+  </div>
+<form id="brief-form" class="tool-form">
+    <label class="tool-field">Alcance <select id="brief-scope">
+      <option value="active">Workspace activo</option><option value="all">Todos los workspaces</option>
+    </select></label>
+    <label class="tool-check"><input type="checkbox" id="brief-smart"> Smart (LLM local $0)</label>
+    <button type="submit">Generar resumen</button>
+  </form>
+  <form id="rescue-form" class="tool-form" hidden>
+    <label class="tool-field tool-path">Bloqueo actual (opcional)
+      <input id="rescue-blocker" maxlength="300" autocomplete="off"></label>
+    <label class="tool-field">Minutos <select id="rescue-minutes"><option>15</option><option>25</option></select></label>
+    <label class="tool-check"><input type="checkbox" id="rescue-smart"> Smart (LLM local $0)</label>
+    <button type="submit">Generar plan</button>
+  </form>
+    <p class="tool-status" id="tool-status" role="status"></p>
+    <div class="tool-result" id="tool-result" aria-live="polite"></div>
+  </div>
+</section>
+<section class="module-panel" id="module-organizer" aria-label="Organizador" inert>
+  <div class="panel-card">
+    <h2>Auditoría y vista previa</h2>
+    <p>Solo lectura: revisa los cambios antes de aplicarlos desde la CLI.</p>
+<form id="organize-form" class="tool-form">
+    <label class="tool-field tool-path">Carpeta origen <input id="organize-source" required autocomplete="off"></label>
+    <label class="tool-field tool-path">Carpeta destino (solo para vista previa)
+      <input id="organize-target" autocomplete="off"></label>
+    <label class="tool-field">Perfil <select id="organize-profile">
+      <option>auto</option><option>inbox</option><option>media</option><option>workspace</option><option>project</option>
+    </select></label>
+    <label class="tool-check"><input type="checkbox" id="organize-clean"> Limpiar ruido de proyecto</label>
+    <label class="tool-check"><input type="checkbox" id="organize-smart"> Smart (LLM local $0)</label>
+    <button type="submit" id="organize-audit">Auditar (solo lectura)</button>
+    <button type="submit" id="organize-preview">Vista previa (solo lectura)</button>
+    <p id="organize-notice">En la CLI, usa <code>organize --interactive</code> para revisar y aplicar movimientos
+      y <code>organize --undo</code> para revertirlos.</p>
+  </form>
+    <p class="tool-status" id="organize-status" role="status"></p>
+    <div class="tool-result" id="organize-result" aria-live="polite"></div>
+  </div>
+</section>
+<section class="module-panel memory" id="module-memory" aria-label="Memoria" inert>
+  <div class="panel-card" id="memory">
+    <h2>Memoria y perfil <span id="memory-count"></span></h2>
+<p id="profile-status"></p>
+  <ul id="notes"></ul>
+  <form id="memory-form">
+    <input id="note" aria-label="Nueva nota" placeholder="Nueva nota" required maxlength="300" autocomplete="off">
+    <button type="submit">Guardar nota</button>
+    <button type="button" id="forget-all">Limpiar todas</button>
+  </form>
+  <p id="memory-status" role="status"></p>
+  </div>
+</section>
+<section class="module-panel" id="module-appearance" aria-label="Apariencia" inert>
+  <div class="panel-card" id="appearance-controls" aria-label="Controles del rostro"></div>
+</section>
+<section class="module-panel" id="module-settings" aria-label="Ajustes" inert>
+  <div class="panel-card">
+    <h2>Proveedor, modelo y privacidad</h2>
+    <div class="chat-controls">
+<label>Proveedor <select id="chat-provider">
+    <option value="local_llm">Ollama local ($0)</option>
+    <option value="gemini_cli">Gemini CLI</option>
+    <option value="chatgpt">ChatGPT</option>
+  </select></label>
+<label>Skill <select id="chat-skill"><option value="">Off</option></select></label>
+  <label>Voz <select id="chat-voice"><option>off</option><option>piper</option><option>v14</option></select></label>
+  <form id="model-form" class="chat-controls">
+    <label>Modelo <input id="chat-model" required maxlength="128" autocomplete="off" list="local-models"
+      placeholder="qwen2.5-coder:7b"></label>
+    <datalist id="local-models"><option value="qwen2.5-coder:7b"></option></datalist>
+    <button type="submit">Aplicar</button>
+  </form>
+    </div>
+    <p id="settings-privacy" class="badge"></p>
+  </div>
+  <div class="panel-card">
+    <h2>Tema visual</h2>
+    <label for="theme-select">Tema de la interfaz</label>
+    <select id="theme-select">
+      <option value="midnight">Midnight</option>
+      <option value="cyber">Cyber</option>
+      <option value="graphite">Graphite</option>
+      <option value="studio-light">Studio Light</option>
+    </select>
+  </div>
+</section>
+  </div>
+</div>
+
+<div class="avatar" id="workspace-companion" aria-label="Compañero">
+<header class="companion-header">
+  <h2>Compañero</h2>
+  <div class="badges" aria-label="Estado del avatar">
+    <span class="badge" id="live-state">idle</span><span class="badge" id="live-emotion">neutral</span>
+  </div>
+</header>
+__FACE_SCREEN__
+<div id="troko-controls">
+  <label>Vista <select id="troko-view" disabled>
+    __TROKO_OPTIONS__
+  </select></label>
+  <div id="troko-pomodoro" hidden>
+    <div class="troko-actions">
+      <button type="button" id="troko-start">Iniciar</button>
+      <button type="button" id="troko-pause">Pausar</button>
+      <button type="button" id="troko-reset">Reiniciar</button>
+    </div>
+    <form id="troko-configure" class="troko-form">
+      <label>Trabajo (min) <input id="troko-work" type="number" min="1" max="90" required></label>
+      <label>Descanso (min) <input id="troko-break" type="number" min="1" max="30" required></label>
+      <button type="submit">Aplicar</button>
+    </form>
+  </div>
+  <div id="troko-today" hidden>
+    <button type="button" id="troko-refresh">Actualizar</button>
+    <p class="troko-readable" id="troko-tasks"></p>
+  </div>
+  <div id="troko-habits" hidden>
+    <form id="troko-add-habit" class="troko-form">
+      <label>Nuevo hábito <input id="troko-habit-title" maxlength="__MAX_TITLE__" required></label>
+      <button type="submit">Añadir</button>
+    </form>
+    <ul id="troko-habit-list" aria-label="Hábitos"></ul>
+  </div>
+  <div id="troko-reminders" hidden>
+    <form id="troko-add-reminder" class="troko-form">
+      <label>Nuevo recordatorio <input id="troko-reminder-title" maxlength="__MAX_TITLE__" required></label>
+      <label>Hora opcional <input id="troko-reminder-time" type="time"></label>
+      <button type="submit">Añadir</button>
+    </form>
+    <ul id="troko-reminder-list" aria-label="Recordatorios"></ul>
+  </div>
+  <p id="troko-status" role="status"></p>
+</div>
+__FACE_CONTROLS__
+<button type="button" id="customize-face">Personalizar rostro</button>
+</div>
+</div>
+</main>
+<dialog id="command-palette" aria-labelledby="command-title">
+  <div class="palette-header">
+    <h2 id="command-title">Paleta de comandos</h2>
+    <button type="button" id="command-close" aria-label="Cerrar paleta">Cerrar</button>
+  </div>
+  <label for="command-search">Buscar módulo, tema o acción</label>
+  <input id="command-search" type="search" autocomplete="off" aria-controls="command-results"
+    placeholder="Buscar…" autofocus>
+  <div id="command-results" role="group" aria-label="Resultados"></div>
+  <p id="command-empty" role="status" hidden>Sin coincidencias.</p>
+  <p class="palette-hint">↑ ↓ Navegar · Enter Abrir · Esc Cerrar</p>
+</dialog>
+</body>
+</html>

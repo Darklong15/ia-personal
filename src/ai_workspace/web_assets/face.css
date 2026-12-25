@@ -1,0 +1,37 @@
+:root { color-scheme: dark; font: 15px system-ui, sans-serif; color: #e6fbff; }
+body { margin: 0; background: #101619; }
+main { max-width: 920px; margin: auto; padding: 28px 20px; }
+h1 { margin: 0 0 22px; font-size: 1.5rem; }
+h2 { margin: 0 0 9px; font-size: 1rem; }
+.layout { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 24px; }
+.screen { flex: 0 1 auto; max-width: 100%; margin: 0; }
+.viewport { max-width: min(480px, calc(100vw - 50px)); overflow: auto;
+  width: max-content; padding: 3px; background: #26383e; border: 1px solid #45616b;
+  border-radius: 8px; }
+canvas { display: block; width: 240px; height: 240px; background: #000000; }
+canvas.zoom { width: 480px; height: 480px; image-rendering: pixelated; }
+figcaption { margin-top: 10px; display: flex; justify-content: space-between;
+  align-items: center; gap: 14px; }
+aside { flex: 1 1 320px; min-width: 0; }
+section { margin-bottom: 18px; }
+.buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+button { color: inherit; background: #1a272d; border: 1px solid #43606b;
+  border-radius: 5px; padding: 5px 9px; cursor: pointer; font: inherit; }
+button[aria-pressed="true"] { background: #16464d; border-color: #38F2FF; }
+button:focus-visible, input:focus-visible { outline: 2px solid #38F2FF; }
+label.slider { display: grid; grid-template-columns: 1fr auto; gap: 4px; margin: 10px 0; }
+label.slider input { grid-column: 1 / -1; margin: 0; width: 100%; }
+input { accent-color: #38F2FF; }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+pre { margin: 0; overflow: auto; padding: 10px; background: #0a1013;
+  border: 1px solid #324851; border-radius: 5px; }
+select { color: inherit; background: #1a272d; border: 1px solid #43606b;
+  border-radius: 5px; padding: 4px 6px; font: inherit; min-width: 0; }
+.style-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 12px; margin: 10px 0; }
+.style-grid label { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.style-grid .wide { grid-column: 1 / -1; }
+.style-grid input[type="color"] { width: 32px; padding: 0; }
+#pack-note { color: #b9ccd3; }
+#style-status { color: #ffb295; }
+#status { min-height: 1.3em; margin: 8px 0; color: #ffb295; }

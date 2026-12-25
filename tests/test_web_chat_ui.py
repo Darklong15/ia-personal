@@ -136,19 +136,69 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             b"organize-smart", b"organize-audit", b"organize-preview", b"tool-result",
         ):
             self.assertIn(b'id="' + control + b'"', html)
-        self.assertIn(b"if (renderTroko()) return;", html)
+        self.assertIn(b"if (renderTroko()) return;", self.request("GET", "/assets/canvas.js")[2])
         self.assertIn(b"qwen2.5-coder:7b", html)
-        self.assertNotRegex(html, rb"https?://|<script\s+src=|innerHTML")
-        if node := shutil.which("node"):
-            script, = re.findall(rb"<script>(.*?)</script>", html, flags=re.S)
-            path = self.root / "chat.js"
-            path.write_bytes(script)
-            checked = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
-            self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertNotRegex(html, rb"https?://|<script>|<style>|innerHTML")
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertIn("style-src 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn("'unsafe-inline'", headers["Content-Security-Policy"])
+        self.assertEqual(re.findall(rb'<script defer src="([^"]+)">', html),
+                         [b"/assets/canvas.js", b"/assets/app.js"])
+        self.assertEqual(re.findall(rb'<link rel="stylesheet" href="([^"]+)">', html),
+                         [b"/assets/face.css", b"/assets/design-system.css"])
+
+    def test_strict_asset_allowlist_and_security_headers(self):
+        for name, content_type in (
+            ("app.js", "text/javascript; charset=utf-8"),
+            ("canvas.js", "text/javascript; charset=utf-8"),
+            ("face.css", "text/css; charset=utf-8"),
+            ("design-system.css", "text/css; charset=utf-8"),
+        ):
+            with self.subTest(name=name):
+                status, headers, body = self.request("GET", "/assets/" + name)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Content-Type"], content_type)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+                self.assertEqual(int(headers["Content-Length"]), len(body))
+                self.assertTrue(body.decode("utf-8").strip())
+                self.assertNotRegex(body, rb"(?i)\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|https?://|@import")
+        for path in (
+            "/assets/", "/assets/index.html", "/assets/face-screen.html",
+            "/assets/../app.js", "/assets/../web_chat_ui.py",
+            "/assets/%2e%2e/app.js", "/assets/%61pp.js", "/assets/app.js?x=1",
+            "/assets/sub/../app.js", "/assets/APP.js", "/assets/app.js/extra",
+            "/assets/..%5cweb_chat_ui.py", "/assets/unknown.js",
+        ):
+            with self.subTest(path=path):
+                status, _, body = self.request("GET", path)
+                self.assertIn(status, (400, 404))
+                self.assertEqual(json.loads(body), {"error": "invalid request"})
+        self.assertEqual(self.request("GET", "/assets/app.js", headers={"Host": "invalid"})[0], 400)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_javascript_assets_and_rendered_canvas_syntax(self):
+        from ai_workspace.face_simulator import render_face_page
+
+        asset_dir = Path(__file__).resolve().parents[1] / "src/ai_workspace/web_assets"
+        paths = sorted(asset_dir.glob("*.js"))
+        self.assertTrue(paths)
+        for asset in paths:
+            rendered = self.root / asset.name
+            rendered.write_bytes(self.request("GET", "/assets/" + asset.name)[2])
+            for path in (asset, rendered):
+                with self.subTest(path=path):
+                    checked = subprocess.run(["node", "--check", str(path)], capture_output=True, timeout=10)
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+        script, = re.findall(rb"<script>(.*?)</script>", render_face_page(), flags=re.S)
+        standalone = self.root / "standalone.js"
+        standalone.write_bytes(script)
+        checked = subprocess.run(["node", "--check", str(standalone)], capture_output=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
 
     @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
     def test_action_reaction_is_visual_only_and_yields_to_live_events(self):
-        html = self.request("GET", "/")[2].decode("utf-8")
+        html = self.request("GET", "/assets/app.js")[2].decode("utf-8")
         self.assertIn('reactToAction(choice === "confirm" ? "confirmed" : "cancelled")', html)
         self.assertIn('reactToAction("error")', html)
         script = html.split("function displayExpression(expression)", 1)[1].split(
@@ -249,19 +299,130 @@ nextTimer(); assert.deepEqual(displayed, work);
             for control in controls:
                 with self.subTest(zone=zone, control=control):
                     self.assertIn(zone, ids[control][2])
-        self.assertIn(b'$("appearance-controls").append($("style-title").closest("section"))', html)
+        js = self.request("GET", "/assets/app.js")[2]
+        css = self.request("GET", "/assets/design-system.css")[2]
+        self.assertIn(b'$("appearance-controls").append($("style-title").closest("section"))', js)
         for control in ("presets", "shape", "left_color", "eyewear", "headwear", "pack_id"):
             self.assertIn(control, ids)
-        for theme in (b"dark", b"minimal", b"cyberpunk"):
-            self.assertIn(b'<option value="' + theme + b'">', html)
-        for theme in (b"minimal", b"cyberpunk"):
-            self.assertIn(b'[data-theme="' + theme + b'"]', html)
-        self.assertIn(b"prefers-reduced-motion: reduce", html)
-        self.assertIn(b"opacity 160ms", html)
-        self.assertIn(b"localStorage.getItem(themeKey)", html)
-        self.assertIn(b"localStorage.setItem(themeKey,", html)
-        self.assertNotRegex(html, rb"(?i)<(?:link|iframe)\b|\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b")
-        self.assertNotRegex(html, rb"(?i)@import|url\s*\(\s*['\"]?https?:")
+        for theme, label in (
+            (b"midnight", b"Midnight"), (b"cyber", b"Cyber"),
+            (b"graphite", b"Graphite"), (b"studio-light", b"Studio Light"),
+        ):
+            self.assertIn(b'<option value="' + theme + b'">' + label + b'</option>', html)
+            self.assertIn(b'[data-theme="' + theme + b'"]', css)
+        for control in ("nav-toggle", "companion-toggle", "workspace-mode", "command-open",
+                        "command-palette", "command-search", "command-results", "command-close"):
+            self.assertIn(control, ids)
+        self.assertEqual(ids["nav-toggle"][1]["aria-controls"], "workspace-sidebar")
+        self.assertEqual(ids["companion-toggle"][1]["aria-controls"], "workspace-companion")
+        self.assertEqual(ids["command-palette"][0], "dialog")
+        self.assertEqual(ids["command-open"][1]["aria-keyshortcuts"], "Control+K")
+        for mode in (b"conversation", b"development", b"productivity"):
+            self.assertIn(b'<option value="' + mode + b'">', html)
+        self.assertIn(b"prefers-reduced-motion: reduce", css)
+        self.assertIn(b"opacity 160ms", css)
+        self.assertIn(b'localStorage.getItem(key)', js)
+        self.assertIn(b'localStorage.setItem(key, value)', js)
+        self.assertIn(b'dark: "midnight", minimal: "studio-light", cyberpunk: "cyber"', js)
+        self.assertNotRegex(html + js + css, rb"(?i)<iframe\b|\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b")
+        self.assertNotRegex(css, rb"(?i)@import|url\s*\(\s*['\"]?https?:")
+
+    def test_theme_tokens_meet_wcag_aa_contrast(self):
+        css = self.request("GET", "/assets/design-system.css")[2].decode("utf-8")
+
+        def luminance(color):
+            channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4
+                      for c in channels]
+            return sum(c * w for c, w in zip(linear, (.2126, .7152, .0722)))
+
+        def contrast(a, b):
+            low, high = sorted((luminance(a), luminance(b)))
+            return (high + .05) / (low + .05)
+
+        for theme in ("midnight", "cyber", "graphite", "studio-light"):
+            block = re.search(r'\[data-theme="' + theme + r'"\]\s*\{([^}]+)\}', css)[1]
+            colors = dict(re.findall(r"--([a-z-]+): (#[0-9a-fA-F]{6});", block))
+            for surface in ("bg", "surface", "raised", "field", "selected", "user"):
+                for foreground in ("text", "muted", "accent", "warning", "success", "danger"):
+                    with self.subTest(theme=theme, surface=surface, foreground=foreground):
+                        self.assertGreaterEqual(contrast(colors[foreground], colors[surface]), 4.5)
+                for foreground in ("edge", "focus"):
+                    with self.subTest(theme=theme, surface=surface, foreground=foreground):
+                        self.assertGreaterEqual(contrast(colors[foreground], colors[surface]), 3)
+            self.assertGreaterEqual(contrast(colors["accent"], colors["on-accent"]), 4.5)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_adaptive_controls_with_local_dom_harness(self):
+        js = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        fragment = js.split("const navButtons =", 1)[1].split("const toolPanels", 1)[0]
+        harness = """
+const assert = require("node:assert/strict");
+const nodes = new Map(), saved = new Map(), listeners = {}, views = [];
+function mock(id) {
+  return {id, dataset: {}, attributes: {}, hidden: false, inert: false, value: "", open: false,
+    children: [], options: [], scrollHeight: 100,
+    classList: {toggle(name, value) { this[name] = value; }},
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
+    contains(node) { return this.children.includes(node); },
+    focus() { document.activeElement = this; },
+    querySelector() { return {textContent: id}; },
+    replaceChildren(...children) { this.children = children; },
+    querySelectorAll() { return this.children; },
+    addEventListener(name, fn) { if (name === "close") this.onclose = fn; else this[name] = fn; },
+    showModal() { this.open = true; }, close() { this.open = false; },
+    click() { this.onclick?.(); }};
+}
+const $ = id => { if (!nodes.has(id)) nodes.set(id, mock(id)); return nodes.get(id); };
+const navs = ["conversation", "focus", "projects", "memory"].map(id => {
+  const button = mock(id); button.dataset.module = id; return button;
+});
+const document = {querySelectorAll: () => navs, activeElement: null,
+  documentElement: mock("root"), createElement: tag => mock(tag),
+  addEventListener(name, fn) { listeners[name] = fn; }};
+const window = {matchMedia: () => ({matches: false, addEventListener() {}})};
+const localStorage = {getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value)};
+let workspaceState = null;
+const requestTrokoView = view => views.push(view);
+const memoryAction = () => {};
+$("workspace-mode").options = [{value: "development", textContent: "Desarrollo"}];
+$("theme-select").options = [{value: "studio-light", textContent: "Studio Light"}];
+saved.set("ia-personal.visual-theme", "minimal");
+const navButtons =""" + fragment + """
+assert.equal(document.documentElement.dataset.theme, "studio-light");
+applyTheme("cyberpunk", true); assert.equal(saved.get(themeKey), "cyber");
+applyTheme("__proto__"); assert.equal(document.documentElement.dataset.theme, "midnight");
+$("nav-toggle").click(); assert.equal(sidebar.hidden, true); assert.equal(saved.get(navKey), "true");
+$("companion-toggle").click(); assert.equal(companion.hidden, true);
+selectWorkspaceMode("development");
+assert.equal(companion.hidden, false); assert.equal($("code-context").hidden, false);
+assert.equal($("code-context").open, true); assert.equal($("code-no-repo").hidden, false);
+assert.equal($("code-test-fields").hidden, true);
+workspaceState = {repo_revision: "test"}; syncCodeWorkspaceDisplay();
+assert.equal($("code-no-repo").hidden, true); assert.equal($("code-test-fields").hidden, false);
+selectWorkspaceMode("productivity");
+assert.equal($("module-focus").inert, false); assert.equal(views.at(-1), "today");
+assert.equal($("code-context").open, false);
+selectWorkspaceMode("conversation"); assert.equal(views.at(-1), "face");
+const key = {ctrlKey: true, key: "k", preventDefault() { this.prevented = true; }};
+listeners.keydown(key); assert.equal(key.prevented, true); assert.equal(palette.open, true);
+commandSearch.value = "desarrollo"; commandSearch.oninput();
+assert.equal(commandResults.children.length, 1);
+palette.keydown({key: "ArrowDown", preventDefault() {}});
+assert.equal(document.activeElement, commandResults.children[0]);
+document.activeElement.click(); assert.equal(palette.open, false);
+assert.equal(currentMode, "development");
+openPalette(); commandSearch.value = "Studio"; commandSearch.oninput();
+palette.keydown({key: "Enter", preventDefault() {}});
+assert.equal(document.documentElement.dataset.theme, "studio-light");
+openPalette(); commandSearch.value = "no match"; commandSearch.oninput();
+palette.keydown({key: "Escape", preventDefault() {}});
+assert.equal(palette.open, false);
+"""
+        checked = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                 capture_output=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stderr.decode("utf-8"))
 
     def test_chat_actions_confirm_cancel_and_replay_without_llm(self):
         self.chat.chat = Mock(side_effect=AssertionError("must not call LLM"))

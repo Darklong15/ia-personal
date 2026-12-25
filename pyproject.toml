@@ -34,3 +34,6 @@ package-dir = {"" = "src"}
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+ai_workspace = ["web_assets/*.html", "web_assets/*.css", "web_assets/*.js"]
