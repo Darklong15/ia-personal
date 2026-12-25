@@ -24,6 +24,48 @@ from ai_workspace.local_llm_execution import LocalLlmHttpResponse
 
 
 class CliTests(unittest.TestCase):
+    def test_face_pack_validation_json_exit_codes_and_privacy(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="private-pack-root-") as folder:
+            root = Path(folder)
+            for slug, data in (
+                ("legacy", {"schema_version": "1.0", "name": "Legacy",
+                            "sprites": {"neutral": "face.svg"}}),
+                ("layered", {"schema_version": "2.0", "name": "Layered",
+                             "layers": {"base": "face.svg", "lite_sprite": "face.svg"}}),
+            ):
+                pack = root / slug
+                pack.mkdir()
+                (pack / "face.svg").write_text("<svg/>", encoding="utf-8")
+                (pack / "pack.json").write_text(json.dumps(data), encoding="utf-8")
+            (root / "notes.txt").write_text("ignored", encoding="utf-8")
+
+            def validate(path):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    code = main(["face-packs", "validate", "--packs-dir", str(path)])
+                self.assertNotIn("private-pack-root-", output.getvalue())
+                return code, json.loads(output.getvalue())
+
+            before = {p.relative_to(root): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+            code, report = validate(root)
+            self.assertEqual(0, code)
+            self.assertTrue(report["valid"])
+            self.assertEqual(["layered", "legacy"], [p["pack_id"] for p in report["packs"]])
+            self.assertEqual(["2.0", "1.0"], [p["schema_version"] for p in report["packs"]])
+            self.assertEqual(before, {p.relative_to(root): p.read_bytes()
+                                      for p in root.rglob("*") if p.is_file()})
+            (root / "layered" / "face.svg").write_text("<svg><script/></svg>", encoding="utf-8")
+            (root / "invalid").mkdir()
+            (root / "invalid" / "pack.json").write_text("{", encoding="utf-8")
+            (root / "invalid directory").mkdir()
+            code, report = validate(root)
+            self.assertEqual(2, code)
+            self.assertFalse(report["valid"])
+            self.assertEqual(["legacy"], [p["pack_id"] for p in report["packs"]])
+            self.assertEqual({"unsafe_svg", "invalid_manifest", "invalid_pack_id"},
+                             {i["code"] for i in report["issues"]})
+            self.assertEqual(2, validate(root / "missing")[0])
+
     def test_voice_status_is_machine_readable_and_private(self) -> None:
         output = io.StringIO()
         with patch(

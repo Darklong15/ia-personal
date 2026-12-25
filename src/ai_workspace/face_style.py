@@ -35,7 +35,7 @@ PERFORMANCE_PROFILES = ("desktop", "embedded", "lite")
 LAYER_NAMES = frozenset({
     "base", "sclera", "iris", "iris_left", "iris_right", "eyelids",
     "eyelid_upper", "eyelid_lower", "brows", "highlights", "effects",
-    "speaking_mouth", "lite_sprite",
+    "mouth", "speaking_mouth", "status_indicator", "lite_sprite",
 })
 MOTION_LIMITS = MappingProxyType({
     "max_iris_shift_px": (14, 8),
@@ -63,6 +63,15 @@ STYLE_RANGES = MappingProxyType({
 
 class FaceStyleError(ValueError):
     """Invalid face style or local Character Pack data."""
+
+
+class _PackValidationError(FaceStyleError):
+    """A sanitized diagnostic shared by the registry and the offline validator."""
+
+    def __init__(self, code: str, message: str, filename: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+        self.filename = filename
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,12 +206,17 @@ def _unique_pack_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 
 def _regular_file(directory: Path, filename: str, limit: int) -> Path:
-    path = (directory / filename).resolve(strict=True)
+    try:
+        path = (directory / filename).resolve(strict=True)
+    except FileNotFoundError:
+        raise _PackValidationError("missing_file", "Referenced file is missing", filename) from None
     if not path.is_relative_to(directory) or path == directory:
-        raise FaceStyleError("pack file is outside its directory")
+        raise _PackValidationError("unsafe_path", "File resolves outside pack", filename)
     info = path.stat()
-    if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
-        raise FaceStyleError("pack file size or type is invalid")
+    if not stat.S_ISREG(info.st_mode):
+        raise _PackValidationError("invalid_file_type", "Expected a regular file", filename)
+    if not 0 < info.st_size <= limit:
+        raise _PackValidationError("file_size_invalid", "File is empty or exceeds size limit", filename)
     return path
 
 
@@ -249,10 +263,17 @@ def _overrides(data: object) -> Mapping[str, Mapping[str, str]]:
     for emotion, value in data.items():
         if type(value) is not dict or not value:
             raise FaceStyleError("invalid emotion override")
-        if set(value) == {"sprite"}:
-            override = _asset_map(value, {"sprite"})
-        elif set(value) == {"layers"}:
-            override = _layer_map(value["layers"])
+        if "sprite" in value:
+            override = _asset_map(value, {"sprite", "lite_sprite"})
+        elif "layers" in value:
+            if value.keys() - {"layers", "lite_sprite"}:
+                raise FaceStyleError("invalid emotion override fields")
+            layers = _layer_map(value["layers"])
+            extra = _asset_map({key: val for key, val in value.items() if key != "layers"},
+                               {"lite_sprite"})
+            if layers.keys() & extra.keys():
+                raise FaceStyleError("duplicate lite sprite override")
+            override = MappingProxyType(dict(layers) | dict(extra))
         else:
             override = _layer_map(value)
         if not override:
@@ -285,7 +306,7 @@ def _safe_svg(data: bytes) -> None:
     for node in root.iter():
         tag = node.tag.rsplit("}", 1)[-1].lower()
         if tag in {"script", "foreignobject", "iframe", "object", "embed",
-                   "animate", "animatetransform", "animatemotion", "set"}:
+                   "animate", "animatecolor", "animatetransform", "animatemotion", "set", "discard"}:
             raise FaceStyleError("active SVG content")
         values = list(node.attrib.values())
         for name, value in node.attrib.items():
@@ -297,22 +318,34 @@ def _safe_svg(data: bytes) -> None:
         if tag == "style":
             values.append(node.text or "")
         for value in values:
-            if "\\" in value or "@import" in value.lower():
+            # Strip CSS comments before inspecting static declarations/URLs.
+            value = re.sub(r"/\*.*?\*/", "", value, flags=re.S)
+            if "\\" in value or re.search(
+                r"@\s*(?:import|(?:-[a-z]+-)?keyframes)\b|\b(?:image-set|cross-fade)\s*\(",
+                value, re.I,
+            ):
                 raise FaceStyleError("external SVG reference")
             for match in re.finditer(r"url\s*\(\s*([^)]*)\)", value, re.I):
                 if not match[1].strip().strip("\"'").startswith("#"):
                     raise FaceStyleError("external SVG reference")
 
 
-def _validate_assets(directory: Path, filenames: frozenset[str], manifest_size: int) -> None:
+def _validate_assets(
+    directory: Path, filenames: frozenset[str], manifest_size: int, *, check_svg: bool = False,
+) -> None:
     total = manifest_size
-    for filename in filenames:
+    for filename in sorted(filenames):
         target = _regular_file(directory, filename, MAX_SPRITE_BYTES)
         if _sprite_suffix(filename) != _sprite_suffix(target.name):
-            raise FaceStyleError("invalid sprite file")
+            raise _PackValidationError("invalid_file_type", "Sprite extension mismatch", filename)
         total += target.stat().st_size
         if total > MAX_PACK_BYTES:
-            raise FaceStyleError("pack size exceeds limit")
+            raise _PackValidationError("pack_size_exceeded", "Pack exceeds total size limit")
+        if check_svg and _sprite_suffix(filename) == ".svg":
+            try:
+                _safe_svg(_read_limited(target, MAX_SPRITE_BYTES))
+            except (ValueError, ElementTree.ParseError):
+                raise _PackValidationError("unsafe_svg", "Invalid or unsafe SVG", filename) from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,10 +429,10 @@ class CharacterPackRegistry:
         root = self.packs_dir.resolve()
         directory = root / pack_id
         if directory.resolve(strict=True) != directory or not directory.is_dir():
-            raise FaceStyleError("invalid pack directory")
+            raise _PackValidationError("unsafe_path", "Pack directory is not a local directory")
         return directory
 
-    def _load(self, pack_id: str, directory: Path) -> CharacterPack:
+    def _load(self, pack_id: str, directory: Path, *, check_svg: bool = False) -> CharacterPack:
         path = _regular_file(directory, "pack.json", MAX_PACK_MANIFEST_BYTES)
         raw = _read_limited(path, MAX_PACK_MANIFEST_BYTES)
         data = json.loads(
@@ -435,7 +468,7 @@ class CharacterPackRegistry:
                 _overrides(data.get("emotion_overrides", {})),
                 _motion(data.get("motion", {})),
             )
-        _validate_assets(directory, pack.filenames, len(raw))
+        _validate_assets(directory, pack.filenames, len(raw), check_svg=check_svg)
         return pack
 
     def load(self, pack_id: str | None) -> CharacterPack | None:
@@ -452,6 +485,80 @@ class CharacterPackRegistry:
         except (OSError, ValueError):
             return ()
         return tuple(pack for pack_id in entries if (pack := self.load(pack_id)) is not None)
+
+    def validate(self) -> dict[str, object]:
+        """Inspect every candidate pack without writing files or revealing OS paths."""
+        packs: list[dict[str, object]] = []
+        issues: list[dict[str, object]] = []
+        warnings: list[dict[str, object]] = []
+
+        def issue(pack_id: str | None, code: str, message: str, **details: object) -> None:
+            issues.append({"pack_id": pack_id, "code": code, "message": message, **details})
+
+        try:
+            entries = sorted(self.packs_dir.iterdir())
+        except FileNotFoundError:
+            issue(None, "packs_directory_missing", "Packs directory does not exist")
+            entries = []
+        except (OSError, ValueError, RuntimeError):
+            issue(None, "packs_directory_unreadable", "Cannot read packs directory")
+            entries = []
+        for entry in entries:
+            pack_id = entry.name if _valid_pack_id(entry.name) else None
+            try:
+                # Ignore loose files, but do not silently ignore a linked directory.
+                if not (entry.is_dir() or entry.is_symlink()):
+                    continue
+                if pack_id is None:
+                    issue(None, "invalid_pack_id", "Directory name is not a valid pack ID")
+                    continue
+                directory = self._directory(pack_id)
+                pack = self._load(pack_id, directory, check_svg=True)
+            except _PackValidationError as error:
+                details = {"file": error.filename} if error.filename is not None else {}
+                issue(pack_id, error.code, str(error), **details)
+                continue
+            except FaceStyleError as error:
+                # Manifest parsing raises fixed, input-independent messages only.
+                issue(pack_id, "invalid_manifest", str(error), file="pack.json")
+                continue
+            except FileNotFoundError:
+                issue(pack_id, "missing_file", "Referenced file or directory is missing")
+                continue
+            except (ValueError, RecursionError):
+                issue(pack_id, "invalid_manifest", "Manifest is not valid UTF-8 JSON")
+                continue
+            except (OSError, RuntimeError):
+                issue(pack_id, "pack_unreadable", "Pack file or directory is unreadable")
+                continue
+            packs.append({
+                "pack_id": pack.pack_id, "schema_version": pack.schema_version,
+                "render_mode": pack.render_mode, "layer_count": len(pack.layers),
+                "override_count": len(pack.emotion_overrides),
+                "sprite_count": len(pack.sprites) + len(pack.speaking_sprites),
+            })
+            if pack.render_mode != "layered":
+                continue
+
+            def warn(code: str, message: str, **details: object) -> None:
+                warnings.append({"pack_id": pack.pack_id, "code": code, "message": message, **details})
+
+            if "lite_sprite" not in pack.layers:
+                warn("missing_lite_sprite", "Lite uses simplified layers without a base lite sprite")
+            for emotion, override in ((None, pack.layers), *pack.emotion_overrides.items()):
+                details = {"emotion": emotion} if emotion is not None else {}
+                if "sprite" in override:
+                    warn("flat_emotion_override", "Flat sprite freezes independently moving eye layers",
+                         **details)
+                if emotion is None or {"mouth", "speaking_mouth"} & override.keys():
+                    effective = dict(pack.layers) | dict(override)
+                    if "mouth" not in effective and "speaking_mouth" in effective:
+                        warn("missing_rest_mouth", "No resting mouth is declared (may be intentional)",
+                             **details)
+                    if effective.get("mouth") and effective["mouth"] == effective.get("speaking_mouth"):
+                        warn("duplicate_mouth_asset", "Resting and speaking mouth use the same asset",
+                             **details)
+        return {"valid": not issues, "packs": packs, "issues": issues, "warnings": warnings}
 
     def effective_style(self, style: FaceStyleConfig) -> FaceStyleConfig:
         if style.render_mode == "pack" and self.load(style.pack_id) is None:

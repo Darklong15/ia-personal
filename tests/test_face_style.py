@@ -301,6 +301,77 @@ class CharacterPackTests(unittest.TestCase):
         self.write_manifest()
         self.assertEqual(8.0, self.registry.load("robot_01").motion["max_iris_shift_px"])
 
+    def test_refined_layers_and_lite_override_formats(self):
+        self.install_layered()
+        self.data["layers"].update(mouth="rest.png", status_indicator="rest.png",
+                                   lite_sprite="rest.png")
+        self.data["emotion_overrides"].update({
+            "happy": {"layers": {"mouth": "rest.png"}, "lite_sprite": "faces/open mouth.svg"},
+            "alert": {"layers": {"status_indicator": "faces/open mouth.svg"}},
+            "surprised": {"sprite": "rest.png", "lite_sprite": "faces/open mouth.svg"},
+            "curious": {"lite_sprite": "faces/open mouth.svg"},
+        })
+        self.write_manifest()
+        pack = self.registry.load("robot_01")
+        self.assertIsNotNone(pack)
+        self.assertEqual("rest.png", pack.layers["mouth"])
+        self.assertEqual("rest.png", pack.layers["status_indicator"])
+        self.assertEqual("rest.png", pack.emotion_overrides["happy"]["mouth"])
+        url = "/api/packs/robot_01/sprites/faces/open%20mouth.svg"
+        overrides = pack.manifest_payload()["emotion_overrides"]
+        for emotion in ("happy", "surprised", "curious"):
+            self.assertEqual(url, overrides[emotion]["lite_sprite"])
+        self.assertEqual(url, overrides["alert"]["status_indicator"])
+        self.assertEqual("rest.png", pack.emotion_overrides["wink"]["eyelids"])
+        for override in (
+            {"layers": {"lite_sprite": "rest.png"}, "lite_sprite": "rest.png"},
+            {"sprite": "rest.png", "mouth": "rest.png"},
+            {"layers": {"mouth": "rest.png"}, "status_indicator": "rest.png"},
+            {"lite_sprite": "../rest.png"},
+            {"lite_sprite": "missing.svg"},
+        ):
+            with self.subTest(override=override):
+                self.data["emotion_overrides"]["happy"] = override
+                self.write_manifest()
+                self.assertIsNone(self.registry.load("robot_01"))
+
+    def test_pack_validation_diagnostics_and_creator_warnings(self):
+        self.install_layered()
+        self.data["layers"]["speaking_mouth"] = "rest.png"
+        self.data["emotion_overrides"]["sad"] = {"mouth": "rest.png"}
+        self.write_manifest()
+        report = self.registry.validate()
+        self.assertTrue(report["valid"])
+        self.assertEqual(1, len(report["packs"]))
+        self.assertEqual(len(self.data["layers"]), report["packs"][0]["layer_count"])
+        self.assertEqual(len(self.data["emotion_overrides"]), report["packs"][0]["override_count"])
+        self.assertEqual({"missing_lite_sprite", "missing_rest_mouth", "flat_emotion_override",
+                          "duplicate_mouth_asset"}, {warning["code"] for warning in report["warnings"]})
+        svg = self.pack_dir / "faces" / "open mouth.svg"
+        for body in ('<svg><script/></svg>', '<svg><image href="https://example.invalid/a.svg"/></svg>',
+                     '<svg><style>@keyframes blink {}</style></svg>', '<svg>'):
+            with self.subTest(body=body):
+                svg.write_text(body, encoding="utf-8")
+                report = self.registry.validate()
+                self.assertFalse(report["valid"])
+                self.assertEqual("unsafe_svg", report["issues"][0]["code"])
+                self.assertEqual("faces/open mouth.svg", report["issues"][0]["file"])
+                self.assertIsNone(self.registry.read_sprite("robot_01", "faces/open mouth.svg"))
+        svg.write_text("<svg/>", encoding="utf-8")
+        sprite = self.pack_dir / "rest.png"
+        sprite.write_bytes(b"x" * (MAX_SPRITE_BYTES + 1))
+        self.assertEqual("file_size_invalid", self.registry.validate()["issues"][0]["code"])
+        with patch("ai_workspace.face_style.MAX_PACK_BYTES", 1):
+            self.assertEqual("pack_size_exceeded", self.registry.validate()["issues"][0]["code"])
+        sprite.unlink()
+        self.assertEqual("missing_file", self.registry.validate()["issues"][0]["code"])
+        self.data["layers"]["base"] = "../private-value.png"
+        self.write_manifest()
+        report = self.registry.validate()
+        self.assertEqual("invalid_manifest", report["issues"][0]["code"])
+        self.assertNotIn("private-value", json.dumps(report))
+        self.assertNotIn(str(self.root), json.dumps(report))
+
     def test_layered_rejects_invalid_fields_missing_files_and_traversal(self):
         self.install_layered()
         valid = self.data

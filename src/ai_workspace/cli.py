@@ -110,7 +110,7 @@ from .face_simulator import (
     FaceSimulatorError,
     FaceSimulatorServer,
 )
-from .face_style import DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
+from .face_style import CharacterPackRegistry, DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
 from .launcher import DEFAULT_HOST, DEFAULT_PORT, LauncherError, open_app_window, prepare_launch_plan
 from .web_chat_ui import WebChatServer, WebChatSession
 from .workspace_manager import WorkspaceError, WorkspaceManager
@@ -564,6 +564,11 @@ def build_parser() -> argparse.ArgumentParser:
     face_simulate.add_argument("--dry-run", action="store_true")
     face_simulate.add_argument("--no-browser", action="store_true")
 
+    face_packs = subparsers.add_parser("face-packs", help="valida Character Packs locales")
+    face_pack_commands = face_packs.add_subparsers(dest="face_packs_command", required=True)
+    validate_packs = face_pack_commands.add_parser("validate", help="valida packs sin modificar archivos")
+    validate_packs.add_argument("--packs-dir", type=Path, default=DEFAULT_PACKS_DIR)
+
     chat_live = subparsers.add_parser(
         "chat-live",
         help="inicia una conversación local con memoria, voz y rostro opcionales",
@@ -703,6 +708,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_chat_ui(args)
     if args.command == "face-simulate":
         return _run_face_simulate(args)
+    if args.command == "face-packs":
+        result = CharacterPackRegistry(args.packs_dir).validate()
+        print(json.dumps(result, indent=2, sort_keys=True))
+        return 0 if result["valid"] else 2
     if args.command == "voice-status":
         return _run_voice_status(args)
     if args.command == "voice-expression":

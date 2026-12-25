@@ -21,13 +21,16 @@ profile in Apariencia in chat-ui or the style panel in face-simulate.
     "brows": "brows.svg",
     "highlights": "highlights.png",
     "effects": "effects.svg",
+    "status_indicator": "status.svg",
+    "mouth": "rest-mouth.png",
     "speaking_mouth": "mouth.png",
     "lite_sprite": "lite.png"
   },
   "emotion_overrides": {
-    "happy": {"sprite": "happy.png"},
+    "happy": {"layers": {"mouth": "happy-mouth.svg"}, "lite_sprite": "happy-lite.png"},
     "wink": {"layers": {"eyelids": "wink.svg"}},
-    "sleepy": {"brows": "sleepy-brows.svg"}
+    "sleepy": {"brows": "sleepy-brows.svg"},
+    "alert": {"layers": {"status_indicator": "alert.svg"}}
   },
   "motion": {
     "max_iris_shift_px": 8,
@@ -44,6 +47,11 @@ eyelid_lower. Overrides use the existing 15 emotions and can replace individual
 layers or use a single full sprite. An omitted emotion uses the base layers.
 When a split eyelid group replaces the combined group, supply both pieces if
 needed. A per-eye iris override can use the shared iris for the other eye.
+Overrides can also declare a top-level `lite_sprite` by itself or alongside
+`layers` or a full `sprite`. The legacy flat layer-map form remains supported.
+In lite mode a loaded emotional lite sprite takes precedence over the base
+lite sprite; without either, essential layers are drawn instead of a full
+emotion sprite.
 
 Use transparent, aligned 240 × 240 PNG or SVG artboards. Keep eye artwork
 within its own half of the canvas (x=0–119, x=120–239) centered near y=120;
@@ -54,10 +62,25 @@ lite background depend on transparency. The base should contain the ocular
 silhouette; eyebrows, highlights and decorations belong on separate layers.
 Full sprites and lite sprites are static illustration alternatives rather
 than independently movable layers.
+Use layer overrides to preserve moving irises, blinking and PAD-driven brows.
+Bake neither `mouth` nor `status_indicator` into flat or lite sprites if
+separate layers are declared. The renderer draws `mouth` at rest or, when
+speaking and a `speaking_mouth` is declared, replaces it with the speaking
+layer. If no speaking layer is declared, the resting mouth remains visible.
+The speaking motion is a visual approximation, not audio-driven lip sync.
+`status_indicator` is a lightweight semantic overlay available in every
+profile, including with flat and lite sprites. Declare it in an emotion
+override (e.g. alert) for an emotion-dependent signal; a base indicator
+is always drawn. `effects` remains decorative and desktop-only.
 
 Motion defaults are 8 px iris movement (maximum 14), 6 px brow movement
 (maximum 12), 10 degrees brow rotation (maximum 18); all values may be zero.
 The renderer interpolates PAD and crossfades ready emotion overrides.
+Layered eyes respond to listening, thinking and error states, as well as
+surprise and curiosity. The iris shift remains within the configured radial
+limit and each brow's translation and rotation are bounded independently.
+Surprise scales the iris artwork (including a pupil baked into it); curiosity
+adds asymmetry. Lite and reduced motion disable incidental gaze and breathing.
 An unavailable optional image is skipped; a missing base image falls back to
 the procedural renderer. Missing declared files at manifest validation make
 the pack unavailable. Refresh packs after modifying the files.
@@ -78,6 +101,27 @@ The profile is independent of preset and the expression contract. Reduced
 motion disables continuous incidental animation and caps rendering at 15 FPS;
 hidden tabs stop drawing. FPS limits are browser cadence targets, not measured
 hardware timing or power consumption.
+
+## Validate local packs
+
+Run from the workspace root (or choose a different local directory):
+
+```powershell
+python -m ai_workspace.cli face-packs validate
+python -m ai_workspace.cli face-packs validate --packs-dir .ai-workspace/face/packs
+```
+
+This read-only, offline command checks both v1.0 and v2.0 pack directories,
+including all declared assets, size limits, and SVG safety. It ignores loose
+files. JSON output contains `valid`, `packs` (IDs, schema, render mode and
+layer/override/sprite counts), `issues` (a blocking diagnostic per invalid
+candidate with a code and, when available, the validated relative filename),
+and non-blocking `warnings` for flat emotion sprites, missing lite/resting
+mouth sprites and duplicate mouth assets. Invalid directory names are not
+echoed. No absolute paths or raw exceptions are reported. Exit code 0 means
+valid (warnings allowed); 2 means validation failed, including a missing or
+unreadable root. PNG file existence, extension and size are checked rather
+than decoding entire images. The command never edits or repairs a pack.
 
 Only listed relative PNG/SVG assets within the pack are served. The manifest
 is limited to 16 KiB, each asset to 512 KiB, and all distinct referenced assets
