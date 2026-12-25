@@ -128,6 +128,7 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             b"chat-workspace", b"workspace-form", b"workspace-reindex", b"chat-provider",
             b"code-context", b"code-files", b"code-git", b"code-attachments", b"repo-form",
             b"code-test-runner", b"code-test-run", b"code-test-send", b"code-test-output",
+            b"code-patch-review", b"code-patch-undo", b"code-patch-tests",
             b"troko-view", b"troko-configure", b"troko-today", b"troko-add-habit",
             b"troko-add-reminder", b"tool-brief", b"tool-rescue", b"tool-organize",
             b"brief-scope", b"brief-smart", b"rescue-blocker", b"rescue-minutes", b"rescue-smart",
@@ -979,6 +980,65 @@ class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
         cleared = self.api("POST", "/api/workspaces/repo", {"name": "codigo", "repo_path": None})
         self.assertIsNone(cleared["repo_revision"])
         self.api("GET", "/api/code-context", status=400)
+
+    def test_governed_code_patch_http(self):
+        repo = self.root / "patch-repo"
+        repo.mkdir()
+        target = repo / "example.py"
+        target.write_bytes(b"original\n")
+        self.api("POST", "/api/workspaces", {
+            "name": "patches", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        self._select("patches")
+        body = {"edits": [{"path": "example.py", "new_content": "updated\n"}]}
+        origin = {"Origin": self.server.url}
+
+        def post(action, data, status=200, headers=origin):
+            actual, _, raw = self.request("POST", "/api/code-patches/" + action, data, headers=headers)
+            self.assertEqual(actual, status, raw)
+            return json.loads(raw) if actual == 200 else None
+
+        post("propose", body, 400, {})
+        post("propose", body, 400, {"Origin": "https://foreign.example"})
+        proposal = post("propose", body)
+        self.assertIn("+updated", proposal["diff"])
+        self.assertEqual(target.read_bytes(), b"original\n")
+        key = {"patch_id": proposal["patch_id"]}
+        post("apply", key, 400, {})
+        self.assertTrue(post("apply", key)["undo_available"])
+        self.assertEqual(target.read_bytes(), b"updated\n")
+        post("apply", key, 400)
+        self.assertTrue(post("undo", key)["reverted"])
+        self.assertEqual(target.read_bytes(), b"original\n")
+        post("undo", key, 400)
+        key = {"patch_id": post("propose", body)["patch_id"]}
+        self.assertTrue(post("cancel", key)["cancelled"])
+        post("apply", key, 400)
+        key = {"patch_id": post("propose", body)["patch_id"]}
+        self._select(None)
+        self._select("patches")
+        post("apply", key, 400)
+        key = {"patch_id": post("propose", body)["patch_id"]}
+        self._provider("gemini_cli")
+        post("apply", key, 400)
+        self.assertEqual(target.read_bytes(), b"original\n")
+        self._provider("local_llm")
+        fence = chr(96) * 3
+        body["title"] = "Review fixture"
+        reply = fence + "json\n" + json.dumps({"code_patch": body}) + "\n" + fence
+        self.ollama.chat_response = (200, {"choices": [{"message": {"content": json.dumps({
+            "emotion": "neutral", "reply": reply,
+        })}}]})
+        turn = self._turn("patches", "local_llm")
+        self.assertIn("pending_patch", turn)
+        self.assertIn("+updated", turn["pending_patch"]["diff"])
+        self.assertEqual(target.read_bytes(), b"original\n")
+        post("cancel", {"patch_id": turn["pending_patch"]["patch_id"]})
+        if self.audit.exists():
+            audit = self.audit.read_text(encoding="utf-8")
+            self.assertNotIn("updated", audit)
+            self.assertNotIn(str(repo), audit)
 
     def test_code_test_http_explicit_scope_and_no_audit_output(self):
         self.assertEqual(self.api("GET", "/api/code-tests/runners")["runners"], [])
