@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 import json
 from pathlib import Path
+import socket
 import tempfile
 import threading
 import time
@@ -595,6 +596,46 @@ class ChatGptExecutionTests(unittest.TestCase):
                 cancel_event=threading.Event(),
             )
         self.assertTrue(raised.exception.output_limited)
+
+    def test_cancel_shuts_down_socket_even_after_http_response_detaches_it(self) -> None:
+        reading, stopped, cancel = threading.Event(), threading.Event(), threading.Event()
+        shutdown_calls = []
+
+        class Upstream:
+            def shutdown(self, how):
+                shutdown_calls.append(how)
+                stopped.set()
+
+        class BlockingResponse(FakeHttpResponse):
+            def read(self, size):
+                reading.set()
+                if not stopped.wait(2):
+                    raise AssertionError("socket was not shut down")
+                raise OSError("socket closed")
+
+        class DetachedConnection(FakeHttpsConnection):
+            def __init__(self, host, port, *, timeout):
+                super().__init__(host, port, timeout=timeout, response=BlockingResponse(200, b""))
+                self.sock = Upstream()
+
+            def getresponse(self):
+                self.sock = None
+                return self.response
+
+        def stop():
+            if reading.wait(1):
+                cancel.set()
+
+        controller = threading.Thread(target=stop, daemon=True)
+        controller.start()
+        with self.assertRaises(ChatGptTransportError) as cancelled:
+            HttpsChatGptTransport(DetachedConnection).send(
+                ChatGptHttpRequest("https://api.openai.com/v1/responses", {}, b"{}"),
+                timeout_seconds=2, max_response_bytes=100, cancel_event=cancel,
+            )
+        controller.join(1)
+        self.assertTrue(cancelled.exception.cancelled)
+        self.assertEqual(shutdown_calls, [socket.SHUT_RDWR])
 
     def test_standard_transport_cancels_active_connection_and_enforces_deadline(self) -> None:
         def blocking_factory(

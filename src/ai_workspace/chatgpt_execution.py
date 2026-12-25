@@ -295,13 +295,40 @@ class HttpsChatGptTransport:
             parsed.hostname, port, timeout=timeout_seconds
         )
         completed = threading.Event()
+        abandoned = threading.Event()
         result: dict[str, Any] = {}
+        upstream = None
+
+        def interrupt() -> None:
+            abandoned.set()
+            active_socket = upstream or getattr(connection, "sock", None)
+            if active_socket is not None:
+                try:
+                    active_socket.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            else:
+                # Injected transports without a socket retain the close contract.
+                # A real connection still establishing TLS is closed by its worker.
+                if not isinstance(connection, HTTPSConnection):
+                    connection.close()
 
         def send_blocking() -> None:
+            nonlocal upstream
+            response = None
             try:
+                if isinstance(connection, HTTPSConnection):
+                    connection.connect()
+                    connection.auto_open = 0
+                upstream = getattr(connection, "sock", None)
+                if abandoned.is_set() or cancel_event.is_set():
+                    return
                 connection.request(
                     "POST", path, body=request.body, headers=dict(request.headers)
                 )
+                upstream = getattr(connection, "sock", None) or upstream
+                if abandoned.is_set() or cancel_event.is_set():
+                    return
                 response = connection.getresponse()
                 body = _read_bounded(response, max_response_bytes)
                 result["response"] = ChatGptHttpResponse(
@@ -322,35 +349,39 @@ class HttpsChatGptTransport:
                 )
                 result["cause"] = error
             finally:
-                connection.close()
-                completed.set()
+                try:
+                    if response is not None and hasattr(response, "close"):
+                        response.close()
+                    connection.close()
+                finally:
+                    completed.set()
 
         worker = threading.Thread(target=send_blocking, daemon=True)
         worker.start()
         deadline = time.monotonic() + timeout_seconds
         while not completed.wait(0.01):
             if cancel_event.is_set():
-                connection.close()
+                interrupt()
                 completed.wait(0.25)
                 raise ChatGptTransportError(
                     "chatgpt_cancelled", retryable=False, cancelled=True
                 )
             if time.monotonic() >= deadline:
-                connection.close()
+                interrupt()
                 completed.wait(0.25)
                 raise ChatGptTransportError(
                     "chatgpt_timeout", retryable=True, timed_out=True
                 )
+        if cancel_event.is_set():
+            raise ChatGptTransportError(
+                "chatgpt_cancelled", retryable=False, cancelled=True
+            )
         error = result.get("error")
         if isinstance(error, ChatGptTransportError):
             raise error
         response = result.get("response")
         if not isinstance(response, ChatGptHttpResponse):
             raise ChatGptTransportError("chatgpt_network_error", retryable=True)
-        if cancel_event.is_set():
-            raise ChatGptTransportError(
-                "chatgpt_cancelled", retryable=False, cancelled=True
-            )
         return response
 
 
