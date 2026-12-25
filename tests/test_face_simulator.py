@@ -329,6 +329,89 @@ assert(drawNames().includes(url("happy")) && drawNames().includes(url("base")));
 operations = [];
 assert(drawPack(500, 1, [0, 0], 16, 0));
 assert.deepEqual(drawNames(), [url("happy"), url("speaking_mouth")]);
+
+// D3.1: independent mouths and lightweight status overlays on every visual branch.
+Object.assign(packManifest.layers, {mouth: url("mouth"), status_indicator: url("status"),
+  lite_sprite: url("lite_sprite")});
+packManifest.emotion_overrides.alert = {status_indicator: url("alert"),
+  lite_sprite: url("alert_lite"), brows: url("alert_brows")};
+packManifest.emotion_overrides.happy.lite_sprite = url("happy_lite");
+currentVariants = {neutral: 1};
+for (const name of ["desktop", "embedded", "lite"]) {
+  style.performance_profile = name;
+  for (const speaking of [false, true]) {
+    contract = {...contract, speaking};
+    operations = [];
+    assert(drawPack(520, 1, [0, 0], 16, 0));
+    assert(drawNames().includes(url("status")));
+    assert(drawNames().includes(url(speaking ? "speaking_mouth" : "mouth")));
+    assert(!drawNames().includes(url(speaking ? "mouth" : "speaking_mouth")));
+    assert.equal(drawNames().includes(url("effects")), name === "desktop");
+  }
+}
+style.performance_profile = "lite";
+currentVariants = {alert: 1};
+drawPack(550, 1, [0, 0], 16, 0);
+operations = [];
+assert(drawPack(750, 1, [0, 0], 16, 0));
+assert.deepEqual(drawNames(), [url("alert_lite"), url("speaking_mouth"), url("alert")]);
+style.performance_profile = "embedded";
+operations = [];
+assert(drawPack(760, 1, [0, .8], 16, 0));
+assert(drawNames().includes(url("alert")) && drawNames().includes(url("alert_brows")));
+assert(drawNames().includes(url("iris_left")));
+assert(!drawNames().includes(url("effects")));
+assert(operations.some(op => op[1] === "rotate" && op[2] !== 0));
+assert(operations.some(op => op[1] === "scale" && op[3] < .5));
+
+// Flat override with a lite variant, missing variants, and essential-layer fallback.
+style.performance_profile = "lite";
+currentVariants = {happy: 1};
+loadedSprite(url("happy")).complete = false;
+operations = [];
+assert(drawPack(770, 1, [0, 0], 16, 0));
+assert.deepEqual(drawNames(), [url("happy_lite"), url("speaking_mouth"), url("status")]);
+packManifest.images.get(url("happy")).complete = true;
+loadedSprite(url("happy_lite")).naturalWidth = 0;
+operations = [];
+assert(drawPack(780, 1, [0, 0], 16, 0));
+assert(drawNames().includes(url("lite_sprite")) && !drawNames().includes(url("happy")));
+delete packManifest.layers.lite_sprite;
+operations = [];
+assert(drawPack(790, 1, [0, 0], 16, 0));
+assert(drawNames().includes(url("base")) && !drawNames().includes(url("happy")));
+delete packManifest.layers.speaking_mouth;
+operations = [];
+assert(drawPack(800, 1, [0, 0], 16, 0));
+assert(drawNames().includes(url("mouth")));
+packManifest.layers.speaking_mouth = url("speaking_mouth");
+
+// PAD and state cues work with layered overrides and respect configured bounds.
+style.performance_profile = "embedded";
+currentPad = [0, 0, 0]; currentEmotions = {};
+const idleMotion = layerMotion(0, [0, 0], 100, 0, {idle: 1});
+const attentive = layerMotion(0, [0, 0], 100, 0, {listening: 1});
+const reflective = layerMotion(0, [0, 0], 100, 0, {thinking: 1});
+const worried = layerMotion(0, [0, 0], 100, 0, {error: 1});
+assert(attentive.open[0] > idleMotion.open[0]);
+assert(reflective.dx > idleMotion.dx && reflective.dy < idleMotion.dy);
+assert(worried.browAngles[0] < idleMotion.browAngles[0]);
+currentEmotions = {surprised: 1};
+const surprise = layerMotion(0, [0, 0], 100, 0, {});
+assert(surprise.open[0] > idleMotion.open[0] && surprise.scale < idleMotion.scale);
+currentEmotions = {curious: 1};
+const curiosity = layerMotion(0, [0, 0], 100, 0, {});
+assert.notEqual(curiosity.browOffsets[0], curiosity.browOffsets[1]);
+assert.notEqual(curiosity.open[0], curiosity.open[1]);
+currentPad = [1, 1, -1];
+const bounded = layerMotion(2, [0, 0], 100, 0, {error: 1, thinking: 1});
+assert(Math.hypot(bounded.dx, bounded.dy) <= 14.00001);
+assert(bounded.browOffsets.every(value => Math.abs(value) <= 12));
+assert(bounded.browAngles.every(value => Math.abs(value) <= Math.PI / 10));
+style.performance_profile = "lite";
+assert.deepEqual(layerMotion(1, [0, 0], 100, 0, {thinking: 1}),
+  layerMotion(2, [0, 0], 100, 0, {thinking: 1}));
+style.performance_profile = "desktop";
 media.matches = true;
 const staticMotion = layerMotion(1, [0, 0], 100, 0);
 assert.equal(staticMotion.dx, 0);
@@ -487,6 +570,35 @@ assert(operations.some(op => op[0] === "main" && op[1] === "fill"));
         self.assertEqual(404, self.request("GET", "/api/packs/robot/sprites/unlisted.png")[0])
         (directory / "face.png").unlink()
         self.assertEqual("eyes", json.loads(self.request("GET", STYLE_PATH)[2])["style"]["render_mode"])
+
+    def test_refined_pack_manifest_and_semantic_assets_are_served(self) -> None:
+        directory = install_pack(self.packs_dir)
+        for filename in ("mouth.svg", "status.svg", "alert.svg", "happy-lite.svg"):
+            (directory / filename).write_bytes(SVG)
+        (directory / "pack.json").write_text(json.dumps({
+            "schema_version": "2.0", "name": "Refined",
+            "layers": {"base": "face.png", "mouth": "mouth.svg",
+                       "speaking_mouth": "speaking/open mouth.svg", "status_indicator": "status.svg"},
+            "emotion_overrides": {
+                "alert": {"layers": {"status_indicator": "alert.svg"}},
+                "happy": {"lite_sprite": "happy-lite.svg"},
+            },
+        }), encoding="utf-8")
+        status, _, raw = self.post_style({"render_mode": "pack", "pack_id": "robot",
+                                         "performance_profile": "lite"})
+        self.assertEqual(200, status)
+        pack, = json.loads(raw)["packs"]
+        manifest = json.loads(self.request("GET", "/api/packs/robot")[2])
+        self.assertEqual(pack["layers"], manifest["layers"])
+        self.assertEqual(pack["emotion_overrides"], manifest["emotion_overrides"])
+        for url in (manifest["layers"]["mouth"], manifest["layers"]["speaking_mouth"],
+                    manifest["layers"]["status_indicator"],
+                    manifest["emotion_overrides"]["alert"]["status_indicator"],
+                    manifest["emotion_overrides"]["happy"]["lite_sprite"]):
+            self.assertEqual(SVG, self.request("GET", url)[2])
+        (directory / "alert.svg").write_text("<svg><script/></svg>", encoding="utf-8")
+        self.assertEqual(404, self.request("GET", manifest["emotion_overrides"]["alert"]
+                                          ["status_indicator"])[0])
 
     def test_pack_metadata_selection_and_degradation(self) -> None:
         status, _, body = self.post_style({"render_mode": "pack", "pack_id": "missing"})

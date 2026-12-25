@@ -993,7 +993,10 @@ global.fetch = async () => {
         )
         (directory / "pack.json").write_text(json.dumps({
             "name": "Layered", "schema_version": "2.0",
-            "layers": {"base": "base.svg", "lite_sprite": "base.svg"},
+            "layers": {"base": "base.svg", "lite_sprite": "base.svg", "mouth": "base.svg",
+                       "speaking_mouth": "base.svg", "status_indicator": "base.svg"},
+            "emotion_overrides": {"happy": {"lite_sprite": "base.svg"},
+                                  "alert": {"layers": {"status_indicator": "base.svg"}}},
         }), encoding="utf-8")
         self.assertIn(b'id="performance_profile"', self.request("GET", "/")[2])
         data = self.api("POST", "/api/style", {
@@ -1003,7 +1006,14 @@ global.fetch = async () => {
         self.assertEqual(data["style"], self.api("GET", "/api/state")["style"])
         pack, = data["packs"]
         self.assertEqual("layered", pack["render_mode"])
-        self.assertEqual(pack["layers"], self.api("GET", "/api/packs/layered")["layers"])
+        manifest = self.api("GET", "/api/packs/layered")
+        self.assertEqual(pack["layers"], manifest["layers"])
+        self.assertEqual(pack["emotion_overrides"], manifest["emotion_overrides"])
+        self.assertEqual(pack["layers"]["base"], manifest["emotion_overrides"]["happy"]["lite_sprite"])
+        self.assertEqual(pack["layers"]["status_indicator"],
+                         manifest["emotion_overrides"]["alert"]["status_indicator"])
+        self.assertEqual({"base", "lite_sprite", "mouth", "speaking_mouth", "status_indicator"},
+                         set(manifest["layers"]))
         status, headers, _ = self.request("GET", pack["layers"]["base"])
         self.assertEqual(200, status)
         self.assertEqual("nosniff", headers["X-Content-Type-Options"])

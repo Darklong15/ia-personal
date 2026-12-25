@@ -451,26 +451,40 @@ function layerImage(context, image) {
   if (image) context.drawImage(image, 0, 0, 240, 240);
 }
 
-function layerMotion(t, blink, dt, inactive) {
+function layerMotion(t, blink, dt, inactive, state = {[contract.operational_state]: 1}) {
   const [pleasure, arousal, dominance] = currentPad;
   const {max_iris_shift_px: iris, max_brow_shift_px: brow, max_brow_tilt_deg: tilt} =
     packManifest.motion;
   const dynamic = !reducedMotion.matches && profile() !== "lite";
+  const thinking = state.thinking || 0;
+  const listening = state.listening || 0;
+  const error = state.error || 0;
+  const surprised = emotionWeight("surprised");
+  const curious = emotionWeight("curious");
   advancePointer(dt);
   const micro = dynamic ? .10 * Math.sin(t * 1.7) + .06 * Math.sin(t * 8.3) : 0;
   const limit = (value, max) => Math.max(-max, Math.min(max, value));
-  const horizontal = pointer.x + micro;
-  const vertical = pointer.y + (dynamic ? .06 * Math.sin(t * 3.1) : 0);
+  // Operational gaze is a bounded offset, not a second pointer or endless oscillation.
+  const horizontal = pointer.x + micro + (dynamic ? .32 * thinking : 0);
+  const vertical = pointer.y + (dynamic ? .06 * Math.sin(t * 3.1) - .22 * thinking : 0);
   const magnitude = Math.max(1, Math.hypot(horizontal, vertical));
   const dx = iris * horizontal / magnitude;
   const dy = iris * vertical / magnitude;
   const breathing = dynamic && profile() === "desktop" ? .025 * Math.sin(t * 2.2) : 0;
+  const browY = limit(brow * (.50 * dominance - .35 * arousal - .15 * pleasure
+    - .30 * surprised - .16 * listening - .23 * error), brow);
+  const browTilt = limit(tilt * (.65 * dominance - .25 * pleasure - .35 * error), tilt);
+  const browOffsets = [-.28, .21].map(offset => limit(browY + brow * offset * curious, brow));
+  const browAngles = [1, -1].map(sign =>
+    limit(sign * browTilt + tilt * .22 * curious, tilt) * Math.PI / 180);
   return {
-    dx, dy, scale: 1 + .08 * arousal,
-    browY: limit(brow * (.50 * dominance - .35 * arousal - .15 * pleasure), brow),
-    browTilt: limit(tilt * (.65 * dominance - .25 * pleasure), tilt) * Math.PI / 180,
-    open: blink.map(value => Math.max(.035, Math.min(1.18,
-      (1 - value) * (1 - inactive) * (1 + .22 * arousal + .09 * pleasure + breathing))))
+    // Packs may bake iris and pupil into one asset; scale both together.
+    dx, dy, scale: 1 + .08 * arousal - .24 * surprised,
+    browY, browTilt: browTilt * Math.PI / 180, browOffsets, browAngles,
+    open: blink.map((value, side) => Math.max(.035, Math.min(1.35,
+      (1 - value) * (1 - inactive) * (1 + .22 * arousal + .09 * pleasure + breathing
+        + .26 * surprised + .12 * listening - .15 * thinking - .12 * error
+        + (side === 0 ? .08 : -.12) * curious))))
   };
 }
 
@@ -509,8 +523,9 @@ function variantLayers(override) {
   return {...layers, ...ready};
 }
 
-function drawLayerMouth(context, image, t) {
-  if (contract.speaking && image) {
+function drawLayerMouth(context, image, t, speaking) {
+  if (!image) return;
+  if (speaking) {
     const opening = reducedMotion.matches || profile() === "lite"
       ? 1 : .86 + .14 * Math.abs(Math.sin(t * 14));
     context.save();
@@ -519,7 +534,7 @@ function drawLayerMouth(context, image, t) {
     context.translate(-120, -192);
     layerImage(context, image);
     context.restore();
-  }
+  } else layerImage(context, image);
 }
 
 function drawLayerVariant(context, override, motion, t) {
@@ -528,15 +543,22 @@ function drawLayerVariant(context, override, motion, t) {
     .map(([name, url]) => [name, loadedSprite(url)]));
   const primary = layers.base ? assets.base : assets.sclera;
   if (!primary) return false;
+  const speaking = Boolean(contract.speaking && layers.speaking_mouth);
+  const drawSemanticLayers = () => {
+    drawLayerMouth(context, speaking ? assets.speaking_mouth : assets.mouth, t, speaking);
+    // Semantic signals are not decorative effects and survive every profile.
+    layerImage(context, assets.status_indicator);
+  };
   if (profile() === "lite" && assets.lite_sprite) {
     layerImage(context, assets.lite_sprite);
-    drawLayerMouth(context, assets.speaking_mouth, t);
+    drawSemanticLayers();
     return true;
   }
-  const flat = override && loadedSprite(override.sprite);
+  // Without a lite sprite use essential layers, never a heavy full override.
+  const flat = profile() !== "lite" && override && loadedSprite(override.sprite);
   if (flat) {
     layerImage(context, flat);
-    drawLayerMouth(context, assets.speaking_mouth, t);
+    drawSemanticLayers();
     return true;
   }
   if (!irisSurface) irisSurface = surface();
@@ -575,18 +597,23 @@ function drawLayerVariant(context, override, motion, t) {
     const x = side === 0 ? 60 : 180;
     context.save();
     clipHalf(context, side);
-    moveLayer(context, assets.brows, x, 78, 0, motion.browY, 1,
-      (side === 0 ? 1 : -1) * motion.browTilt);
+    moveLayer(context, assets.brows, x, 78, 0, motion.browOffsets[side], 1,
+      motion.browAngles[side]);
     context.restore();
   }
   if (profile() === "desktop") layerImage(context, assets.effects);
-  drawLayerMouth(context, assets.speaking_mouth, t);
+  drawSemanticLayers();
   return true;
 }
 
 function overrideProgress(emotion, override, now) {
   // Wait for preloaded assets to settle (including failures), then blend in.
-  if (!Object.values(override).every(url => {
+  // Assets invisible in this profile must not delay a visible expression.
+  const visible = Object.entries(override).filter(([name]) => {
+    if (profile() === "lite") return !["sprite", "effects", "highlights"].includes(name);
+    return name !== "lite_sprite" && (profile() === "desktop" || name !== "effects");
+  });
+  if (!visible.every(([, url]) => {
     loadedSprite(url);
     return packManifest.images.get(url)?.complete;
   })) return 0;
@@ -595,10 +622,10 @@ function overrideProgress(emotion, override, now) {
   return ease((now - packManifest.readySince.get(emotion)) / 160);
 }
 
-function drawLayeredPack(now, t, blink, dt, inactive) {
+function drawLayeredPack(now, t, blink, dt, inactive, state) {
   const base = packManifest.layers;
   if (!loadedSprite(base.base || base.sclera)) return false;
-  const motion = layerMotion(t, blink, dt, inactive);
+  const motion = layerMotion(t, blink, dt, inactive, state);
   const overrides = packManifest.emotion_overrides || {};
   const variants = [];
   let baseWeight = 1;
@@ -627,10 +654,10 @@ function drawLayeredPack(now, t, blink, dt, inactive) {
   return true;
 }
 
-function drawPack(now, t, blink, dt, inactive) {
+function drawPack(now, t, blink, dt, inactive, state) {
   if (!packManifest) return false;
   return packManifest.render_mode === "layered"
-    ? drawLayeredPack(now, t, blink, dt, inactive)
+    ? drawLayeredPack(now, t, blink, dt, inactive, state)
     : drawFlatPack(t);
 }
 
@@ -1457,7 +1484,7 @@ __BEFORE_FACE__
   ctx.globalAlpha = 1;
   ctx.fillStyle = profile() === "lite" ? "#000000" : style.background_color;
   ctx.fillRect(0, 0, 240, 240);
-  if (style.render_mode === "pack" && drawPack(now, t, blink, dt, inactive)) return;
+  if (style.render_mode === "pack" && drawPack(now, t, blink, dt, inactive, state)) return;
   drawPadBackground(inactive);
   const manga = style.shape === "manga_hero" || style.shape === "anime_shonen";
   if (profile() === "desktop" && (manga || style.shape === "comic_eyes" || style.shape === "chibi_meme")) {
