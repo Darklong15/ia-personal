@@ -71,7 +71,7 @@ Audio y transcripciones existen sólo en memoria durante el procesamiento: no
 actives volcados, registros crudos ni archivos temporales que los persistan. Los
 comandos de voz aceptados por la API se limitan a intents de solo lectura.
 
-## Operación local de v0.4.0
+## Operación local de v0.5.0
 
 ### Voz neuronal opcional
 
@@ -118,7 +118,28 @@ de `.ai-workspace/workspaces/<nombre>`. Los proyectos `private-context` y
 `local-only` bloquean destinos externos de forma fail-closed. Los paneles
 Brief, Rescue y Organize exponen `/api/brief`, `/api/rescue`,
 `/api/organize/audit` y `/api/organize/preview` en loopback y en solo lectura.
-`chat-ui` nunca mueve ni borra archivos desde HTTP.
+Estos paneles de consulta no ejecutan movimientos ni borrados. Las ocho
+acciones reales deterministas del chat se proponen mediante tarjetas y no
+se ejecutan al enviar un mensaje: requieren confirmación explícita.
+
+### AI Workspace y Modo Programador
+
+La interfaz local tiene tres zonas y siete módulos, con activos web
+modularizados, lista blanca de recursos y CSP reforzada. Selecciona uno de
+los temas Midnight, Cyber, Graphite o Studio Light y cambia entre los modos
+Conversación, Desarrollo y Productividad. Usa los paneles plegables y la
+paleta `Ctrl + K` para reducir distracciones. El rostro de 240×240 mantiene
+transiciones emocionales continuas con PAD y una trama *halftone* cacheada.
+
+En Desarrollo, consulta el contexto de código y `git diff` del workspace
+en solo lectura. Ejecuta pruebas solo en repositorios de confianza y mediante
+una acción explícita de la lista blanca; el ejecutor limita el entorno y la
+salida. Los fallos se envían al chat únicamente por acción manual.
+
+Revisa el `unified_diff` de cada parche antes de confirmarlo. La aplicación
+gobernada bloquea `main`, verifica SHA-256, crea respaldos atómicos y permite
+deshacer con verificación de integridad. No sustituyas la confirmación por
+una ejecución automática ni publiques los respaldos locales.
 
 ### Organización reversible
 
@@ -246,9 +267,9 @@ cambiar la política de ejecución. Opcionalmente, ejecuta
 `scripts/create_desktop_shortcut.ps1` si tu política permite scripts para
 crear el acceso directo **IA Personal** en el Escritorio.
 
-El lanzador abre una ventana independiente (modo `app`), sin barra de
-direcciones ni pestañas, con Edge de preferencia y Chrome/Chromium como
-alternativas. Si no encuentra un navegador compatible o no puede iniciarlo,
+El lanzador abre por defecto una ventana independiente (`--window-mode app`),
+sin barra de direcciones ni pestañas, con Edge de preferencia y Chrome/Chromium
+como alternativas. Si no encuentra un navegador compatible o no puede iniciarlo,
 abre el navegador predeterminado. Usa `--window-mode tab` para abrir una
 pestaña normal. `chat-ui` conserva su comportamiento anterior y
 `--no-browser` evita abrir cualquier ventana.

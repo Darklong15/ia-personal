@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="590" height="82" viewBox="0 0 590 82" role="img" aria-labelledby="title desc">
-  <title id="title">ia-personal v0.4.0 release badges</title>
-  <desc id="desc">v0.4.0, Python 3.11 | 3.12 | 3.13, 368 passing, 0 external / stdlib, HMAC-SHA-256 · fail-closed, MIT</desc>
+  <title id="title">ia-personal v0.5.0 release badges</title>
+  <desc id="desc">v0.5.0, Python 3.11 | 3.12 | 3.13, 438 tests, 0 external / stdlib, HMAC-SHA-256 · fail-closed, MIT</desc>
   <g font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="16" font-weight="600" text-anchor="middle">
     <g fill="#0F172A" stroke="#38BDF8">
       <rect x="1" y="1" width="110" height="35" rx="8"/>
@@ -13,12 +13,12 @@
       <rect x="198" y="46" width="263" height="35" rx="8"/>
     </g>
     <g fill="#BAE6FD">
-      <text x="56" y="24">v0.4.0</text>
+      <text x="56" y="24">v0.5.0</text>
       <text x="268" y="24">Python 3.11 | 3.12 | 3.13</text>
       <text x="530" y="69">MIT</text>
     </g>
     <g fill="#A7F3D0">
-      <text x="507" y="24">368 passing</text>
+      <text x="507" y="24">438 tests</text>
       <text x="94.5" y="69">0 external / stdlib</text>
       <text x="329.5" y="69">HMAC-SHA-256 · fail-closed</text>
     </g>
