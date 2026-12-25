@@ -15,7 +15,9 @@ from ai_workspace import (
     FaceStyleConfig,
     FaceStyleError,
 )
-from ai_workspace.face_style import MAX_PACK_MANIFEST_BYTES, MAX_SPRITE_BYTES
+from ai_workspace.face_style import (
+    MAX_PACK_BYTES, MAX_PACK_MANIFEST_BYTES, MAX_SPRITE_BYTES, PERFORMANCE_PROFILES,
+)
 
 
 class FaceStyleTests(unittest.TestCase):
@@ -78,6 +80,13 @@ class FaceStyleTests(unittest.TestCase):
                     style.shape, style.eyewear, style.headwear, style.show_blush, style.show_mouth,
                 ))
 
+    def test_performance_profile_is_closed_and_defaults_for_legacy(self) -> None:
+        self.assertEqual(("desktop", "embedded", "lite"), PERFORMANCE_PROFILES)
+        self.assertEqual("desktop", FaceStyleConfig.from_dict({"shape": "circle"}).performance_profile)
+        for profile in PERFORMANCE_PROFILES:
+            style = FaceStyleConfig(performance_profile=profile)
+            self.assertEqual(style, FaceStyleConfig.from_dict(style.to_dict()))
+
     def test_custom_style_accepts_hex_slug_and_numeric_boundaries(self) -> None:
         for shape in EYE_SHAPES:
             with self.subTest(shape=shape):
@@ -98,6 +107,7 @@ class FaceStyleTests(unittest.TestCase):
             "preset": ["private-value"],
             "schema_version": ["2.0"],
             "render_mode": ["private-value"],
+            "performance_profile": ["private-value", "Desktop", None, True, []],
             "pack_id": ["../private-value", "x" * 49, "Upper", "a/b", "a\\b"],
             "left_color": ["private-value", "#AFF", "#01234567", "#00GG00", "#000000\n", None],
             "right_color": [""],
@@ -147,10 +157,16 @@ class CharacterPackTests(unittest.TestCase):
 
     def test_detects_pack_and_resolves_resting_and_speaking_sprites(self) -> None:
         pack, = self.registry.list_packs()
+        metadata = pack.to_dict()
         self.assertEqual({
             "pack_id": "robot_01", "name": "Robot 01",
             "emotions_available": ["neutral", "happy"], "has_speaking_variants": True,
-        }, pack.to_dict())
+        }, {key: metadata[key] for key in (
+            "pack_id", "name", "emotions_available", "has_speaking_variants",
+        )})
+        self.assertEqual("1.0", metadata["schema_version"])
+        self.assertEqual("flat", metadata["render_mode"])
+        self.assertEqual("/api/packs/robot_01/sprites/rest.png", metadata["sprites"]["neutral"])
         self.assertEqual("rest.png", pack.resolve_sprite("sad"))
         self.assertEqual("rest.png", pack.resolve_sprite("happy", speaking=True))
         for emotion in ("neutral", "excited", "sad"):
@@ -246,3 +262,114 @@ class CharacterPackTests(unittest.TestCase):
                 self.registry.effective_style(requested),
             )
         self.assertIsNone(self.registry.load("../robot_01"))
+
+    def install_layered(self):
+        self.data = {
+            "schema_version": "2.0", "name": "Layered",
+            "layers": {"base": "rest.png", "iris_left": "rest.png",
+                       "iris_right": "faces/open mouth.svg", "brows": "rest.png",
+                       "speaking_mouth": "faces/open mouth.svg"},
+            "emotion_overrides": {
+                "happy": {"sprite": "faces/open mouth.svg"},
+                "wink": {"layers": {"eyelids": "rest.png"}},
+                "sad": {"brows": "rest.png"},
+            },
+            "motion": {"max_iris_shift_px": 14, "max_brow_shift_px": 0, "max_brow_tilt_deg": 18},
+        }
+        self.write_manifest()
+
+    def test_layered_pack_metadata_assets_and_defaults(self):
+        self.install_layered()
+        pack = self.registry.load("robot_01")
+        self.assertIsNotNone(pack)
+        self.assertEqual("2.0", pack.schema_version)
+        self.assertEqual("layered", pack.render_mode)
+        self.assertEqual(14.0, pack.motion["max_iris_shift_px"])
+        self.assertEqual(("rest.png", "faces/open mouth.svg"),
+                         (pack.layers["base"], pack.emotion_overrides["happy"]["sprite"]))
+        metadata = pack.to_dict()
+        self.assertEqual(["happy", "sad", "wink"], metadata["emotions_available"])
+        self.assertTrue(metadata["has_speaking_variants"])
+        self.assertEqual("/api/packs/robot_01/sprites/faces/open%20mouth.svg",
+                         metadata["emotion_overrides"]["happy"]["sprite"])
+        self.assertEqual("/api/packs/robot_01/sprites/rest.png",
+                         metadata["emotion_overrides"]["wink"]["eyelids"])
+        self.assertNotIn("neutral", metadata["emotion_overrides"])
+        with self.assertRaises(TypeError):
+            pack.layers["iris"] = "rest.png"
+        self.data = {"schema_version": "2.0", "name": "Minimal", "layers": {"sclera": "rest.png"}}
+        self.write_manifest()
+        self.assertEqual(8.0, self.registry.load("robot_01").motion["max_iris_shift_px"])
+
+    def test_layered_rejects_invalid_fields_missing_files_and_traversal(self):
+        self.install_layered()
+        valid = self.data
+        for change in (
+            {"layers": {"iris": "rest.png"}},
+            {"layers": {"base": "missing.png"}},
+            {"layers": {"base": "../rest.png"}},
+            {"layers": {"base": "https://example.invalid/eye.png"}},
+            {"layers": {"base": "rest.png", "effects": "missing.svg"}},
+            {"layers": {"base": "rest.png", "unknown": "rest.png"}},
+            {"layers": {"base": "rest.png", "iris": "rest.png", "iris_left": "rest.png"}},
+            {"layers": {"base": "rest.png", "eyelids": "rest.png", "eyelid_upper": "rest.png"}},
+            {"emotion_overrides": {"angry": {"sprite": "rest.png"}}},
+            {"emotion_overrides": {"happy": {"sprite": "missing.png"}}},
+            {"emotion_overrides": {"happy": {"sprite": "../rest.png"}}},
+            {"emotion_overrides": {"happy": {"layers": {}}}},
+            {"emotion_overrides": {"happy": {"sprite": "rest.png", "brows": "rest.png"}}},
+            {"emotion_overrides": {"happy": None}},
+            {"motion": {"max_iris_shift_px": 14.01}},
+            {"motion": {"max_brow_shift_px": -1}},
+            {"motion": {"max_brow_tilt_deg": True}},
+            {"motion": {"max_brow_tilt_deg": float("nan")}},
+            {"motion": {"unknown": 0}},
+            {"sprites": {"neutral": "rest.png"}},
+        ):
+            with self.subTest(change=change):
+                self.data = valid | change
+                self.write_manifest()
+                self.assertIsNone(self.registry.load("robot_01"))
+                self.assertIsNone(self.registry.read_sprite("robot_01", "rest.png"))
+
+    def test_layered_limits_total_unique_assets_and_rejects_outward_link(self):
+        self.install_layered()
+        outside = self.root / "outside.png"
+        outside.write_bytes(b"data")
+        resolve = Path.resolve
+
+        def resolve_alias(path, *args, **kwargs):
+            return outside if path == self.pack_dir / "rest.png" else resolve(path, *args, **kwargs)
+
+        with patch.object(Path, "resolve", resolve_alias):
+            self.assertIsNone(self.registry.load("robot_01"))
+        (self.pack_dir / "rest.png").write_bytes(b"x" * MAX_SPRITE_BYTES)
+        self.assertIsNotNone(self.registry.load("robot_01"))
+        with patch("ai_workspace.face_style.MAX_PACK_BYTES", MAX_SPRITE_BYTES):
+            self.assertIsNone(self.registry.load("robot_01"))
+        self.assertGreaterEqual(MAX_PACK_BYTES, MAX_SPRITE_BYTES)
+        try:
+            (self.pack_dir / "outside.png").symlink_to(outside)
+        except (OSError, NotImplementedError):
+            return  # The deterministic resolved-path test above still ran.
+        self.data["layers"]["iris_left"] = "outside.png"
+        self.write_manifest()
+        self.assertIsNone(self.registry.load("robot_01"))
+
+    def test_svg_external_and_active_content_is_not_served(self):
+        self.install_layered()
+        svg = self.pack_dir / "faces" / "open mouth.svg"
+        for invalid in (
+            '<svg><image href="https://example.invalid/a.png"/></svg>',
+            '<svg><script>void(0)</script></svg>',
+            '<svg onload="void(0)"/>',
+            '<svg><rect fill="url(https://example.invalid/a.svg)"/></svg>',
+            '<svg><style>@import "https://example.invalid/a.css";</style></svg>',
+            '<!DOCTYPE svg><svg/>',
+            '<svg>',
+        ):
+            with self.subTest(invalid=invalid):
+                svg.write_text(invalid, encoding="utf-8")
+                self.assertIsNone(self.registry.read_sprite("robot_01", "faces/open mouth.svg"))
+        svg.write_text('<svg><rect fill="url(#gradient)"/></svg>', encoding="utf-8")
+        self.assertIsNotNone(self.registry.read_sprite("robot_01", "faces/open mouth.svg"))

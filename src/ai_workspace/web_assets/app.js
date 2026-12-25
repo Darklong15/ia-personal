@@ -1560,4 +1560,4 @@ chatAction(async () => {
 
 apply(initial);
 chatFacePoll();
-requestAnimationFrame(render);
+startFaceRender();

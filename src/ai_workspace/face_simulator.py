@@ -13,7 +13,7 @@ import socket
 from socketserver import TCPServer
 from threading import Lock
 from types import MappingProxyType
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
 from .face_style import (
     DEFAULT_PACKS_DIR,
@@ -21,6 +21,7 @@ from .face_style import (
     EYEWEAR_STYLES,
     FACE_STYLE_PRESETS,
     HEADWEAR_STYLES,
+    PERFORMANCE_PROFILES,
     STYLE_RANGES,
     CharacterPackRegistry,
     FaceStyleConfig,
@@ -157,10 +158,12 @@ def _parse_style(body: bytes, current: FaceStyleConfig) -> FaceStyleConfig:
         raise FaceStyleError("invalid style fields")
     preset = data.get("preset")
     baseline = FACE_STYLE_PRESETS.get(preset, current) if type(preset) is str else current
-    style = FaceStyleConfig.from_dict(baseline.to_dict() | data)
+    style = FaceStyleConfig.from_dict(
+        baseline.to_dict() | {"performance_profile": current.performance_profile} | data
+    )
     reference = FACE_STYLE_PRESETS.get(style.preset)
     if reference is not None and replace(
-        style, render_mode="eyes", pack_id=None
+        style, render_mode="eyes", pack_id=None, performance_profile="desktop"
     ) != reference:
         style = replace(style, preset="custom")
     return style
@@ -293,6 +296,7 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             "shapes": EYE_SHAPES,
             "eyewear_styles": EYEWEAR_STYLES,
             "headwear_styles": HEADWEAR_STYLES,
+            "performance_profiles": PERFORMANCE_PROFILES,
             "packs": [pack.to_dict() for pack in packs],
         }
 
@@ -303,19 +307,7 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             if pack is None:
                 self.send_error(404)
                 return
-            prefix = f"{_PACKS_PATH}{pack_id}/sprites/"
-            sprites = {emotion: pack.resolve_sprite(emotion) for emotion in EMOTION_CATALOG}
-            speaking = {
-                emotion: pack.resolve_sprite(emotion, speaking=True) for emotion in EMOTION_CATALOG
-            }
-            self._json(200, {
-                "sprites": {emotion: prefix + quote(filename) for emotion, filename in sprites.items()},
-                "speaking_sprites": {
-                    emotion: prefix + quote(filename)
-                    for emotion, filename in speaking.items()
-                    if filename != sprites[emotion]
-                },
-            })
+            self._json(200, pack.manifest_payload())
             return
 
         if len(parts) < 2 or parts[0] != "sprites":
@@ -425,7 +417,7 @@ def render_face_script(
     )
     if not start:
         return canvas_script
-    return canvas_script + f"\n{script}\napply(initial);\n{start_poll}\nrequestAnimationFrame(render);\n"
+    return canvas_script + f"\n{script}\napply(initial);\n{start_poll}\nstartFaceRender();\n"
 
 
 def render_face_page(
