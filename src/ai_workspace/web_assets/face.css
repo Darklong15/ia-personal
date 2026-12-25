@@ -18,7 +18,7 @@ section { margin-bottom: 18px; }
 button { color: inherit; background: #1a272d; border: 1px solid #43606b;
   border-radius: 5px; padding: 5px 9px; cursor: pointer; font: inherit; }
 button[aria-pressed="true"] { background: #16464d; border-color: #38F2FF; }
-button:focus-visible, input:focus-visible { outline: 2px solid #38F2FF; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #38F2FF; }
 label.slider { display: grid; grid-template-columns: 1fr auto; gap: 4px; margin: 10px 0; }
 label.slider input { grid-column: 1 / -1; margin: 0; width: 100%; }
 input { accent-color: #38F2FF; }
@@ -35,3 +35,4 @@ select { color: inherit; background: #1a272d; border: 1px solid #43606b;
 #pack-note { color: #b9ccd3; }
 #style-status { color: #ffb295; }
 #status { min-height: 1.3em; margin: 8px 0; color: #ffb295; }
+#profile-note { margin: 0; color: #b9ccd3; font-size: .85rem; line-height: 1.4; }

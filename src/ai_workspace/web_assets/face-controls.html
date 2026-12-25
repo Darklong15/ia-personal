@@ -18,6 +18,12 @@
 <h2 id="style-title">Estilo y Character Pack</h2>
 <div class="buttons" id="presets" role="group" aria-label="Presets"></div>
 <div class="style-grid">
+<label class="wide">Rendimiento <select id="performance_profile" aria-describedby="profile-note">
+<option value="desktop">Desktop · 60 FPS</option>
+<option value="embedded">Embedded · 30 FPS</option>
+<option value="lite">Lite · 15 FPS</option>
+</select></label>
+<p class="wide" id="profile-note" role="status">Hasta 60 FPS · capas completas.</p>
 <label>Modo <select id="render_mode" disabled>
 <option value="eyes">Ojos</option><option value="pack">Character Pack</option>
 </select></label>

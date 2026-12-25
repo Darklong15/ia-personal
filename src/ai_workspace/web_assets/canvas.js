@@ -54,8 +54,55 @@ const emotionWeight = name => currentEmotions[name] || 0;
 const pupilScale = () => 1 + .15 * currentPad[1] - .08 * currentPad[2];
 let emotionSince = -Infinity, shadesSince = -Infinity;
 const lowerShades = data => data.emotion === "wink" || data.operational_state === "completed";
-const frameInterval = 1000 / 60;
-let nextFrame = 0;
+const profileRates = Object.freeze({desktop: 60, embedded: 30, lite: 15});
+const profile = () => Object.hasOwn(profileRates, style.performance_profile)
+  ? style.performance_profile : "desktop";
+const visualGlow = () => profile() === "desktop" ? style.glow : 0;
+const pointer = {x: 0, y: 0, targetX: 0, targetY: 0};
+let nextFrame = null, frameRate = 0, frameRequest = null, previousDraw = null;
+
+function frameDue(now) {
+  if (document.visibilityState === "hidden") return false;
+  const rate = reducedMotion.matches ? 15 : profileRates[profile()];
+  const interval = 1000 / rate;
+  if (frameRate !== rate || nextFrame === null) {
+    frameRate = rate;
+    nextFrame = now;
+  }
+  if (now + .01 < nextFrame) return false;
+  // Keep the cadence at high refresh rates without rendering catch-up frames.
+  nextFrame += interval * (1 + Math.max(0, Math.floor((now - nextFrame) / interval)));
+  return true;
+}
+
+function startFaceRender() {
+  if (frameRequest === null && document.visibilityState !== "hidden") {
+    frameRequest = requestAnimationFrame(render);
+  }
+}
+
+function resetPointer() {
+  pointer.targetX = pointer.targetY = 0;
+}
+
+function updatePointer(event) {
+  if (profile() !== "desktop" || reducedMotion.matches) return;
+  const bounds = canvas.getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
+  pointer.targetX = Math.max(-1, Math.min(1, 2 * (event.clientX - bounds.left) / bounds.width - 1));
+  pointer.targetY = Math.max(-1, Math.min(1, 2 * (event.clientY - bounds.top) / bounds.height - 1));
+}
+
+function advancePointer(dt) {
+  if (profile() !== "desktop" || reducedMotion.matches) {
+    pointer.x = pointer.y = 0;
+    resetPointer();
+  } else {
+    const follow = 1 - Math.exp(-dt / 95);
+    pointer.x = mix(pointer.x, pointer.targetX, follow);
+    pointer.y = mix(pointer.y, pointer.targetY, follow);
+  }
+}
 let blinkAt = performance.now() + 2100;
 let pending = 0, revision = 0, writes = Promise.resolve();
 
@@ -117,7 +164,22 @@ function apply(data) {
   $("speaking").checked = data.speaking;
 }
 
+canvas.addEventListener("pointermove", updatePointer);
+canvas.addEventListener("pointerleave", resetPointer);
+document.addEventListener("visibilitychange", () => {
+  nextFrame = previousDraw = null;
+  resetPointer();
+  if (document.visibilityState === "hidden") {
+    if (frameRequest !== null) cancelAnimationFrame(frameRequest);
+    frameRequest = null;
+  } else {
+    blinkAt = performance.now() + 2100;
+    startFaceRender();
+  }
+});
 reducedMotion.addEventListener("change", () => {
+  resetPointer();
+  nextFrame = null;
   if (contract) {
     from = target;
     duration = 0;
@@ -194,7 +256,8 @@ const styleLabels = {
 };
 const styleFields = [
   "shape", "eyewear", "headwear", "left_color", "right_color", "alert_color",
-  "background_color", "accessory_color", "show_blush", "show_mouth", ...Object.keys(styleSliders)
+  "background_color", "accessory_color", "show_blush", "show_mouth", "performance_profile",
+  ...Object.keys(styleSliders)
 ];
 let styleWrites = Promise.resolve();
 
@@ -221,7 +284,19 @@ for (const [field, [min, max]] of Object.entries(styleSliders)) {
 
 function applyStyle(data, refreshPack) {
   const previousId = style.render_mode === "pack" ? style.pack_id : null;
+  const previousProfile = profile();
   style = data.style;
+  if (previousProfile !== profile()) {
+    nextFrame = previousDraw = null;
+    resetPointer();
+    pointer.x = pointer.y = 0;
+  }
+  const descriptions = {
+    desktop: "Hasta 60 FPS · capas completas y seguimiento del puntero.",
+    embedded: "Hasta 30 FPS · simulación visual 5 V / ESP32-S3, no certificación de hardware real.",
+    lite: "Hasta 15 FPS · fondo negro, alto contraste y efectos reducidos."
+  };
+  $("profile-note").textContent = descriptions[profile()];
   availablePacks = data.packs;
   $("presets").replaceChildren(...data.presets.map(preset => {
     const button = document.createElement("button");
@@ -234,7 +309,9 @@ function applyStyle(data, refreshPack) {
   $("eyewear").replaceChildren(...data.eyewear_styles.map(value => option(value)));
   $("headwear").replaceChildren(...data.headwear_styles.map(value => option(value)));
   $("pack_id").replaceChildren(
-    option("", "Seleccionar pack"), ...availablePacks.map(pack => option(pack.pack_id, pack.name))
+    option("", "Seleccionar pack"), ...availablePacks.map(pack => option(
+      pack.pack_id, pack.name + (pack.render_mode === "layered" ? " · v2 capas" : " · v1 sprite")
+    ))
   );
   $("pack_id").options[0].disabled = true;
   $("pack_id").disabled = availablePacks.length === 0;
@@ -305,7 +382,14 @@ async function loadPack(id, generation) {
     const response = await fetch("/api/packs/" + encodeURIComponent(id), {cache: "no-store"});
     if (!response.ok) throw new Error("Pack unavailable");
     const manifest = await response.json();
-    if (generation === packGeneration) packManifest = {...manifest, images: new Map()};
+    if (generation !== packGeneration) return;
+    packManifest = {...manifest, prefix: "/api/packs/" + encodeURIComponent(id) + "/sprites/",
+      images: new Map(), readySince: new Map()};
+    // Preload the base and every declared override once per active pack.
+    for (const map of [manifest.sprites, manifest.speaking_sprites, manifest.layers,
+      ...Object.values(manifest.emotion_overrides || {})]) {
+      for (const url of Object.values(map || {})) loadedSprite(url);
+    }
   } catch {
     if (generation === packGeneration) {
       $("style-status").textContent = "Pack no disponible. Se muestran los ojos.";
@@ -313,8 +397,19 @@ async function loadPack(id, generation) {
   }
 }
 
+function safePackUrl(url) {
+  if (typeof url !== "string" || !url.startsWith(packManifest.prefix)) return false;
+  const path = url.slice(packManifest.prefix.length);
+  try {
+    const segments = path.split("/").map(decodeURIComponent);
+    return segments.every(segment => segment && segment !== "." && segment !== ".."
+      && !/[\\/:<>|?*\x00-\x1f]/.test(segment))
+      && !/[?#]/.test(path) && /\.(png|svg)$/i.test(segments.at(-1));
+  } catch { return false; }
+}
+
 function loadedSprite(url) {
-  if (!url) return null;
+  if (!url || !safePackUrl(url)) return null;
   const images = packManifest.images;
   if (!images.has(url)) {
     const image = new Image();
@@ -325,23 +420,218 @@ function loadedSprite(url) {
   return image.complete && image.naturalWidth && image.naturalHeight ? image : null;
 }
 
-function drawPack(t) {
-  if (!packManifest) return false;
+function drawFlatPack(t) {
   const {sprites, speaking_sprites: speakingSprites} = packManifest;
   const emotion = contract.emotion;
   const resting = loadedSprite(sprites[emotion]) || loadedSprite(sprites.neutral);
   const mouth = contract.speaking
     ? loadedSprite(speakingSprites[emotion])
     : null;
-  const image = mouth && (!resting || (!reducedMotion.matches && Math.sin(t * 23) > 0))
-    ? mouth : resting;
+  const image = mouth && (!resting || reducedMotion.matches || profile() === "lite"
+    || Math.sin(t * 23) > 0) ? mouth : resting;
   if (!image) return false;
   const scale = Math.min(224 / image.naturalWidth, 224 / image.naturalHeight);
   const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
   const bounce = !reducedMotion.matches && contract.speaking && !mouth
-    ? Math.abs(Math.sin(t * 14)) * 4 : 0;
+    && profile() !== "lite" ? Math.abs(Math.sin(t * 14)) * 4 : 0;
   ctx.drawImage(image, (240 - w) / 2, (240 - h) / 2 - bounce, w, h);
   return true;
+}
+
+// All v2 artwork is registered to the same transparent 240 × 240 artboard.
+// Offscreen surfaces are created lazily and reused, never allocated per frame.
+let variantSurface, blendSurface, irisSurface;
+function surface() {
+  const element = document.createElement("canvas");
+  element.width = element.height = 240;
+  return element.getContext("2d");
+}
+
+function layerImage(context, image) {
+  if (image) context.drawImage(image, 0, 0, 240, 240);
+}
+
+function layerMotion(t, blink, dt, inactive) {
+  const [pleasure, arousal, dominance] = currentPad;
+  const {max_iris_shift_px: iris, max_brow_shift_px: brow, max_brow_tilt_deg: tilt} =
+    packManifest.motion;
+  const dynamic = !reducedMotion.matches && profile() !== "lite";
+  advancePointer(dt);
+  const micro = dynamic ? .10 * Math.sin(t * 1.7) + .06 * Math.sin(t * 8.3) : 0;
+  const limit = (value, max) => Math.max(-max, Math.min(max, value));
+  const horizontal = pointer.x + micro;
+  const vertical = pointer.y + (dynamic ? .06 * Math.sin(t * 3.1) : 0);
+  const magnitude = Math.max(1, Math.hypot(horizontal, vertical));
+  const dx = iris * horizontal / magnitude;
+  const dy = iris * vertical / magnitude;
+  const breathing = dynamic && profile() === "desktop" ? .025 * Math.sin(t * 2.2) : 0;
+  return {
+    dx, dy, scale: 1 + .08 * arousal,
+    browY: limit(brow * (.50 * dominance - .35 * arousal - .15 * pleasure), brow),
+    browTilt: limit(tilt * (.65 * dominance - .25 * pleasure), tilt) * Math.PI / 180,
+    open: blink.map(value => Math.max(.035, Math.min(1.18,
+      (1 - value) * (1 - inactive) * (1 + .22 * arousal + .09 * pleasure + breathing))))
+  };
+}
+
+function clipHalf(context, side) {
+  context.beginPath();
+  context.rect(side * 120, 0, 120, 240);
+  context.clip();
+}
+
+function moveLayer(context, image, x, y, dx, dy, scale = 1, angle = 0) {
+  if (!image) return;
+  context.save();
+  context.translate(x + dx, y + dy);
+  context.rotate(angle);
+  context.scale(scale, scale);
+  context.translate(-x, -y);
+  layerImage(context, image);
+  context.restore();
+}
+
+function variantLayers(override) {
+  const layers = {...packManifest.layers};
+  if (!override) return layers;
+  const ready = Object.fromEntries(Object.entries(override)
+    .filter(([name, url]) => name !== "sprite" && loadedSprite(url)));
+  if (ready.iris) {
+    delete layers.iris_left;
+    delete layers.iris_right;
+  }
+  if (ready.eyelids) {
+    delete layers.eyelid_upper;
+    delete layers.eyelid_lower;
+  } else if (ready.eyelid_upper || ready.eyelid_lower) {
+    delete layers.eyelids;
+  }
+  return {...layers, ...ready};
+}
+
+function drawLayerMouth(context, image, t) {
+  if (contract.speaking && image) {
+    const opening = reducedMotion.matches || profile() === "lite"
+      ? 1 : .86 + .14 * Math.abs(Math.sin(t * 14));
+    context.save();
+    context.translate(120, 192);
+    context.scale(1, opening);
+    context.translate(-120, -192);
+    layerImage(context, image);
+    context.restore();
+  }
+}
+
+function drawLayerVariant(context, override, motion, t) {
+  const layers = variantLayers(override);
+  const assets = Object.fromEntries(Object.entries(layers)
+    .map(([name, url]) => [name, loadedSprite(url)]));
+  const primary = layers.base ? assets.base : assets.sclera;
+  if (!primary) return false;
+  if (profile() === "lite" && assets.lite_sprite) {
+    layerImage(context, assets.lite_sprite);
+    drawLayerMouth(context, assets.speaking_mouth, t);
+    return true;
+  }
+  const flat = override && loadedSprite(override.sprite);
+  if (flat) {
+    layerImage(context, flat);
+    drawLayerMouth(context, assets.speaking_mouth, t);
+    return true;
+  }
+  if (!irisSurface) irisSurface = surface();
+  for (let side = 0; side < 2; side++) {
+    const x = side === 0 ? 60 : 180;
+    context.save();
+    clipHalf(context, side);
+    // The full ocular group closes around the eye line, including the
+    // sclera, iris and illustrated eyelids. Each half blinks independently.
+    context.translate(x, 120);
+    context.scale(1, motion.open[side]);
+    context.translate(-x, -120);
+    layerImage(context, assets.base);
+    layerImage(context, assets.sclera);
+    const irises = assets[side === 0 ? "iris_left" : "iris_right"] || assets.iris;
+    if (irises || (profile() !== "lite" && assets.highlights)) {
+      // Mask moving artwork by the transparent sclera (or base silhouette).
+      irisSurface.clearRect(0, 0, 240, 240);
+      irisSurface.save();
+      clipHalf(irisSurface, side);
+      moveLayer(irisSurface, irises, x, 120, motion.dx, motion.dy, motion.scale);
+      if (profile() !== "lite") {
+        moveLayer(irisSurface, assets.highlights, x, 120, motion.dx, motion.dy, motion.scale);
+      }
+      irisSurface.globalCompositeOperation = "destination-in";
+      layerImage(irisSurface, assets.sclera || primary);
+      irisSurface.restore();
+      context.drawImage(irisSurface.canvas, 0, 0);
+    }
+    layerImage(context, assets.eyelids);
+    layerImage(context, assets.eyelid_upper);
+    layerImage(context, assets.eyelid_lower);
+    context.restore();
+  }
+  for (let side = 0; side < 2; side++) {
+    const x = side === 0 ? 60 : 180;
+    context.save();
+    clipHalf(context, side);
+    moveLayer(context, assets.brows, x, 78, 0, motion.browY, 1,
+      (side === 0 ? 1 : -1) * motion.browTilt);
+    context.restore();
+  }
+  if (profile() === "desktop") layerImage(context, assets.effects);
+  drawLayerMouth(context, assets.speaking_mouth, t);
+  return true;
+}
+
+function overrideProgress(emotion, override, now) {
+  // Wait for preloaded assets to settle (including failures), then blend in.
+  if (!Object.values(override).every(url => {
+    loadedSprite(url);
+    return packManifest.images.get(url)?.complete;
+  })) return 0;
+  if (reducedMotion.matches) return 1;
+  if (!packManifest.readySince.has(emotion)) packManifest.readySince.set(emotion, now);
+  return ease((now - packManifest.readySince.get(emotion)) / 160);
+}
+
+function drawLayeredPack(now, t, blink, dt, inactive) {
+  const base = packManifest.layers;
+  if (!loadedSprite(base.base || base.sclera)) return false;
+  const motion = layerMotion(t, blink, dt, inactive);
+  const overrides = packManifest.emotion_overrides || {};
+  const variants = [];
+  let baseWeight = 1;
+  for (const [emotion, override] of Object.entries(overrides)) {
+    const emotionWeight = currentVariants[emotion] || 0;
+    if (emotionWeight <= .001) continue;
+    const weight = emotionWeight * overrideProgress(emotion, override, now);
+    if (weight > .001) { variants.push([override, weight]); baseWeight -= weight; }
+  }
+  if (baseWeight > .001) variants.unshift([null, baseWeight]);
+  if (variants.length === 1) return drawLayerVariant(ctx, variants[0][0], motion, t);
+  if (!variantSurface) variantSurface = surface();
+  if (!blendSurface) blendSurface = surface();
+  blendSurface.clearRect(0, 0, 240, 240);
+  blendSurface.save();
+  // Premultiplied additive mixing avoids darkening opaque artwork mid-fade.
+  blendSurface.globalCompositeOperation = "lighter";
+  for (const [override, weight] of variants) {
+    variantSurface.clearRect(0, 0, 240, 240);
+    if (!drawLayerVariant(variantSurface, override, motion, t)) continue;
+    blendSurface.globalAlpha = weight;
+    blendSurface.drawImage(variantSurface.canvas, 0, 0);
+  }
+  blendSurface.restore();
+  ctx.drawImage(blendSurface.canvas, 0, 0);
+  return true;
+}
+
+function drawPack(now, t, blink, dt, inactive) {
+  if (!packManifest) return false;
+  return packManifest.render_mode === "layered"
+    ? drawLayeredPack(now, t, blink, dt, inactive)
+    : drawFlatPack(t);
 }
 
 function polygon(points) {
@@ -580,7 +870,7 @@ function mangaEye(w, h, color, direction, open, gaze) {
   if (open > .35) {
     ctx.lineWidth = 5.5;
     ctx.lineCap = "round";
-    ctx.shadowBlur = 9 * charged * style.glow;
+    ctx.shadowBlur = 9 * charged * visualGlow();
     stroke([[-w * .91, outer - 7 - furrow * 4], [-w * .35, ridge - 7],
       [w * .83, inner - 6]], color);
   }
@@ -646,7 +936,7 @@ function eye(x, y, width, height, angle, radius, top, bottom, color, side, open,
   const direction = side === 0 ? 1 : -1;
   ctx.fillStyle = color;
   ctx.shadowColor = color;
-  ctx.shadowBlur = 18 * style.glow * (1 + .24 * currentPad[1]);
+  ctx.shadowBlur = 18 * visualGlow() * (1 + .24 * currentPad[1]);
   ctx.beginPath();
   switch (style.shape) {
     case "circle":
@@ -696,7 +986,7 @@ function drawAura(t, inactive, emotion, intensity) {
     const color = emotion === "alert" ? style.alert_color : style.right_color;
     ctx.fillStyle = color;
     ctx.shadowColor = color;
-    ctx.shadowBlur = 13 * style.glow;
+    ctx.shadowBlur = 13 * visualGlow();
     for (const [index, x] of [30, 202, 120].entries()) {
       const y = 58 + index * 10 + 4 * Math.sin(t * 5 + index);
       const size = 3 + 3 * Math.abs(Math.sin(t * 4 + index));
@@ -745,7 +1035,7 @@ function rebound(age) {
 }
 
 function drawDetails(t, rhythm, spacing) {
-  if (style.show_blush) {
+  if (style.show_blush && profile() === "desktop") {
     ctx.save();
     ctx.lineCap = "round";
     ctx.lineWidth = 1.9;
@@ -928,7 +1218,7 @@ function drawHeadwear(now, t, bob, listening, rhythm) {
         ellipse(x, 67, 9, 17, edge);
         ctx.save();
         ctx.shadowColor = color;
-        ctx.shadowBlur = style.glow * 12 * pulse;
+        ctx.shadowBlur = visualGlow() * 12 * pulse;
         ctx.beginPath();
         ctx.ellipse(x, 67, 6, 13.5, 0, 0, fullTurn);
         ctx.strokeStyle = pulse > .1 ? "#FFF0FF" : color;
@@ -1112,12 +1402,12 @@ let halftonePattern;
 function drawPadBackground(inactive) {
   const [pleasure, arousal] = currentPad;
   const alpha = Math.min(.13, .035 + Math.abs(pleasure) * .05 + Math.max(0, arousal) * .045);
-  if (!style.glow || inactive >= 1) return;
+  if (!visualGlow() || inactive >= 1) return;
   ctx.save();
   const glow = ctx.createRadialGradient(120, 112, 8, 120, 112, 112);
   glow.addColorStop(0, reactiveColor(style.right_color));
   glow.addColorStop(1, style.background_color);
-  ctx.globalAlpha = alpha * Math.min(1, style.glow) * (1 - inactive);
+  ctx.globalAlpha = alpha * Math.min(1, visualGlow()) * (1 - inactive);
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, 240, 240);
   if (!reducedMotion.matches && $("pad-halftone").checked) {
@@ -1137,11 +1427,11 @@ function drawPadBackground(inactive) {
 }
 
 function render(now) {
-  requestAnimationFrame(render);
-  if (now + .5 < nextFrame) return;
-  const interval = reducedMotion.matches ? 1000 / 15 : frameInterval;
-  nextFrame += interval;
-  if (nextFrame <= now) nextFrame = now + interval;
+  frameRequest = null;
+  startFaceRender();
+  if (!frameDue(now)) return;
+  const dt = previousDraw === null ? 0 : Math.min(100, now - previousDraw);
+  previousDraw = now;
 __BEFORE_FACE__
   const {eyes, weights, rhythm, pad, emotions, variants} = sample(now);
   currentPad = pad;
@@ -1150,25 +1440,27 @@ __BEFORE_FACE__
   const state = Object.fromEntries(states.map((name, i) => [name, weights[i]]));
   const t = reducedMotion.matches ? 0 : now / 1000;
   if (now > blinkAt + 180) blinkAt = now + 2400 + Math.random() * 2700;
-  const blink = reducedMotion.matches ? 0
-    : ease((now - blinkAt) / 65) * (1 - ease((now - blinkAt - 65) / 115));
+  const blinkFor = offset => reducedMotion.matches ? 0
+    : ease((now - blinkAt - offset) / 65) * (1 - ease((now - blinkAt - offset - 65) / 115));
+  const blink = [blinkFor(0), blinkFor(profile() === "desktop" ? 17 : 0)];
   const inactive = state.suspended + state.offline;
   const pulse = rhythm * (2 * Math.sin(t * 13) + Math.sin(t * 21));
   const lookPhase = t % 5.6;
-  const saccade = 2.8 * (ease((lookPhase - 1.8) / .12) - 2 * ease((lookPhase - 3) / .12)
+  const saccade = profile() === "lite" ? 0 : 2.8 * (ease((lookPhase - 1.8) / .12) - 2 * ease((lookPhase - 3) / .12)
     + ease((lookPhase - 4.5) / .12));
-  const gaze = 4 * state.listening * Math.sin(t * 3) + 5 * state.thinking * Math.sin(t * 2)
-    + state.idle * saccade;
-  const bob = 1.5 * state.idle * Math.sin(t * 2);
+  const gaze = profile() === "lite" ? 0
+    : 4 * state.listening * Math.sin(t * 3) + 5 * state.thinking * Math.sin(t * 2)
+      + state.idle * saccade;
+  const bob = profile() === "desktop" ? 1.5 * state.idle * Math.sin(t * 2) : 0;
   const spacing = 39 * style.eye_spacing;
   const faceOpacity = (1 - state.offline) * (1 - .77 * state.suspended);
   ctx.globalAlpha = 1;
-  ctx.fillStyle = style.background_color;
+  ctx.fillStyle = profile() === "lite" ? "#000000" : style.background_color;
   ctx.fillRect(0, 0, 240, 240);
-  if (style.render_mode === "pack" && drawPack(t)) return;
+  if (style.render_mode === "pack" && drawPack(now, t, blink, dt, inactive)) return;
   drawPadBackground(inactive);
   const manga = style.shape === "manga_hero" || style.shape === "anime_shonen";
-  if (manga || style.shape === "comic_eyes" || style.shape === "chibi_meme") {
+  if (profile() === "desktop" && (manga || style.shape === "comic_eyes" || style.shape === "chibi_meme")) {
     for (const emotion of ["excited", "alert", "sleepy", "confused", "concerned"]) {
       const intensity = emotion === "alert" ? Math.max(state.error, emotionWeight(emotion))
         : emotionWeight(emotion);
@@ -1179,7 +1471,7 @@ __BEFORE_FACE__
   ctx.globalAlpha = faceOpacity;
   for (let i = 0; i < 2; i++) {
     const [w, h, y, slant, r, top, bottom] = eyes.map(pair => pair[i]);
-    const open = Math.max(0, (1 - inactive) * (1 - blink));
+    const open = Math.max(0, (1 - inactive) * (1 - blink[i]));
     const width = mix(38, w, 1 - inactive) * style.eye_scale;
     const height = Math.max(2, mix(2, h + pulse, open) * style.eye_scale);
     const x = 120 + (i === 0 ? -spacing : spacing) + gaze;
@@ -1189,6 +1481,7 @@ __BEFORE_FACE__
       emotionWeight("excited"));
     color = reactiveColor(mixColor(color, style.alert_color,
       Math.max(emotionWeight("alert"), state.error)));
+    if (profile() === "lite") color = mixColor(color, "#FFFFFF", .55);
     eye(x, center, width, height, slant * (1 - inactive),
       r * style.eye_scale * style.corner_radius / .6, top * open, bottom * open, color, i, open, gaze, t);
   }

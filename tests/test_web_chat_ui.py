@@ -319,7 +319,8 @@ nextTimer(); assert.deepEqual(displayed, work);
         js = self.request("GET", "/assets/app.js")[2]
         css = self.request("GET", "/assets/design-system.css")[2]
         self.assertIn(b'$("appearance-controls").append($("style-title").closest("section"))', js)
-        for control in ("presets", "shape", "left_color", "eyewear", "headwear", "pack_id"):
+        for control in ("presets", "shape", "left_color", "eyewear", "headwear", "pack_id",
+                        "performance_profile", "profile-note"):
             self.assertIn(control, ids)
         for theme, label in (
             (b"midnight", b"Midnight"), (b"cyber", b"Cyber"),
@@ -983,6 +984,34 @@ global.fetch = async () => {
                 self.assertEqual(status, 400, data)
                 self.assertEqual(json.loads(data), {"error": "invalid request"})
         self.assertEqual(self.chat.history, [])
+
+    def test_layered_pack_and_performance_are_shared_in_chat(self):
+        directory = self.root / "packs" / "layered"
+        directory.mkdir(parents=True)
+        (directory / "base.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"/>', encoding="utf-8",
+        )
+        (directory / "pack.json").write_text(json.dumps({
+            "name": "Layered", "schema_version": "2.0",
+            "layers": {"base": "base.svg", "lite_sprite": "base.svg"},
+        }), encoding="utf-8")
+        self.assertIn(b'id="performance_profile"', self.request("GET", "/")[2])
+        data = self.api("POST", "/api/style", {
+            "performance_profile": "embedded", "render_mode": "pack", "pack_id": "layered",
+        })
+        self.assertEqual("embedded", data["style"]["performance_profile"])
+        self.assertEqual(data["style"], self.api("GET", "/api/state")["style"])
+        pack, = data["packs"]
+        self.assertEqual("layered", pack["render_mode"])
+        self.assertEqual(pack["layers"], self.api("GET", "/api/packs/layered")["layers"])
+        status, headers, _ = self.request("GET", pack["layers"]["base"])
+        self.assertEqual(200, status)
+        self.assertEqual("nosniff", headers["X-Content-Type-Options"])
+        self.assertEqual("no-store", headers["Cache-Control"])
+        self.api("POST", "/api/style", {"performance_profile": "fast"}, status=400)
+        self.assertEqual(400, self.request("POST", "/api/style",
+                         {"performance_profile": "lite"}, headers={"Origin": "http://external.invalid"})[0])
+        self.assertEqual("embedded", self.api("GET", "/api/style")["style"]["performance_profile"])
 
     def test_chat_config_reset_and_shared_expression(self):
         state = self.api("GET", "/api/state")

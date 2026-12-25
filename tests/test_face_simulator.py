@@ -155,6 +155,7 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         self.assertIn('<canvas width="240" height="240"', html)
         self.assertIn("requestAnimationFrame(render)", html)
         self.assertIn("Estilo y Character Pack", html)
+        self.assertIn('id="performance_profile"', html)
         self.assertIn("img-src 'self'", self.request("GET", "/", all_headers=True)[1][
             "Content-Security-Policy"
         ])
@@ -212,6 +213,167 @@ assert.deepEqual(sample(301), target);
         )
         self.assertEqual(0, checked.returncode, checked.stderr.decode("utf-8"))
 
+    @unittest.skipUnless(which("node"), "Node.js unavailable")
+    def test_layered_canvas_composition_motion_profiles_and_visibility(self):
+        from ai_workspace.face_simulator import render_face_script
+
+        script = render_face_script(start=False)
+        harness = """
+const assert = require("node:assert/strict");
+const media = {matches: false, addEventListener() {}};
+globalThis.matchMedia = () => media;
+let operations = [], listeners = {}, nodes = new Map(), raf = new Map(), sequence = 0;
+function mockContext(name) {
+  const context = new Proxy({}, {
+    get(target, key) {
+      if (key in target) return target[key];
+      if (key === "createRadialGradient" || key === "createLinearGradient")
+        return () => ({addColorStop() {}});
+      return (...args) => operations.push([name, key, ...args.map(v => v?.src || v)]);
+    }
+  });
+  context.canvas = {src: name};
+  return context;
+}
+const mainContext = mockContext("main");
+const mockCanvas = {getContext: () => mainContext, addEventListener(type, callback) {
+  listeners[type] = callback;
+}, getBoundingClientRect: () => ({left: 0, top: 0, width: 240, height: 240})};
+function createNode() {
+  return {value: "", textContent: "", checked: false, append() {}, setAttribute() {},
+    replaceChildren() {}, options: [{}, {}], selectedIndex: 0};
+}
+globalThis.document = {
+  visibilityState: "visible", querySelector: () => mockCanvas,
+  getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode()); return nodes.get(id); },
+  createElement(kind) {
+    if (kind !== "canvas") return createNode();
+    const context = mockContext("surface" + (++sequence));
+    return {getContext: () => context};
+  },
+  addEventListener(type, callback) { listeners[type] = callback; }
+};
+globalThis.fetch = () => new Promise(() => {});
+globalThis.requestAnimationFrame = callback => { const id = ++sequence; raf.set(id, callback); return id; };
+globalThis.cancelAnimationFrame = id => raf.delete(id);
+globalThis.Image = class {
+  set src(value) { this.url = value; this.complete = true; this.naturalWidth = this.naturalHeight = 240; }
+  get src() { return this.url; }
+};
+""" + script + """
+const prefix = "/api/packs/test/sprites/";
+const url = name => prefix + name + ".png";
+const layerNames = ["base", "iris_left", "iris_right", "highlights", "eyelids", "brows",
+  "effects", "speaking_mouth", "lite_sprite"];
+packManifest = {render_mode: "layered", prefix, images: new Map(), readySince: new Map(),
+  layers: Object.fromEntries(layerNames.map(name => [name, url(name)])),
+  emotion_overrides: {happy: {sprite: url("happy")}, wink: {brows: url("wink")}},
+  motion: {max_iris_shift_px: 14, max_brow_shift_px: 12, max_brow_tilt_deg: 18}};
+style = {...style, render_mode: "pack", performance_profile: "desktop"};
+contract = {...initial, speaking: true};
+currentPad = [.3, .8, -.6];
+currentVariants = {neutral: 1};
+assert.equal(safePackUrl("https://outside.invalid/x.png"), false);
+assert.equal(safePackUrl(prefix + "%2e%2e/x.png"), false);
+assert.equal(safePackUrl(prefix + "a%2fb.png"), false);
+assert.equal(safePackUrl(prefix + "a%20b.png"), true);
+listeners.pointermove({clientX: 240, clientY: 170});
+const motion = layerMotion(0, [0, .8], 100, 0);
+assert(motion.dx > 0 && Math.hypot(motion.dx, motion.dy) <= 14.00001);
+assert(motion.scale > 1 && motion.browY < 0 && motion.browTilt < 0);
+assert(motion.open[0] > motion.open[1]);
+const drawNames = () => operations.filter(op => op[1] === "drawImage").map(op => op[2]);
+assert(drawPack(100, 1, [0, .8], 16, 0));
+let names = drawNames();
+assert(names.indexOf(url("base")) < names.indexOf(url("iris_left")));
+assert(names.indexOf(url("iris_left")) < names.indexOf(url("highlights")));
+assert(names.indexOf(url("highlights")) < names.indexOf(url("eyelids")));
+assert(names.indexOf(url("eyelids")) < names.indexOf(url("brows")));
+assert(names.indexOf(url("brows")) < names.indexOf(url("effects")));
+assert(names.indexOf(url("effects")) < names.indexOf(url("speaking_mouth")));
+assert(names.includes(url("iris_right")));
+assert(operations.some(op => op[1] === "rotate" && op[2] !== 0));
+assert(operations.some(op => op[1] === "scale" && op[3] < .5));
+assert.equal(drawNames().includes(url("lite_sprite")), false);
+const missing = loadedSprite(url("highlights"));
+missing.naturalWidth = 0;
+operations = [];
+assert(drawPack(120, 1, [0, 0], 16, 0));
+assert(!drawNames().includes(url("highlights")));
+assert(drawNames().includes(url("iris_left")));
+const base = loadedSprite(url("base"));
+base.naturalWidth = 0;
+assert.equal(drawPack(140, 1, [0, 0], 16, 0), false);
+base.naturalWidth = 240;
+style.performance_profile = "embedded";
+operations = [];
+assert(drawPack(160, 1, [0, 0], 16, 0));
+assert(!drawNames().includes(url("effects")));
+assert.equal(pointer.x, 0);
+style.performance_profile = "lite";
+operations = [];
+assert(drawPack(180, 1, [0, 0], 16, 0));
+assert.deepEqual(drawNames(), [url("lite_sprite"), url("speaking_mouth")]);
+delete packManifest.layers.lite_sprite;
+operations = [];
+assert(drawPack(200, 1, [0, 0], 16, 0));
+assert(!drawNames().includes(url("effects")) && !drawNames().includes(url("highlights")));
+style.performance_profile = "desktop";
+currentVariants = {happy: 1};
+operations = [];
+assert(drawPack(300, 1, [0, 0], 16, 0));
+assert(!drawNames().includes(url("happy")));
+operations = [];
+assert(drawPack(380, 1, [0, 0], 16, 0));
+assert(drawNames().includes(url("happy")) && drawNames().includes(url("base")));
+operations = [];
+assert(drawPack(500, 1, [0, 0], 16, 0));
+assert.deepEqual(drawNames(), [url("happy"), url("speaking_mouth")]);
+media.matches = true;
+const staticMotion = layerMotion(1, [0, 0], 100, 0);
+assert.equal(staticMotion.dx, 0);
+assert.equal(staticMotion.dy, 0);
+media.matches = false;
+for (const [name, rate] of Object.entries(profileRates)) {
+  style.performance_profile = name; nextFrame = null;
+  let count = 0;
+  for (let i = 0; i < 1440; i++) if (frameDue(i * 1000 / 144)) count++;
+  assert.equal(count, rate * 10, name);
+}
+media.matches = true;
+style.performance_profile = "desktop"; nextFrame = null;
+let count = 0;
+for (let i = 0; i < 1440; i++) if (frameDue(i * 1000 / 144)) count++;
+assert.equal(count, 150);
+media.matches = false;
+nextFrame = previousDraw = null;
+style = {...style, render_mode: "pack"};
+contract = null;
+apply(initial);
+startFaceRender();
+assert.equal(raf.size, 1);
+document.visibilityState = "hidden";
+listeners.visibilitychange();
+assert.equal(raf.size, 0);
+operations = [];
+render(1000);
+assert.equal(operations.length, 0);
+assert.equal(raf.size, 0);
+document.visibilityState = "visible";
+listeners.visibilitychange();
+assert.equal(raf.size, 1);
+base.naturalWidth = 0;
+const [id, tick] = [...raf][0];
+raf.delete(id);
+tick(1100);
+assert(operations.some(op => op[0] === "main" && op[1] === "fillRect"));
+assert(operations.some(op => op[0] === "main" && op[1] === "fill"));
+"""
+        checked = subprocess.run(
+            ["node", "-"], input=harness.encode("utf-8"), capture_output=True, timeout=10,
+        )
+        self.assertEqual(0, checked.returncode, checked.stderr.decode("utf-8"))
+
     def test_manga_and_anime_dispatch_to_distinct_eye_renderers(self) -> None:
         html = self.request("GET", "/")[2].decode("utf-8")
         for shape, renderer in (("manga_hero", "mangaEye"), ("anime_shonen", "animeEye")):
@@ -231,6 +393,7 @@ assert.deepEqual(sample(301), target);
             "style": FACE_STYLE_PRESETS["cyber_cyan"].to_dict(),
             "presets": list(FACE_STYLE_PRESETS), "shapes": list(EYE_SHAPES), "packs": [],
             "eyewear_styles": list(EYEWEAR_STYLES), "headwear_styles": list(HEADWEAR_STYLES),
+            "performance_profiles": ["desktop", "embedded", "lite"],
         }, json.loads(body))
         status, _, body = self.post_style({"preset": "shonen_aura"})
         self.assertEqual(200, status)
@@ -286,6 +449,45 @@ assert.deepEqual(sample(301), target);
             self.assertEqual({"error": "invalid request"}, json.loads(body))
         self.assertEqual(original, self.request("GET", STYLE_PATH)[2])
 
+    def test_performance_profile_and_layered_api(self):
+        for profile in ("embedded", "lite", "desktop"):
+            status, _, raw = self.post_style({"performance_profile": profile})
+            self.assertEqual(200, status)
+            style = json.loads(raw)["style"]
+            self.assertEqual(profile, style["performance_profile"])
+            self.assertEqual("cyber_cyan", style["preset"])
+        self.assertEqual(200, self.post_style({"performance_profile": "lite"})[0])
+        self.assertEqual("lite", json.loads(self.post_style({"preset": "lofi_dev"})[2])
+                         ["style"]["performance_profile"])
+        before = self.request("GET", STYLE_PATH)[2]
+        for profile in ("unknown", [], True, None):
+            self.assertEqual(400, self.post_style({"performance_profile": profile})[0])
+        self.assertEqual(before, self.request("GET", STYLE_PATH)[2])
+        directory = install_pack(self.packs_dir)
+        (directory / "pack.json").write_text(json.dumps({
+            "schema_version": "2.0", "name": "Layers",
+            "layers": {"sclera": "face.png", "iris": "speaking/open mouth.svg",
+                       "speaking_mouth": "face.png"},
+            "emotion_overrides": {"happy": {"sprite": "face.png"}},
+            "motion": {"max_brow_tilt_deg": 0},
+        }), encoding="utf-8")
+        raw = self.post_style({"render_mode": "pack", "pack_id": "robot"})[2]
+        metadata, = json.loads(raw)["packs"]
+        self.assertEqual("layered", metadata["render_mode"])
+        self.assertEqual("2.0", metadata["schema_version"])
+        self.assertEqual("/api/packs/robot/sprites/face.png", metadata["layers"]["sclera"])
+        manifest = json.loads(self.request("GET", "/api/packs/robot")[2])
+        self.assertEqual(metadata["motion"], manifest["motion"])
+        self.assertEqual(metadata["emotion_overrides"], manifest["emotion_overrides"])
+        status, headers, body = self.request("GET", manifest["layers"]["iris"], all_headers=True)
+        self.assertEqual(200, status)
+        self.assertEqual(SVG, body)
+        self.assertEqual("nosniff", headers["X-Content-Type-Options"])
+        self.assertEqual("no-store", headers["Cache-Control"])
+        self.assertEqual(404, self.request("GET", "/api/packs/robot/sprites/unlisted.png")[0])
+        (directory / "face.png").unlink()
+        self.assertEqual("eyes", json.loads(self.request("GET", STYLE_PATH)[2])["style"]["render_mode"])
+
     def test_pack_metadata_selection_and_degradation(self) -> None:
         status, _, body = self.post_style({"render_mode": "pack", "pack_id": "missing"})
         self.assertEqual(200, status)
@@ -295,10 +497,15 @@ assert.deepEqual(sample(301), target);
         self.assertEqual(200, status)
         data = json.loads(body)
         self.assertEqual("pack", data["style"]["render_mode"])
-        self.assertEqual([{
+        metadata, = data["packs"]
+        self.assertEqual({
             "pack_id": "robot", "name": "Robot 01", "emotions_available": ["neutral"],
             "has_speaking_variants": True,
-        }], data["packs"])
+        }, {key: metadata[key] for key in (
+            "pack_id", "name", "emotions_available", "has_speaking_variants",
+        )})
+        self.assertEqual("flat", metadata["render_mode"])
+        self.assertEqual("1.0", metadata["schema_version"])
         status, _, body = self.request("GET", "/api/packs/robot")
         self.assertEqual(200, status)
         manifest = json.loads(body)

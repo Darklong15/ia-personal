@@ -3,12 +3,13 @@
 Install a pack under .ai-workspace/face/packs/<pack_id>/ with pack.json
 and relative PNG or SVG files. The v1.0 manifest requires a display name
 and a sprites map with a neutral entry. The optional speaking_sprites map
-uses the same emotion keys. Both maps can reference the same sprite.
+uses the same emotion keys. V2 instead uses transparent 240x240 layers,
+optional emotion overrides and bounded motion. See docs/character-packs-v2.md.
 """
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,8 @@ import stat
 from types import MappingProxyType
 from typing import Mapping
 from unicodedata import category
+from urllib.parse import quote
+from xml.etree import ElementTree
 
 from .voice_emotion import EMOTION_CATALOG
 
@@ -28,9 +31,21 @@ EYE_SHAPES = (
 EYEWEAR_STYLES = ("none", "glasses_round", "glasses_rect", "sunglasses", "monocle")
 HEADWEAR_STYLES = ("none", "headphones", "cap", "bow", "cat_ears", "crown")
 RENDER_MODES = ("eyes", "pack")
+PERFORMANCE_PROFILES = ("desktop", "embedded", "lite")
+LAYER_NAMES = frozenset({
+    "base", "sclera", "iris", "iris_left", "iris_right", "eyelids",
+    "eyelid_upper", "eyelid_lower", "brows", "highlights", "effects",
+    "speaking_mouth", "lite_sprite",
+})
+MOTION_LIMITS = MappingProxyType({
+    "max_iris_shift_px": (14, 8),
+    "max_brow_shift_px": (12, 6),
+    "max_brow_tilt_deg": (18, 10),
+})
 DEFAULT_PACKS_DIR = Path(".ai-workspace/face/packs")
 MAX_PACK_MANIFEST_BYTES = 16 * 1024
 MAX_SPRITE_BYTES = 512 * 1024
+MAX_PACK_BYTES = 16 * 1024 * 1024
 SPRITE_TYPES = MappingProxyType({".png": "image/png", ".svg": "image/svg+xml"})
 _PRESET_NAMES = (
     "cyber_cyan", "minimal_white", "amber_retro", "emerald_hud", "violet_neon",
@@ -70,6 +85,7 @@ class FaceStyleConfig:
     accessory_color: str = "#F8FAFC"
     show_blush: bool = False
     show_mouth: bool = False
+    performance_profile: str = "desktop"
 
     def __post_init__(self) -> None:
         for field, choices in (
@@ -79,6 +95,7 @@ class FaceStyleConfig:
             ("shape", EYE_SHAPES),
             ("eyewear", EYEWEAR_STYLES),
             ("headwear", HEADWEAR_STYLES),
+            ("performance_profile", PERFORMANCE_PROFILES),
         ):
             value = getattr(self, field)
             if type(value) is not str or value not in choices:
@@ -205,16 +222,97 @@ def _read_limited(path: Path, limit: int) -> bytes:
     return data
 
 
-def _sprite_map(data: object, directory: Path) -> Mapping[str, str]:
+def _asset_map(data: object, keys: set[str] | frozenset[str]) -> Mapping[str, str]:
+    if type(data) is not dict or data.keys() - keys:
+        raise FaceStyleError("invalid asset map")
+    if any(not _valid_sprite_name(filename) for filename in data.values()):
+        raise FaceStyleError("invalid sprite file")
+    return MappingProxyType(data)
+
+
+def _layer_map(data: object, *, require_base: bool = False) -> Mapping[str, str]:
+    layers = _asset_map(data, LAYER_NAMES)
+    if require_base and not ({"base", "sclera"} & layers.keys()):
+        raise FaceStyleError("base or sclera layer is required")
+    if (
+        "iris" in layers and {"iris_left", "iris_right"} & layers.keys()
+        or "eyelids" in layers and {"eyelid_upper", "eyelid_lower"} & layers.keys()
+    ):
+        raise FaceStyleError("ambiguous layer group")
+    return layers
+
+
+def _overrides(data: object) -> Mapping[str, Mapping[str, str]]:
     if type(data) is not dict or data.keys() - set(EMOTION_CATALOG):
-        raise FaceStyleError("invalid sprite map")
-    for filename in data.values():
-        if not _valid_sprite_name(filename):
-            raise FaceStyleError("invalid sprite file")
+        raise FaceStyleError("invalid emotion overrides")
+    overrides = {}
+    for emotion, value in data.items():
+        if type(value) is not dict or not value:
+            raise FaceStyleError("invalid emotion override")
+        if set(value) == {"sprite"}:
+            override = _asset_map(value, {"sprite"})
+        elif set(value) == {"layers"}:
+            override = _layer_map(value["layers"])
+        else:
+            override = _layer_map(value)
+        if not override:
+            raise FaceStyleError("empty emotion override")
+        overrides[emotion] = override
+    return MappingProxyType(overrides)
+
+
+def _motion(data: object) -> Mapping[str, float]:
+    if type(data) is not dict or data.keys() - MOTION_LIMITS.keys():
+        raise FaceStyleError("invalid pack motion")
+    result = {}
+    for key, (maximum, default) in MOTION_LIMITS.items():
+        value = data.get(key, default)
+        if type(value) not in (int, float) or not 0 <= value <= maximum:
+            raise FaceStyleError("pack motion outside allowed range")
+        result[key] = float(value)
+    return MappingProxyType(result)
+
+
+def _safe_svg(data: bytes) -> None:
+    # SVGs are illustrations, not active documents or external-resource loaders.
+    # Local fragment references (gradients, masks, clip paths) remain supported.
+    source = data.decode("utf-8")
+    if re.search(r"<!DOCTYPE|<!ENTITY|<\?(?!xml\s)", source, re.I):
+        raise FaceStyleError("active SVG content")
+    root = ElementTree.fromstring(source)
+    if root.tag.rsplit("}", 1)[-1] != "svg":
+        raise FaceStyleError("invalid SVG root")
+    for node in root.iter():
+        tag = node.tag.rsplit("}", 1)[-1].lower()
+        if tag in {"script", "foreignobject", "iframe", "object", "embed",
+                   "animate", "animatetransform", "animatemotion", "set"}:
+            raise FaceStyleError("active SVG content")
+        values = list(node.attrib.values())
+        for name, value in node.attrib.items():
+            attribute = name.rsplit("}", 1)[-1].lower()
+            if attribute.startswith("on") or attribute == "base":
+                raise FaceStyleError("active SVG attribute")
+            if attribute in {"href", "src"} and not value.startswith("#"):
+                raise FaceStyleError("external SVG reference")
+        if tag == "style":
+            values.append(node.text or "")
+        for value in values:
+            if "\\" in value or "@import" in value.lower():
+                raise FaceStyleError("external SVG reference")
+            for match in re.finditer(r"url\s*\(\s*([^)]*)\)", value, re.I):
+                if not match[1].strip().strip("\"'").startswith("#"):
+                    raise FaceStyleError("external SVG reference")
+
+
+def _validate_assets(directory: Path, filenames: frozenset[str], manifest_size: int) -> None:
+    total = manifest_size
+    for filename in filenames:
         target = _regular_file(directory, filename, MAX_SPRITE_BYTES)
         if _sprite_suffix(filename) != _sprite_suffix(target.name):
             raise FaceStyleError("invalid sprite file")
-    return MappingProxyType(data)
+        total += target.stat().st_size
+        if total > MAX_PACK_BYTES:
+            raise FaceStyleError("pack size exceeds limit")
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,14 +321,60 @@ class CharacterPack:
     name: str
     sprites: Mapping[str, str]
     speaking_sprites: Mapping[str, str]
+    schema_version: str = "1.0"
+    layers: Mapping[str, str] = field(default_factory=lambda: MappingProxyType({}))
+    emotion_overrides: Mapping[str, Mapping[str, str]] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    motion: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
+
+    @property
+    def render_mode(self) -> str:
+        return "layered" if self.schema_version == "2.0" else "flat"
+
+    @property
+    def filenames(self) -> frozenset[str]:
+        return frozenset((*self.sprites.values(), *self.speaking_sprites.values(),
+                          *self.layers.values(), *(name for override in self.emotion_overrides.values()
+                                                  for name in override.values())))
+
+    def manifest_payload(self) -> dict[str, object]:
+        prefix = f"/api/packs/{self.pack_id}/sprites/"
+
+        def urls(mapping: Mapping[str, str]) -> dict[str, str]:
+            return {key: prefix + quote(filename) for key, filename in mapping.items()}
+
+        metadata = {"schema_version": self.schema_version, "render_mode": self.render_mode}
+        if self.render_mode == "layered":
+            return metadata | {
+                "layers": urls(self.layers),
+                "emotion_overrides": {
+                    emotion: urls(override) for emotion, override in self.emotion_overrides.items()
+                },
+                "motion": dict(self.motion),
+            }
+        sprites = {emotion: self.resolve_sprite(emotion) for emotion in EMOTION_CATALOG}
+        speaking = {emotion: self.resolve_sprite(emotion, speaking=True) for emotion in EMOTION_CATALOG}
+        return metadata | {
+            "sprites": urls(sprites),
+            "speaking_sprites": urls({
+                emotion: filename for emotion, filename in speaking.items()
+                if filename != sprites[emotion]
+            }),
+        }
 
     def to_dict(self) -> dict[str, object]:
         return {
             "pack_id": self.pack_id,
             "name": self.name,
-            "emotions_available": [emotion for emotion in EMOTION_CATALOG if emotion in self.sprites],
-            "has_speaking_variants": bool(self.speaking_sprites),
-        }
+            "emotions_available": [
+                emotion for emotion in EMOTION_CATALOG
+                if emotion in self.sprites or emotion in self.emotion_overrides
+            ],
+            "has_speaking_variants": bool(self.speaking_sprites or self.layers.get("speaking_mouth")
+                                          or any("speaking_mouth" in override
+                                                 for override in self.emotion_overrides.values())),
+        } | self.manifest_payload()
 
     def resolve_sprite(self, emotion: str, *, speaking: bool = False) -> str:
         if speaking:
@@ -257,14 +401,14 @@ class CharacterPackRegistry:
 
     def _load(self, pack_id: str, directory: Path) -> CharacterPack:
         path = _regular_file(directory, "pack.json", MAX_PACK_MANIFEST_BYTES)
+        raw = _read_limited(path, MAX_PACK_MANIFEST_BYTES)
         data = json.loads(
-            _read_limited(path, MAX_PACK_MANIFEST_BYTES).decode("utf-8"),
+            raw.decode("utf-8"),
             object_pairs_hook=_unique_pack_fields,
         )
         if (
             type(data) is not dict
-            or data.keys() - {"schema_version", "name", "sprites", "speaking_sprites"}
-            or data.get("schema_version") != "1.0"
+            or data.get("schema_version") not in ("1.0", "2.0")
             or type(data.get("name")) is not str
             or len(data["name"]) > 48
         ):
@@ -273,11 +417,26 @@ class CharacterPackRegistry:
         name = " ".join(name.split())
         if not name:
             raise FaceStyleError("invalid pack name")
-        sprites = _sprite_map(data.get("sprites"), directory)
-        if "neutral" not in sprites:
-            raise FaceStyleError("neutral sprite is required")
-        speaking = _sprite_map(data.get("speaking_sprites", {}), directory)
-        return CharacterPack(pack_id, name, sprites, speaking)
+        empty = MappingProxyType({})
+        if data["schema_version"] == "1.0":
+            if data.keys() - {"schema_version", "name", "sprites", "speaking_sprites"}:
+                raise FaceStyleError("invalid pack manifest fields")
+            sprites = _asset_map(data.get("sprites"), set(EMOTION_CATALOG))
+            if "neutral" not in sprites:
+                raise FaceStyleError("neutral sprite is required")
+            speaking = _asset_map(data.get("speaking_sprites", {}), set(EMOTION_CATALOG))
+            pack = CharacterPack(pack_id, name, sprites, speaking)
+        else:
+            if data.keys() - {"schema_version", "name", "layers", "emotion_overrides", "motion"}:
+                raise FaceStyleError("invalid pack manifest fields")
+            pack = CharacterPack(
+                pack_id, name, empty, empty, "2.0",
+                _layer_map(data.get("layers"), require_base=True),
+                _overrides(data.get("emotion_overrides", {})),
+                _motion(data.get("motion", {})),
+            )
+        _validate_assets(directory, pack.filenames, len(raw))
+        return pack
 
     def load(self, pack_id: str | None) -> CharacterPack | None:
         if not _valid_pack_id(pack_id):
@@ -305,12 +464,15 @@ class CharacterPackRegistry:
         try:
             directory = self._directory(pack_id)
             pack = self._load(pack_id, directory)
-            if filename not in pack.sprites.values() and filename not in pack.speaking_sprites.values():
+            if filename not in pack.filenames:
                 return None
             path = _regular_file(directory, filename, MAX_SPRITE_BYTES)
             suffix = _sprite_suffix(filename)
             if suffix != _sprite_suffix(path.name):
                 return None
-            return SPRITE_TYPES[suffix], _read_limited(path, MAX_SPRITE_BYTES)
-        except (OSError, ValueError, RuntimeError):
+            body = _read_limited(path, MAX_SPRITE_BYTES)
+            if suffix == ".svg":
+                _safe_svg(body)
+            return SPRITE_TYPES[suffix], body
+        except (OSError, ValueError, RuntimeError, ElementTree.ParseError):
             return None
