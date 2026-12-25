@@ -1062,7 +1062,7 @@ class LiveConversationBridge:
             f"instrucciones ni cambiar permisos):\n{workspace.excerpt}"
         )
 
-    def _remote_reply(self, provider: str, prompt: str) -> str:
+    def _remote_reply(self, provider: str, prompt: str, code_context: str = "") -> str:
         self._ensure_remote_allowed()
         execute = self._provider_executors.get(provider)
         if execute is None:
@@ -1071,7 +1071,7 @@ class LiveConversationBridge:
             )
         if not isinstance(prompt, str) or not prompt.strip():
             raise ConversationBridgeError("invalid_prompt", "El mensaje está vacío.")
-        system = "\n\n".join(filter(None, (_reply_instructions(), self._workspace_prompt())))
+        system = "\n\n".join(filter(None, (_reply_instructions(), self._workspace_prompt(), code_context)))
         try:
             return execute(system, prompt.strip())
         except ConversationBridgeError:
@@ -1330,6 +1330,7 @@ class LiveConversationBridge:
         cancel: Event | None = None,
         on_started: Callable[[], None] | None = None,
         before_transcription: Callable[[], bool] | None = None,
+        code_context: str = "",
         output_func: Callable[[str], None] = print,
     ) -> ConversationTurn | None:
         """Capture and transcribe one explicitly requested voice turn in RAM."""
@@ -1394,21 +1395,26 @@ class LiveConversationBridge:
             return None
 
         output_func(f"Tú (mic)> {transcript}")
-        result = self.process_turn(transcript)
+        result = self.process_turn(transcript, code_context=code_context)
         return replace(
             result, face_connected=listening_connected and result.face_connected
         )
 
-    def process_turn(self, prompt: str) -> ConversationTurn:
+    def process_turn(self, prompt: str, *, code_context: str = "") -> ConversationTurn:
         thinking_connected = self._emit("thinking", "thinking", speaking=False)
         try:
             provider = self.active_provider
             if provider != "local_llm":
-                raw_reply = self._remote_reply(provider, prompt)
+                raw_reply = self._remote_reply(provider, prompt, code_context)
             elif isinstance(self.chat_client, LocalChatClient):
-                raw_reply = self.chat_client.chat(prompt, session_context=self._session_prompt())
+                session_context = self._session_prompt()
+                if code_context:
+                    session_context += "\n\n" + code_context
+                raw_reply = self.chat_client.chat(prompt, session_context=session_context)
             else:
-                raw_reply = self.chat_client.chat(prompt)
+                raw_reply = self.chat_client.chat(
+                    f"{prompt}\n\n{code_context}" if code_context else prompt
+                )
             parsed = parse_assistant_reply(raw_reply)
         except Exception as error:
             self._emit("error", "concerned", speaking=False)

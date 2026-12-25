@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import redirect_stdout
 from dataclasses import replace
 from http.client import HTTPConnection
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
@@ -15,7 +16,7 @@ import socket
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 
@@ -125,6 +126,9 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
         self.assertIn(b"Micr", html)
         for control in (
             b"chat-workspace", b"workspace-form", b"workspace-reindex", b"chat-provider",
+            b"code-context", b"code-files", b"code-git", b"code-attachments", b"repo-form",
+            b"code-test-runner", b"code-test-run", b"code-test-send", b"code-test-output",
+            b"code-patch-review", b"code-patch-undo", b"code-patch-tests",
             b"troko-view", b"troko-configure", b"troko-today", b"troko-add-habit",
             b"troko-add-reminder", b"tool-brief", b"tool-rescue", b"tool-organize",
             b"brief-scope", b"brief-smart", b"rescue-blocker", b"rescue-minutes", b"rescue-smart",
@@ -132,14 +136,328 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             b"organize-smart", b"organize-audit", b"organize-preview", b"tool-result",
         ):
             self.assertIn(b'id="' + control + b'"', html)
-        self.assertIn(b"if (renderTroko()) return;", html)
-        self.assertNotRegex(html, rb"https?://|<script\s+src=|innerHTML")
-        if node := shutil.which("node"):
-            script, = re.findall(rb"<script>(.*?)</script>", html, flags=re.S)
-            path = self.root / "chat.js"
-            path.write_bytes(script)
-            checked = subprocess.run([node, "--check", str(path)], capture_output=True, text=True)
-            self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn(b"if (renderTroko()) return;", self.request("GET", "/assets/canvas.js")[2])
+        self.assertIn(b"qwen2.5-coder:7b", html)
+        self.assertNotRegex(html, rb"https?://|<script>|<style>|innerHTML")
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertIn("style-src 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn("'unsafe-inline'", headers["Content-Security-Policy"])
+        self.assertEqual(re.findall(rb'<script defer src="([^"]+)">', html),
+                         [b"/assets/canvas.js", b"/assets/app.js"])
+        self.assertEqual(re.findall(rb'<link rel="stylesheet" href="([^"]+)">', html),
+                         [b"/assets/face.css", b"/assets/design-system.css"])
+
+    def test_strict_asset_allowlist_and_security_headers(self):
+        for name, content_type in (
+            ("app.js", "text/javascript; charset=utf-8"),
+            ("canvas.js", "text/javascript; charset=utf-8"),
+            ("face.css", "text/css; charset=utf-8"),
+            ("design-system.css", "text/css; charset=utf-8"),
+        ):
+            with self.subTest(name=name):
+                status, headers, body = self.request("GET", "/assets/" + name)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers["Content-Type"], content_type)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+                self.assertEqual(int(headers["Content-Length"]), len(body))
+                self.assertTrue(body.decode("utf-8").strip())
+                self.assertNotRegex(body, rb"(?i)\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b|https?://|@import")
+        for path in (
+            "/assets/", "/assets/index.html", "/assets/face-screen.html",
+            "/assets/../app.js", "/assets/../web_chat_ui.py",
+            "/assets/%2e%2e/app.js", "/assets/%61pp.js", "/assets/app.js?x=1",
+            "/assets/sub/../app.js", "/assets/APP.js", "/assets/app.js/extra",
+            "/assets/..%5cweb_chat_ui.py", "/assets/unknown.js",
+        ):
+            with self.subTest(path=path):
+                status, _, body = self.request("GET", path)
+                self.assertIn(status, (400, 404))
+                self.assertEqual(json.loads(body), {"error": "invalid request"})
+        self.assertEqual(self.request("GET", "/assets/app.js", headers={"Host": "invalid"})[0], 400)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_javascript_assets_and_rendered_canvas_syntax(self):
+        from ai_workspace.face_simulator import render_face_page
+
+        asset_dir = Path(__file__).resolve().parents[1] / "src/ai_workspace/web_assets"
+        paths = sorted(asset_dir.glob("*.js"))
+        self.assertTrue(paths)
+        for asset in paths:
+            rendered = self.root / asset.name
+            rendered.write_bytes(self.request("GET", "/assets/" + asset.name)[2])
+            for path in (asset, rendered):
+                with self.subTest(path=path):
+                    checked = subprocess.run(["node", "--check", str(path)], capture_output=True, timeout=10)
+                    self.assertEqual(checked.returncode, 0, checked.stderr)
+        script, = re.findall(rb"<script>(.*?)</script>", render_face_page(), flags=re.S)
+        standalone = self.root / "standalone.js"
+        standalone.write_bytes(script)
+        checked = subprocess.run(["node", "--check", str(standalone)], capture_output=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_action_reaction_is_visual_only_and_yields_to_live_events(self):
+        html = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        self.assertIn('reactToAction(choice === "confirm" ? "confirmed" : "cancelled")', html)
+        self.assertIn('reactToAction("error")', html)
+        script = html.split("function displayExpression(expression)", 1)[1].split(
+            "function animateExpressions()", 1
+        )[0]
+        harness = """
+const assert = require("node:assert/strict");
+const initial = {emotion: "neutral", operational_state: "idle", intensity: .5,
+  transition_ms: 250, speaking: false, schema_version: "1.0", fallback_applied: false};
+const reducedMotion = {matches: false};
+let latestExpression = initial, actionReactionTimer = null, displayed, nextTimer, delay;
+const nodes = {};
+const $ = name => nodes[name] ||= {};
+const apply = expression => { displayed = expression; };
+const setTimeout = (callback, ms) => { nextTimer = callback; delay = ms; return 1; };
+const clearTimeout = () => { nextTimer = null; };
+function displayExpression(expression)""" + script + """
+reactToAction("confirmed");
+assert.equal(displayed.emotion, "happy"); assert.equal(delay, 1300);
+showExpression(initial); assert.equal(displayed.emotion, "happy");
+nextTimer(); assert.deepEqual(displayed, initial);
+reactToAction("cancelled"); assert.equal(displayed.emotion, "empathetic");
+reactToAction("error"); assert.equal(displayed.emotion, "concerned");
+const work = {...initial, operational_state: "thinking", emotion: "thinking"};
+showExpression(work); assert.deepEqual(displayed, work);
+assert.equal(actionReactionTimer, null); assert.equal(nextTimer, null);
+reducedMotion.matches = true;
+reactToAction("confirmed"); assert.equal(delay, 450);
+nextTimer(); assert.deepEqual(displayed, work);
+"""
+        checked = subprocess.run(
+            ["node", "-"], input=harness.encode("utf-8"), capture_output=True, timeout=10,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr.decode("utf-8"))
+
+    def test_workspace_modules_theme_and_control_placement(self):
+        class LayoutParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stack = []
+                self.nodes = {}
+                self.navigation = []
+
+            def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+                if "id" in attrs:
+                    node_id = attrs["id"]
+                    if node_id in self.nodes:
+                        raise AssertionError("Duplicate element ID: " + node_id)
+                    self.nodes[node_id] = (tag, attrs, tuple(item[1] for item in self.stack))
+                if "data-module" in attrs:
+                    self.navigation.append(attrs)
+                if tag not in {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                               "link", "meta", "param", "source", "track", "wbr"}:
+                    self.stack.append((tag, attrs.get("id")))
+
+            def handle_startendtag(self, tag, attrs):
+                self.handle_starttag(tag, attrs)
+                self.handle_endtag(tag)
+
+            def handle_endtag(self, tag):
+                for index in range(len(self.stack) - 1, -1, -1):
+                    if self.stack[index][0] == tag:
+                        del self.stack[index:]
+                        break
+
+        status, _, html = self.request("GET", "/")
+        self.assertEqual(status, 200)
+        parser = LayoutParser()
+        parser.feed(html.decode("utf-8"))
+        ids = parser.nodes
+        modules = ("conversation", "projects", "focus", "organizer", "memory", "appearance", "settings")
+        self.assertEqual([item["data-module"] for item in parser.navigation], list(modules))
+        self.assertEqual([item["data-module"] for item in parser.navigation
+                          if item.get("aria-current") == "page"], ["conversation"])
+        for item in parser.navigation:
+            module = item["data-module"]
+            self.assertEqual(item["aria-controls"], "module-" + module)
+            _, attrs, ancestors = ids["module-" + module]
+            self.assertIn("workspace-main", ancestors)
+            self.assertEqual("inert" in attrs, module != "conversation")
+        for zone in ("workspace-sidebar", "workspace-main", "workspace-companion"):
+            self.assertIn(zone, ids)
+        groups = {
+            "module-conversation": ("messages", "composer", "mic", "send", "code-context", "code-git",
+                                    "code-test-run", "code-test-send"),
+            "module-projects": ("chat-workspace", "workspace-form", "repo-form", "workspace-reindex"),
+            "module-focus": ("brief-form", "rescue-form", "tool-result"),
+            "module-organizer": ("organize-form", "organize-result"),
+            "module-memory": ("profile-status", "notes", "memory-form"),
+            "module-appearance": ("appearance-controls",),
+            "module-settings": ("chat-provider", "chat-model", "chat-skill", "chat-voice", "theme-select"),
+            "workspace-companion": ("live-state", "live-emotion", "zoom", "troko-view", "customize-face"),
+            "workspace-sidebar": ("module-nav", "sidebar-workspace", "sidebar-provider",
+                                  "sidebar-model", "sidebar-privacy"),
+        }
+        for zone, controls in groups.items():
+            for control in controls:
+                with self.subTest(zone=zone, control=control):
+                    self.assertIn(zone, ids[control][2])
+        js = self.request("GET", "/assets/app.js")[2]
+        css = self.request("GET", "/assets/design-system.css")[2]
+        self.assertIn(b'$("appearance-controls").append($("style-title").closest("section"))', js)
+        for control in ("presets", "shape", "left_color", "eyewear", "headwear", "pack_id"):
+            self.assertIn(control, ids)
+        for theme, label in (
+            (b"midnight", b"Midnight"), (b"cyber", b"Cyber"),
+            (b"graphite", b"Graphite"), (b"studio-light", b"Studio Light"),
+        ):
+            self.assertIn(b'<option value="' + theme + b'">' + label + b'</option>', html)
+            self.assertIn(b'[data-theme="' + theme + b'"]', css)
+        for control in ("nav-toggle", "companion-toggle", "workspace-mode", "command-open",
+                        "command-palette", "command-search", "command-results", "command-close"):
+            self.assertIn(control, ids)
+        self.assertEqual(ids["nav-toggle"][1]["aria-controls"], "workspace-sidebar")
+        self.assertEqual(ids["companion-toggle"][1]["aria-controls"], "workspace-companion")
+        self.assertEqual(ids["command-palette"][0], "dialog")
+        self.assertEqual(ids["command-open"][1]["aria-keyshortcuts"], "Control+K")
+        for mode in (b"conversation", b"development", b"productivity"):
+            self.assertIn(b'<option value="' + mode + b'">', html)
+        self.assertIn(b"prefers-reduced-motion: reduce", css)
+        self.assertIn(b"opacity 160ms", css)
+        self.assertIn(b'localStorage.getItem(key)', js)
+        self.assertIn(b'localStorage.setItem(key, value)', js)
+        self.assertIn(b'dark: "midnight", minimal: "studio-light", cyberpunk: "cyber"', js)
+        self.assertNotRegex(html + js + css, rb"(?i)<iframe\b|\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b")
+        self.assertNotRegex(css, rb"(?i)@import|url\s*\(\s*['\"]?https?:")
+
+    def test_theme_tokens_meet_wcag_aa_contrast(self):
+        css = self.request("GET", "/assets/design-system.css")[2].decode("utf-8")
+
+        def luminance(color):
+            channels = [int(color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            linear = [c / 12.92 if c <= .04045 else ((c + .055) / 1.055) ** 2.4
+                      for c in channels]
+            return sum(c * w for c, w in zip(linear, (.2126, .7152, .0722)))
+
+        def contrast(a, b):
+            low, high = sorted((luminance(a), luminance(b)))
+            return (high + .05) / (low + .05)
+
+        for theme in ("midnight", "cyber", "graphite", "studio-light"):
+            block = re.search(r'\[data-theme="' + theme + r'"\]\s*\{([^}]+)\}', css)[1]
+            colors = dict(re.findall(r"--([a-z-]+): (#[0-9a-fA-F]{6});", block))
+            for surface in ("bg", "surface", "raised", "field", "selected", "user"):
+                for foreground in ("text", "muted", "accent", "warning", "success", "danger"):
+                    with self.subTest(theme=theme, surface=surface, foreground=foreground):
+                        self.assertGreaterEqual(contrast(colors[foreground], colors[surface]), 4.5)
+                for foreground in ("edge", "focus"):
+                    with self.subTest(theme=theme, surface=surface, foreground=foreground):
+                        self.assertGreaterEqual(contrast(colors[foreground], colors[surface]), 3)
+            self.assertGreaterEqual(contrast(colors["accent"], colors["on-accent"]), 4.5)
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_adaptive_controls_with_local_dom_harness(self):
+        js = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        fragment = js.split("const navButtons =", 1)[1].split("const toolPanels", 1)[0]
+        harness = """
+const assert = require("node:assert/strict");
+const nodes = new Map(), saved = new Map(), listeners = {}, views = [];
+function mock(id) {
+  return {id, dataset: {}, attributes: {}, hidden: false, inert: false, value: "", open: false,
+    children: [], options: [], scrollHeight: 100,
+    classList: {toggle(name, value) { this[name] = value; }},
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
+    contains(node) { return this.children.includes(node); },
+    focus() { document.activeElement = this; },
+    querySelector() { return {textContent: id}; },
+    replaceChildren(...children) { this.children = children; },
+    querySelectorAll() { return this.children; },
+    addEventListener(name, fn) { if (name === "close") this.onclose = fn; else this[name] = fn; },
+    showModal() { this.open = true; }, close() { this.open = false; },
+    click() { this.onclick?.(); }};
+}
+const $ = id => { if (!nodes.has(id)) nodes.set(id, mock(id)); return nodes.get(id); };
+const navs = ["conversation", "focus", "projects", "memory"].map(id => {
+  const button = mock(id); button.dataset.module = id; return button;
+});
+const document = {querySelectorAll: () => navs, activeElement: null,
+  documentElement: mock("root"), createElement: tag => mock(tag),
+  addEventListener(name, fn) { listeners[name] = fn; }};
+const window = {matchMedia: () => ({matches: false, addEventListener() {}})};
+const localStorage = {getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value)};
+let workspaceState = null;
+const requestTrokoView = view => views.push(view);
+const memoryAction = () => {};
+$("workspace-mode").options = [{value: "development", textContent: "Desarrollo"}];
+$("theme-select").options = [{value: "studio-light", textContent: "Studio Light"}];
+saved.set("ia-personal.visual-theme", "minimal");
+const navButtons =""" + fragment + """
+assert.equal(document.documentElement.dataset.theme, "studio-light");
+applyTheme("cyberpunk", true); assert.equal(saved.get(themeKey), "cyber");
+applyTheme("__proto__"); assert.equal(document.documentElement.dataset.theme, "midnight");
+$("nav-toggle").click(); assert.equal(sidebar.hidden, true); assert.equal(saved.get(navKey), "true");
+$("companion-toggle").click(); assert.equal(companion.hidden, true);
+selectWorkspaceMode("development");
+assert.equal(companion.hidden, false); assert.equal($("code-context").hidden, false);
+assert.equal($("code-context").open, true); assert.equal($("code-no-repo").hidden, false);
+assert.equal($("code-test-fields").hidden, true);
+workspaceState = {repo_revision: "test"}; syncCodeWorkspaceDisplay();
+assert.equal($("code-no-repo").hidden, true); assert.equal($("code-test-fields").hidden, false);
+selectWorkspaceMode("productivity");
+assert.equal($("module-focus").inert, false); assert.equal(views.at(-1), "today");
+assert.equal($("code-context").open, false);
+selectWorkspaceMode("conversation"); assert.equal(views.at(-1), "face");
+const key = {ctrlKey: true, key: "k", preventDefault() { this.prevented = true; }};
+listeners.keydown(key); assert.equal(key.prevented, true); assert.equal(palette.open, true);
+commandSearch.value = "desarrollo"; commandSearch.oninput();
+assert.equal(commandResults.children.length, 1);
+palette.keydown({key: "ArrowDown", preventDefault() {}});
+assert.equal(document.activeElement, commandResults.children[0]);
+document.activeElement.click(); assert.equal(palette.open, false);
+assert.equal(currentMode, "development");
+openPalette(); commandSearch.value = "Studio"; commandSearch.oninput();
+palette.keydown({key: "Enter", preventDefault() {}});
+assert.equal(document.documentElement.dataset.theme, "studio-light");
+openPalette(); commandSearch.value = "no match"; commandSearch.oninput();
+palette.keydown({key: "Escape", preventDefault() {}});
+assert.equal(palette.open, false);
+"""
+        checked = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                 capture_output=True, timeout=10)
+        self.assertEqual(checked.returncode, 0, checked.stderr.decode("utf-8"))
+
+    def test_chat_actions_confirm_cancel_and_replay_without_llm(self):
+        self.chat.chat = Mock(side_effect=AssertionError("must not call LLM"))
+        proposal = self.api("POST", "/api/chat", {"text": "pomodoro 35"})["pending_action"]
+        self.assertEqual(self.api("GET", "/api/troko")["pomodoro"]["state"], "idle")
+        action_id = proposal["action_id"]
+        status, _, _ = self.request("POST", "/api/actions/confirm", {"action_id": action_id},
+                                    headers={"Origin": "https://foreign.example"})
+        self.assertEqual(status, 400)
+        result = self.api("POST", "/api/actions/confirm", {"action_id": action_id})
+        self.assertEqual(result["troko"]["view"], "pomodoro")
+        self.assertEqual(result["troko"]["pomodoro"]["work_minutes"], 35)
+        self.api("POST", "/api/actions/confirm", {"action_id": action_id}, status=400)
+        proposal = self.api("POST", "/api/chat", {"text": "agrega hábito: tomar agua"})["pending_action"]
+        action_id = proposal["action_id"]
+        self.api("POST", "/api/actions/cancel", {"action_id": action_id})
+        self.api("POST", "/api/actions/confirm", {"action_id": action_id}, status=400)
+        self.assertEqual(self.api("GET", "/api/troko")["habits"], [])
+        self.api("POST", "/api/actions/confirm", {"action_id": "invalid"}, status=400)
+        self.chat.chat.assert_not_called()
+
+    def test_chat_action_workspace_change_invalidates_pending_task(self):
+        self.api("POST", "/api/chat", {"text": "anota tarea: revisar"}, status=400)
+        self._tool_workspace("first")
+        self._tool_workspace("second")
+        self.api("POST", "/api/workspaces/select", {"name": "first"})
+        proposal = self.api("POST", "/api/chat", {"text": "anota tarea: revisar"})["pending_action"]
+        self.api("POST", "/api/workspaces/select", {"name": "second"})
+        self.api("POST", "/api/actions/confirm", {"action_id": proposal["action_id"]}, status=400)
+        proposal = self.api("POST", "/api/chat", {"text": "anota tarea: revisar"})["pending_action"]
+        result = self.api("POST", "/api/actions/confirm", {"action_id": proposal["action_id"]})
+        self.assertEqual(result["troko"]["view"], "today")
+        self.assertEqual(result["troko"]["today"]["items"][0]["title"], "revisar")
+        self.assertNotIn("revisar", (self.manager.root / "first" / "TASKS.md").read_text(encoding="utf-8"))
+        self.assertIn("revisar", (self.manager.root / "second" / "TASKS.md").read_text(encoding="utf-8"))
 
     def _tool_workspace(self, name, *tasks):
         self.api("POST", "/api/workspaces", {
@@ -769,6 +1087,190 @@ class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
         self.assertEqual(self.api("GET", "/api/workspaces")["active_provider"], "local_llm")
         self.assertEqual(self._turn("publico", "local_llm")["reply"], "Respuesta local")
         self.assertEqual(self.gemini_process.call_count, 4)
+
+    def test_code_context_is_explicit_revision_bound_and_absent_from_audit(self):
+        repo = self.root / "repo"
+        repo.mkdir()
+        source = "value = 'offline source fixture'"
+        (repo / "main.py").write_text(source, encoding="utf-8")
+        (repo / ".env").write_text("hidden env fixture", encoding="utf-8")
+        self.api("POST", "/api/workspaces", {
+            "name": "codigo", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        selected = self._select("codigo")
+        listing = self.api("GET", "/api/code-context")
+        self.assertEqual(listing, {"files": ["main.py"], "repo_revision": selected["repo_revision"]})
+        self.api("POST", "/api/config", {"model": "qwen2.5-coder:7b"})
+        attachments = {"files": ["main.py"], "include_git": True, "repo_revision": listing["repo_revision"]}
+        turn = {
+            "text": "consulta con código",
+            "route": {"workspace": "codigo", "provider": "local_llm"},
+        }
+        self.api("POST", "/api/chat", turn | {"code_context": attachments})
+        attached = self.ollama.requests[-1][1]
+        self.api("POST", "/api/chat", turn)
+        ordinary = self.ollama.requests[-1][1]
+        self.assertIn(source, json.dumps(attached["messages"]))
+        self.assertIn("git status --short", json.dumps(attached["messages"]))
+        self.assertNotIn(source, json.dumps(ordinary["messages"]))
+        self.assertEqual(attached["model"], "qwen2.5-coder:7b")
+
+        for files in ([".env"], ["../main.py"], ["main.py"] * 6):
+            self.api("POST", "/api/chat", turn | {"code_context": attachments | {"files": files}}, status=400)
+        self.assertEqual(len(self.ollama.requests), 2)
+
+        self.assertIsNone(self._provider("gemini_cli")["model"])
+        self.assertIsNone(self.api("GET", "/api/state")["model"])
+        self.api("POST", "/api/config", {"model": "qwen2.5-coder:7b"}, status=400)
+        remote_turn = turn | {"route": turn["route"] | {"provider": "gemini_cli"}}
+        self.api("POST", "/api/chat", remote_turn | {"code_context": attachments})
+        prompt = self.gemini_process.call_args.args[1].decode()
+        self.assertIn(source, prompt)
+        self.assertNotIn("hidden env fixture", prompt)
+        audit = self.audit.read_text(encoding="utf-8")
+        for private in (source, "offline source fixture", turn["text"], str(repo), str(repo).replace(chr(92), "/")):
+            self.assertNotIn(private, audit)
+
+        calls = self.gemini_process.call_count
+        updated = self.api("POST", "/api/workspaces/repo", {"name": "codigo", "repo_path": str(repo)})
+        self.assertNotEqual(updated["repo_revision"], listing["repo_revision"])
+        self.api("POST", "/api/chat", remote_turn | {"code_context": attachments}, status=409)
+        self.assertEqual(self.gemini_process.call_count, calls)
+        self.assertEqual(self._provider("local_llm")["model"], "qwen2.5-coder:7b")
+        cleared = self.api("POST", "/api/workspaces/repo", {"name": "codigo", "repo_path": None})
+        self.assertIsNone(cleared["repo_revision"])
+        self.api("GET", "/api/code-context", status=400)
+
+    def test_governed_code_patch_http(self):
+        repo = self.root / "patch-repo"
+        repo.mkdir()
+        target = repo / "example.py"
+        target.write_bytes(b"original\n")
+        self.api("POST", "/api/workspaces", {
+            "name": "patches", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        self._select("patches")
+        body = {"edits": [{"path": "example.py", "new_content": "updated\n"}]}
+        origin = {"Origin": self.server.url}
+
+        def post(action, data, status=200, headers=origin):
+            actual, _, raw = self.request("POST", "/api/code-patches/" + action, data, headers=headers)
+            self.assertEqual(actual, status, raw)
+            return json.loads(raw) if actual == 200 else None
+
+        post("propose", body, 400, {})
+        post("propose", body, 400, {"Origin": "https://foreign.example"})
+        proposal = post("propose", body)
+        self.assertIn("+updated", proposal["diff"])
+        self.assertEqual(target.read_bytes(), b"original\n")
+        key = {"patch_id": proposal["patch_id"]}
+        post("apply", key, 400, {})
+        self.assertTrue(post("apply", key)["undo_available"])
+        self.assertEqual(target.read_bytes(), b"updated\n")
+        post("apply", key, 400)
+        self.assertTrue(post("undo", key)["reverted"])
+        self.assertEqual(target.read_bytes(), b"original\n")
+        post("undo", key, 400)
+        key = {"patch_id": post("propose", body)["patch_id"]}
+        self.assertTrue(post("cancel", key)["cancelled"])
+        post("apply", key, 400)
+        key = {"patch_id": post("propose", body)["patch_id"]}
+        self._select(None)
+        self._select("patches")
+        post("apply", key, 400)
+        key = {"patch_id": post("propose", body)["patch_id"]}
+        self._provider("gemini_cli")
+        post("apply", key, 400)
+        self.assertEqual(target.read_bytes(), b"original\n")
+        self._provider("local_llm")
+        fence = chr(96) * 3
+        body["title"] = "Review fixture"
+        reply = fence + "json\n" + json.dumps({"code_patch": body}) + "\n" + fence
+        self.ollama.chat_response = (200, {"choices": [{"message": {"content": json.dumps({
+            "emotion": "neutral", "reply": reply,
+        })}}]})
+        turn = self._turn("patches", "local_llm")
+        self.assertIn("pending_patch", turn)
+        self.assertIn("+updated", turn["pending_patch"]["diff"])
+        self.assertEqual(target.read_bytes(), b"original\n")
+        post("cancel", {"patch_id": turn["pending_patch"]["patch_id"]})
+        if self.audit.exists():
+            audit = self.audit.read_text(encoding="utf-8")
+            self.assertNotIn("updated", audit)
+            self.assertNotIn(str(repo), audit)
+
+    def test_code_test_http_explicit_scope_and_no_audit_output(self):
+        self.assertEqual(self.api("GET", "/api/code-tests/runners")["runners"], [])
+        repo = self.root / "test-repo"
+        (repo / "tests").mkdir(parents=True)
+        fixture = "offline failure output fixture"
+        (repo / "tests" / "test_example.py").write_text(
+            "import unittest\nclass Example(unittest.TestCase):\n"
+            "    def test_failure(self): self.fail(" + repr(fixture) + ")\n", encoding="utf-8",
+        )
+        self.api("POST", "/api/workspaces", {
+            "name": "testing", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        selected = self._select("testing")
+        listing = self.api("GET", "/api/code-tests/runners")
+        self.assertIn("python_unittest", listing["runners"])
+        self.assertEqual(listing["repo_revision"], selected["repo_revision"])
+        self.assertEqual(listing["workspace"], "testing")
+        body = {"runner_id": "python_unittest", "workspace": "testing",
+                "repo_revision": listing["repo_revision"]}
+        path = "/api/code-tests/run"
+        origin = {"Origin": self.server.url}
+        for headers in ({}, {"Origin": "https://foreign.example"}, {"Origin": "null"}):
+            self.assertEqual(self.request("POST", path, body, headers=headers)[0], 400)
+        for extra in ({"runner_id": "arbitrary"}, {"target_file": "../outside.py"},
+                      {"command": "echo unsafe"}):
+            self.assertEqual(self.request("POST", path, body | extra, headers=origin)[0], 400)
+        self.assertEqual(self.request("POST", path, body | {"repo_revision": "old"}, headers=origin)[0], 409)
+        status, _, raw = self.request("POST", path, body, headers=origin)
+        self.assertEqual(status, 200, raw)
+        result = json.loads(raw)
+        self.assertEqual(result["status"], "failed", result)
+        self.assertIn(fixture, result["output_excerpt"])
+        self.assertNotIn(str(repo), result["output_excerpt"])
+        self.assertEqual(self.ollama.requests, [])
+        if self.audit.exists():
+            self.assertNotIn(fixture, self.audit.read_text(encoding="utf-8"))
+        self._provider("gemini_cli")
+        self.api("POST", "/api/chat", {
+            "text": "Analiza estas pruebas: " + result["output_excerpt"],
+            "route": {"workspace": "testing", "provider": "gemini_cli"},
+        })
+        self.assertIn(fixture, self.gemini_process.call_args.args[1].decode())
+        audit = self.audit.read_text(encoding="utf-8")
+        self.assertNotIn(fixture, audit)
+        self.assertNotIn(str(repo), audit)
+
+        # A running request must not prevent changing the workspace, and its
+        # result must be discarded even when the user switches away and back.
+        entered, release = Event(), Event()
+        responses = []
+
+        def slow(*args, **kwargs):
+            entered.set()
+            release.wait(5)
+            return result
+
+        with patch("ai_workspace.web_chat_ui.run_repo_tests", side_effect=slow):
+            worker = Thread(target=lambda: responses.append(self.request("POST", path, body, headers=origin)),
+                            daemon=True)
+            worker.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                self._select(None)
+                self._select("testing")
+            finally:
+                release.set()
+                worker.join(5)
+        self.assertEqual(responses[0][0], 409)
+        self.assertNotIn(fixture.encode(), responses[0][2])
 
     def test_local_diagnostics_use_http_status_and_discard_response_body(self):
         private = "fixture private detail"

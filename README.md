@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/release-badges.svg" alt="v0.4.0 · Python 3.11 | 3.12 | 3.13 · 368 passing · 0 external / stdlib · HMAC-SHA-256 · fail-closed · MIT" width="590">
+  <img src="docs/assets/release-badges.svg" alt="v0.5.0 · Python 3.11 | 3.12 | 3.13 · 438 tests · 0 external / stdlib · HMAC-SHA-256 · fail-closed · MIT" width="590">
 </p>
 
 <p align="center">
@@ -42,12 +42,15 @@ trazabilidad en una bitácora sanitizada.
 > no prompts completos, respuestas privadas ni secretos. Los contextos
 > `private-context` y `local-only` nunca se envían a proveedores remotos.
 
-### Experiencia en `v0.4.0`
+### Experiencia en `v0.5.0`
 
 | Capacidad | Qué puedes hacer |
 | :-------- | :--------------- |
-| **Consola web y Workspaces** | Cambiar de workspace en caliente en `chat-ui`, usar el enrutamiento multi-IA según la política del proyecto y consultar Brief, Rescue y Organize en paneles de solo lectura. |
-| **Rostro y vistas Troko** | Usar el lienzo local de 240×240 para Rostro, Pomodoro, Hoy, Hábitos y Recordatorios. El rostro muestra el estado `speaking` durante la reproducción de audio. |
+| **Escritorio y Workspaces** | Iniciar con `launch` en una ventana independiente; cambiar de workspace en caliente y usar enrutamiento multi-IA según la política del proyecto. |
+| **Modo Programador** | Consultar contexto de código y `git diff` en solo lectura; ejecutar pruebas permitidas, enviar fallos al chat manualmente y revisar parches con confirmación, respaldo y reversión. |
+| **AI Workspace modular** | Trabajar en tres zonas con siete módulos, cuatro temas, modos Conversación, Desarrollo y Productividad, paneles plegables y paleta `Ctrl + K`. |
+| **Acciones gobernadas** | Revisar y confirmar ocho acciones deterministas desde el chat; consultar Brief, Rescue y Organize en paneles de solo lectura. |
+| **Rostro y vistas Troko** | Usar el lienzo local de 240×240 para Rostro, Pomodoro, Hoy, Hábitos y Recordatorios. El rostro sincroniza `speaking` con el audio y suaviza sus transiciones con PAD y una trama *halftone* cacheada. |
 | **Organizador Adaptativo** | Auditar y previsualizar lotes con perfiles detectados automáticamente. La CLI permite incluir residuos de proyecto de forma optativa, confirmar movimientos con cuarentena y revertir un lote. |
 | **Brief y Rescue** | Consultar un resumen diario o generar un plan breve para recuperar el foco a partir del estado local, en solo lectura. |
 | **Voz en RAM** | Conversar con Push-to-Talk y síntesis local. Piper es el motor predeterminado y V14 está disponible mediante el extra opcional `[voice-gpu]`. |
@@ -204,6 +207,20 @@ Tailscale/WireGuard válida. El Push-to-Talk procesa audio y transcripciones só
 en memoria. Consulta [`docs/operations.md`](docs/operations.md) antes de exponer
 el nodo por un túnel privado.
 
+### Inicio de escritorio (Windows)
+
+Con el paquete instalado en `.venv`, abre `scripts/start-ia-personal.cmd`
+con doble clic o ejecuta:
+
+```bash
+python -m ai_workspace.cli launch --voice off
+```
+
+`launch` detecta Ollama en loopback y abre una ventana independiente (modo
+`app`) de forma predeterminada. Usa `--window-mode tab` para abrir una pestaña
+normal o `--no-browser` para no abrir el navegador. No descarga modelos.
+Consulta la [guía de operación](docs/operations.md#inicio-en-un-clic-windows).
+
 ### Consola web, chat y vistas Troko
 
 Con Ollama y el modelo disponibles localmente, inicia `chat-ui` y abre
@@ -220,6 +237,16 @@ python -m ai_workspace.cli chat-live --voice off --no-face
 En la consola, alterna entre Rostro, Pomodoro, Hoy, Hábitos y Recordatorios en
 el lienzo de 240×240. La sesión también ofrece selectores de modelo, voz y
 Agent Skill, micrófono Push-to-Talk y gestión de memoria auditable.
+Personaliza la interfaz con los temas Midnight, Cyber, Graphite o Studio
+Light; cambia entre los modos Conversación, Desarrollo y Productividad,
+pliega paneles y abre la paleta con `Ctrl + K`.
+
+En el modo Desarrollo, revisa el contexto y las diferencias Git del workspace.
+Ejecuta pruebas únicamente en repositorios de confianza, mediante la lista
+blanca y una acción explícita. Envía manualmente los fallos al chat. Antes de
+aplicar un parche, revisa el `unified_diff` y confirma el cambio; se bloquea
+`main`, se verifican hashes SHA-256 y se ofrecen respaldos y deshacer.
+Las acciones reales del chat también requieren confirmación mediante tarjeta.
 
 Para usar el simulador independiente con `chat-live`,
 inícialo en el puerto 8765 y sustituye `--no-face` por
@@ -338,7 +365,10 @@ de Git.
   skills y organización reversible de archivos.
 - **Fase 4B — Experiencia en PC (`v0.4.0`):** completada con workspaces,
   enrutamiento multi-IA, vistas Troko, Organizador Adaptativo y Brief/Rescue.
-- **Siguiente hito (`v0.5.0`):** Character Engine v2 y rediseño de la interfaz.
+- **Fase 5 — AI Workspace y Modo Programador (`v0.5.0`):** completada con
+  lanzador de escritorio, acciones gobernadas, herramientas de código,
+  interfaz modular y transiciones emocionales PAD.
+- **Siguiente hito:** evolución de Character Engine v2.
 - **Fases posteriores — Hardware y distribución:** prototipo físico ESP32-S3
   con pantalla y Push-to-Talk, seguido de trabajo de distribución.
 
@@ -347,8 +377,9 @@ de Git.
 ## Contributing
 
 El trabajo entra por ramas `feature/*`, `fix/*`, `docs/*`, `chore/*`, `test/*`
-o `refactor/*` hacia `develob`. `main` permanece protegida y sólo recibe
-promociones de release controladas o hotfixes autorizados.
+o `refactor/*` hacia `develob`. Los cortes de versión usan ramas `release/*`.
+`main` permanece protegida y sólo recibe promociones de release controladas
+o hotfixes autorizados.
 
 Antes de proponer cambios, lee [`CONTRIBUTING.md`](CONTRIBUTING.md), ejecuta las
 cuatro validaciones y usa **Conventional Commits**. Las decisiones de diseño se

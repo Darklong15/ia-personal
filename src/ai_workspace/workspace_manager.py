@@ -5,11 +5,15 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from datetime import date
 import json
+import os
 from pathlib import Path
 import re
 import stat
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from threading import Lock
+from uuid import uuid4
 
+from .code_context import CodeContextError, normalize_repo_path
 from .context_summaries import sanitize_text
 from .local_memory import MARKDOWN_FILES, LocalMemory, LocalMemoryError
 
@@ -25,6 +29,7 @@ _DEVICE_NAMES = {
 }
 _PATH = re.compile(r"""(?<![\w/])(?:file://|[A-Za-z]:[/\\]|\\\\|~/|/(?!/))\S""")
 _PRIVATE_KEY = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_REPO_METADATA = "code-repo.json"
 _MAX_FILE_BYTES = 128_000
 _EXCERPT_CHARS = 1_000
 
@@ -109,6 +114,7 @@ class WorkspaceManager:
     ) -> None:
         self.memory_root = Path(memory_root).absolute()
         self.root = self.memory_root / "workspaces"
+        self._task_lock = Lock()
         self.templates_dir = (
             Path(__file__).resolve().parents[2] / "docs" / "templates"
             if templates_dir is None else Path(templates_dir)
@@ -193,10 +199,108 @@ class WorkspaceManager:
         except (OSError, ValueError):
             return None
 
+    def add_task(self, name: str, title: str) -> None:
+        """Append a single safe checkbox with an atomic replacement."""
+        from .troko_views import REDACTED, _title
+
+        if _title(title) != title or title == REDACTED:
+            raise WorkspaceError("unsafe_task_title")
+        with self._task_lock:
+            temporary = None
+            try:
+                directory = self._workspace_dir(name)
+                path = directory / "TASKS.md"
+                before = path.lstat()
+                _check_path(path, directory=False)
+                if before.st_nlink != 1:
+                    raise WorkspaceError("unsafe_workspace_path")
+                flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                with os.fdopen(os.open(path, flags), "rb") as stream:
+                    opened = os.fstat(stream.fileno())
+                    if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                        raise WorkspaceError("unsafe_workspace_path")
+                    raw = stream.read(_MAX_FILE_BYTES + 1)
+                raw.decode("utf-8-sig")
+                newline = b"\r\n" if b"\r\n" in raw else b"\n"
+                updated = raw + (newline if raw and not raw.endswith(b"\n") else b"")
+                updated += ("- [ ] " + title).encode("utf-8") + newline
+                if len(updated) > _MAX_FILE_BYTES:
+                    raise WorkspaceError("workspace_file_too_large")
+                with NamedTemporaryFile(dir=directory, prefix=".tasks-", delete=False) as stream:
+                    temporary = Path(stream.name)
+                    stream.write(updated)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                self._workspace_dir(name)
+                _check_path(path, directory=False)
+                current = path.lstat()
+                if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
+                    before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns
+                ) or current.st_nlink != 1:
+                    raise WorkspaceError("unsafe_workspace_path")
+                os.replace(temporary, path)
+            except (OSError, UnicodeError):
+                raise WorkspaceError("workspace_task_write_failed") from None
+            finally:
+                if temporary is not None:
+                    temporary.unlink(missing_ok=True)
+
+    def _repo_metadata(self, repo_path: str | Path) -> dict[str, str]:
+        if self.memory_root.name != ".ai-workspace":
+            raise WorkspaceError("repo_metadata_requires_local_workspace")
+        try:
+            path = str(normalize_repo_path(repo_path))
+            metadata = {"repo_path": path, "revision": uuid4().hex}
+            if len(json.dumps(metadata).encode("utf-8")) > _MAX_FILE_BYTES:
+                raise CodeContextError("invalid_repo_path")
+            return metadata
+        except (CodeContextError, UnicodeError):
+            raise WorkspaceError("invalid_repo_path") from None
+
+    def read_repo(self, name: str) -> tuple[str, str] | None:
+        """Read the local association and its revision for one workspace."""
+        try:
+            directory = self._workspace_dir(name)
+            if self.memory_root.name != ".ai-workspace":
+                return None
+            raw = _read(directory / _REPO_METADATA)
+            data = json.loads(raw, object_pairs_hook=_unique_manifest)
+            if (
+                type(data) is not dict or data.keys() != {"repo_path", "revision"}
+                or type(data["repo_path"]) is not str or not Path(data["repo_path"]).is_absolute()
+                or type(data["revision"]) is not str or not re.fullmatch(r"[0-9a-f]{32}", data["revision"])
+            ):
+                raise ValueError
+            return data["repo_path"], data["revision"]
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, RecursionError):
+            raise WorkspaceError("workspace_repo_unavailable") from None
+
+    def set_repo_path(self, name: str, repo_path: str | Path | None) -> None:
+        """Atomically replace or remove the local repository association."""
+        self.read_settings(name)
+        destination = self._workspace_dir(name) / _REPO_METADATA
+        try:
+            if repo_path is None:
+                if self.memory_root.name != ".ai-workspace":
+                    raise WorkspaceError("repo_metadata_requires_local_workspace")
+                destination.unlink(missing_ok=True)
+                return
+            data = self._repo_metadata(repo_path)
+            with TemporaryDirectory(prefix=".repo-", dir=destination.parent) as temporary:
+                pending = Path(temporary) / _REPO_METADATA
+                pending.write_text(json.dumps(data) + "\n", encoding="utf-8")
+                pending.replace(destination)
+        except OSError:
+            raise WorkspaceError("workspace_repo_update_failed") from None
+
     def create(
-        self, name: str, tone: str, privacy_level: str, allow_remote: bool
+        self, name: str, tone: str, privacy_level: str, allow_remote: bool,
+        repo_path: str | Path | None = None,
     ) -> WorkspaceSettings:
         settings = WorkspaceSettings(name, tone, privacy_level, allow_remote)
+        repo = self._repo_metadata(repo_path) if repo_path is not None else None
         destination = self.root / name
         replacements = {
             "<nombre-del-proyecto>": settings.name,
@@ -225,6 +329,8 @@ class WorkspaceManager:
                 (staging / "workspace.json").write_text(
                     json.dumps(asdict(settings), indent=2) + "\n", encoding="utf-8", newline="\n"
                 )
+                if repo is not None:
+                    (staging / _REPO_METADATA).write_text(json.dumps(repo) + "\n", encoding="utf-8")
                 memory.index_project_files(staging)
                 staging.rename(destination)
         except FileExistsError:
