@@ -37,6 +37,9 @@ REQUIRED_PATHS = (
     "docs/provider-adapters.md",
 )
 TEXT_SUFFIXES = {
+    ".css",
+    ".html",
+    ".js",
     ".md",
     ".py",
     ".svg",
