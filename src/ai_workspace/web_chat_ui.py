@@ -9,6 +9,8 @@ from importlib.util import find_spec
 import json
 from pathlib import Path, PureWindowsPath
 import re
+import select
+import socket
 from threading import Event, Lock, Thread
 from typing import Callable
 
@@ -105,6 +107,96 @@ def _public_text(text: str, *, preserve_coordinates: bool = False) -> str:
     return _ABSOLUTE_PATH.sub("[redacted path]", text)
 
 
+
+# Hold ambiguous prefixes until the complete reply can be sanitized. Digits can
+# begin multi-token personal identifiers; credential labels can span whitespace.
+_PREVIEW_HOLD = re.compile(
+    r"(?i)\d|-----|\b(?:bearer|password|secret|api|access|auth|hmac|client|"
+    r"aws|openai|anthropic|gemini|github|sk|ghp|xox|aiza|eyj)"
+)
+_JSON_CHAR = re.compile(r'[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})')
+
+
+def _reply_prefix(raw: str) -> str:
+    """Extract only a top-level reply string, tolerating incomplete JSON escapes."""
+    text = raw.lstrip()
+    if not text or text.startswith(chr(96)):
+        return ""
+    if not text.startswith("{"):
+        return text
+    decoder = json.JSONDecoder()
+    pos = 1
+    try:
+        while True:
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            key, pos = decoder.raw_decode(text, pos)
+            if not isinstance(key, str):
+                return ""
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if text[pos:pos + 1] != ":":
+                return ""
+            pos += 1
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if key == "reply":
+                if text[pos:pos + 1] != '"':
+                    return ""
+                start = pos + 1
+                pos = start
+                while match := _JSON_CHAR.match(text, pos):
+                    pos = match.end()
+                value = json.loads('"' + text[start:pos] + '"')
+                # A high surrogate may be waiting for its low surrogate.
+                return value.encode("utf-8", errors="ignore").decode("utf-8")
+            _, pos = decoder.raw_decode(text, pos)
+            while pos < len(text) and text[pos].isspace():
+                pos += 1
+            if text[pos:pos + 1] != ",":
+                return ""
+            pos += 1
+    except (ValueError, RecursionError):
+        return ""
+
+
+class _ChatPreview:
+    """Only publish sanitized stable prefixes; the final result is authoritative."""
+
+    def __init__(self, emit: Callable[[str, dict], None]) -> None:
+        self.emit = emit
+        self.raw = ""
+        self.sent = ""
+        self.started = False
+
+    def _publish(self, text: str) -> None:
+        if not self.started:
+            self.emit("activity", {"phase": "streaming"})
+            self.started = True
+        if text.startswith(self.sent) and len(text) > len(self.sent):
+            self.emit("delta", {"text": text[len(self.sent):]})
+            self.sent = text
+
+    def fragment(self, fragment: str) -> None:
+        if len(self.raw) + len(fragment) > 2 * 1024 * 1024:
+            raise ConversationBridgeError("local_response_too_large", "local response exceeded its size limit")
+        self.raw += fragment
+        if len(self.raw) > 64 * 1024:
+            return  # Complete, larger replies are still flushed after validation.
+        text = _reply_prefix(self.raw)
+        # Do not expose unfinished words, credential labels or possible PII.
+        hold = _PREVIEW_HOLD.search(text)
+        if hold:
+            text = text[:hold.start()]
+        boundary = max(text.rfind(" "), text.rfind("\n"), text.rfind("\t"))
+        if boundary >= 0:
+            self._publish(_public_text(text[:boundary + 1], preserve_coordinates=True))
+        elif not self.started:
+            self._publish("")
+
+    def finish(self, reply: str) -> None:
+        self._publish(_public_text(reply, preserve_coordinates=True))
+
 def _model_name(value: object) -> str:
     if (
         type(value) is not str
@@ -158,6 +250,8 @@ class WebChatSession:
         self._expressions = deque([(0, expression)], maxlen=24)
         self._expression_lock = Lock()
         self.operation = Lock()
+        self._stream_lock = Lock()
+        self._active_stream: tuple[Event, Event] | None = None
         self._code_test_epoch = 0
         self._capture_lock = Lock()
         self._capture: _Capture | None = None
@@ -166,6 +260,34 @@ class WebChatSession:
         self.faster_whisper_available = _available("faster_whisper")
         bridge.face_client = self
         bridge.set_face_enabled(True)
+
+    def acquire_chat_operation(self, stream: tuple[Event, Event] | None = None) -> bool:
+        # A browser abort and its next request can arrive before the socket
+        # watcher sees EOF. Give only that stream a bounded cancellation grace;
+        # never unlock another handler's operation or queue a live turn.
+        with self._stream_lock:
+            if self.operation.acquire(blocking=False):
+                self._active_stream = stream
+                return True
+            active = self._active_stream
+        if active is None:
+            return False
+        cancel, done = active
+        if not cancel.wait(.25) and not done.is_set():
+            return False
+        if not done.wait(2):
+            return False
+        with self._stream_lock:
+            if not self.operation.acquire(blocking=False):
+                return False
+            self._active_stream = stream
+            return True
+
+    def finish_stream(self, done: Event) -> None:
+        with self._stream_lock:
+            self._active_stream = None
+            self.operation.release()
+            done.set()
 
     @property
     def expression(self) -> ExpressionStateContract:
@@ -456,7 +578,11 @@ class WebChatSession:
             "expression": expression.to_dict(),
         }
 
-    def text_turn(self, prompt: str, *, code_context: str = "") -> dict[str, object]:
+    def text_turn(
+        self, prompt: str, *, code_context: str = "",
+        preview: _ChatPreview | None = None,
+        on_activity: Callable[[str], None] | None = None, cancel: Event | None = None,
+    ) -> dict[str, object]:
         if code_context:
             code_context += (
                 '\nSi el usuario solicita editar código, propone exclusivamente archivos existentes '
@@ -465,7 +591,15 @@ class WebChatSession:
                 'No afirmes que se aplicó: requiere confirmación humana.'
             )
         self.send(create_expression_state(operational_state="listening", emotion="curious"))
-        turn = self.bridge.process_turn(prompt, code_context=code_context)
+        if preview is None:
+            turn = self.bridge.process_turn(prompt, code_context=code_context)
+        else:
+            turn = self.bridge.process_turn(
+                prompt, code_context=code_context, on_fragment=preview.fragment,
+                on_reply=preview.finish, on_activity=on_activity, cancel=cancel,
+            )
+        if cancel is not None and cancel.is_set():
+            raise ConversationBridgeError("chat_cancelled", "chat cancelled")
         result = self.turn_payload(turn)
         edits = extract_patch_edits_from_reply(turn.reply)
         if edits is not None:
@@ -594,7 +728,7 @@ class _WebChatHandler(_FaceRequestHandler):
             raise ValueError("expected an object")
         return data
 
-    def _run(self, action: Callable[[], dict[str, object]]) -> None:
+    def _run(self, action: Callable[[], dict[str, object] | None]) -> None:
         try:
             result = action()
         except ChatActionError as error:
@@ -639,7 +773,8 @@ class _WebChatHandler(_FaceRequestHandler):
         except Exception:
             self._json(500, {"error": "Error interno del servicio local."})
         else:
-            self._json(200, result)
+            if result is not None:
+                self._json(200, result)
 
     def _state(self) -> dict[str, object]:
         style = self._style_payload(self.server.style)
@@ -677,6 +812,12 @@ class _WebChatHandler(_FaceRequestHandler):
     def do_POST(self) -> None:
         if not self._valid_authority():
             self.send_error(400)
+            return
+        if self.path == "/api/chat/stream":
+            if self.headers.get_all("Origin") != [self.server.url]:
+                self.send_error(400)
+                return
+            self._run(self._stream_post)
             return
         if self.path in {"/api/style", "/api/expression"}:
             super().do_POST()
@@ -794,6 +935,104 @@ class _WebChatHandler(_FaceRequestHandler):
         except (ValueError, RecursionError):
             raise _RequestError(400, "La solicitud no es válida.") from None
 
+    def _prepare_chat(self, data: dict, route: object, selection: object) -> tuple:
+        session = self.server.session
+        if route is not None:
+            session.check_route(route)
+        prompt = self._required_text(data, "text")
+        action = detect_chat_action(prompt)
+        if action is not None:
+            if action.kind == "task_add" and session.bridge.active_workspace is None:
+                raise ChatActionError("Selecciona un workspace antes de añadir una tarea.")
+            if selection is not None:
+                raise ChatActionError("Retira los adjuntos antes de proponer una acción.")
+            return prompt, action, ""
+        return prompt, None, session.prepare_code_context(selection, route)
+
+    def _chat_action_payload(self, action: ChatAction) -> dict:
+        return {
+            "reply": "Confirma o cancela la acción propuesta.",
+            "pending_action": self.server.session.actions.propose(action),
+        }
+
+    def _stream_post(self) -> None:
+        data = self._read_object()
+        route, selection = data.pop("route", None), data.pop("code_context", None)
+        session = self.server.session
+        cancel, finished, released = Event(), Event(), Event()
+        if not session.acquire_chat_operation((cancel, released)):
+            raise _RequestError(409, "Ya hay una operación en curso.")
+        watcher = None
+        try:
+            prompt, action, context = self._prepare_chat(data, route, selection)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self.connection.settimeout(5)
+
+            def watch_client() -> None:
+                # The request body is consumed. EOF or unexpected extra bytes mean
+                # this one-shot stream no longer has a valid receiving client.
+                while not finished.wait(.05):
+                    try:
+                        readable, _, _ = select.select([self.connection], [], [], 0)
+                        if readable:
+                            self.connection.recv(1, socket.MSG_PEEK)
+                            cancel.set()
+                            return
+                    except OSError:
+                        cancel.set()
+                        return
+
+            def emit(kind: str, fields: dict) -> None:
+                if cancel.is_set():
+                    raise ConversationBridgeError("chat_cancelled", "chat cancelled")
+                try:
+                    self.wfile.write((json.dumps(
+                        {"type": kind, **fields}, ensure_ascii=False, separators=(",", ":"),
+                    ) + "\n").encode("utf-8"))
+                    self.wfile.flush()
+                except OSError:
+                    cancel.set()
+                    raise ConversationBridgeError("chat_cancelled", "chat cancelled") from None
+
+            watcher = Thread(target=watch_client, daemon=True)
+            watcher.start()
+            try:
+                if action is not None:
+                    result = self._chat_action_payload(action)
+                else:
+                    result = session.text_turn(
+                        prompt, code_context=context, preview=_ChatPreview(emit),
+                        on_activity=lambda phase: emit("activity", {"phase": phase}),
+                        cancel=cancel,
+                    )
+                emit("activity", {"phase": "done"})
+                emit("final", {**result, "activity": "done"})
+            except Exception as error:
+                if not cancel.is_set():
+                    code = getattr(error, "code", "")
+                    message = _LOCAL_CHAT_ERRORS.get(code, "No se pudo completar la respuesta.")
+                    if code == "remote_provider_blocked":
+                        message = "Este proyecto bloquea proveedores remotos. Usa Ollama."
+                    try:
+                        emit("activity", {"phase": "error"})
+                        emit("error", {"message": message})
+                    except ConversationBridgeError:
+                        pass
+            finally:
+                if cancel.is_set():
+                    session.send(create_expression_state(operational_state="idle", emotion="neutral"))
+        finally:
+            finished.set()
+            if watcher is not None:
+                watcher.join(.3)
+            session.finish_stream(released)
+
     def _post(self) -> dict[str, object]:
         data = self._read_object()
         session = self.server.session
@@ -807,7 +1046,7 @@ class _WebChatHandler(_FaceRequestHandler):
             return session.start_mic(route=route, selection=selection)
         if self.path == "/api/mic/stop":
             return session.stop_mic()
-        if not session.operation.acquire(blocking=False):
+        if not session.acquire_chat_operation():
             raise _RequestError(409, "Ya hay una operación en curso.")
         try:
             if self.path == "/api/workspaces":
@@ -843,20 +1082,10 @@ class _WebChatHandler(_FaceRequestHandler):
                 session.bridge.reset()
                 return {"reset": True}
             if self.path == "/api/chat":
-                if route is not None:
-                    session.check_route(route)
-                prompt = self._required_text(data, "text")
-                action = detect_chat_action(prompt)
+                prompt, action, context = self._prepare_chat(data, route, selection)
                 if action is not None:
-                    if action.kind == "task_add" and session.bridge.active_workspace is None:
-                        raise ChatActionError("Selecciona un workspace antes de añadir una tarea.")
-                    if selection is not None:
-                        raise ChatActionError("Retira los adjuntos antes de proponer una acción.")
-                    return {
-                        "reply": "Confirma o cancela la acción propuesta.",
-                        "pending_action": session.actions.propose(action),
-                    }
-                return session.text_turn(prompt, code_context=session.prepare_code_context(selection, route))
+                    return self._chat_action_payload(action)
+                return session.text_turn(prompt, code_context=context)
             if self.path in {"/api/actions/confirm", "/api/actions/cancel"}:
                 action_id = self._required_text(data, "action_id")
                 if self.path.endswith("/confirm"):

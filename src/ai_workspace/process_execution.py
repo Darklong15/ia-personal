@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import os
 from pathlib import Path
 import subprocess
 import threading
@@ -121,7 +122,7 @@ def run_bounded_process(
         while process.poll() is None:
             if cancel_event.is_set():
                 terminal_reason = "cancelled"
-                process.kill()
+                _cancel_process(process, command)
                 break
             if output_limit.is_set():
                 terminal_reason = "output_limit_exceeded"
@@ -134,22 +135,34 @@ def run_bounded_process(
             cancel_event.wait(limits.poll_interval_ms / 1000)
     except KeyboardInterrupt:
         terminal_reason = "cancelled"
-        process.kill()
+        _cancel_process(process, command)
     finally:
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait()
-        writer.join(timeout=1)
-        for reader in readers:
-            reader.join(timeout=1)
-        for stream in (process.stdin, process.stdout, process.stderr):
-            if stream is not None and not stream.closed:
+        if terminal_reason == "cancelled":
+            # A launcher may leave an inherited pipe open. Never block on closing
+            # a buffered stream while a daemon reader/writer is still using it.
+            deadline = monotonic() + .25
+            for worker in (writer, *readers):
+                worker.join(timeout=max(0, deadline - monotonic()))
+        else:
+            writer.join(timeout=1)
+            for reader in readers:
+                reader.join(timeout=1)
+        for worker, stream in zip((writer, *readers), (process.stdin, process.stdout, process.stderr)):
+            if not worker.is_alive() and stream is not None and not stream.closed:
                 stream.close()
 
     if output_limit.is_set():
         terminal_reason = "output_limit_exceeded"
+    # Snapshot once under the reader lock, including if a cancelled launcher
+    # has a descendant still draining its inherited pipe.
+    with lock:
+        stdout, stderr = bytes(stdout_buffer), bytes(stderr_buffer)
+        stdout_bytes, stderr_bytes = observed["stdout"], observed["stderr"]
     exit_code = process.returncode
     if terminal_reason == "cancelled":
         status = "cancelled"
@@ -169,14 +182,35 @@ def run_bounded_process(
         exit_code=exit_code,
         duration_ms=_elapsed_ms(started),
         input_bytes=len(input_data),
-        stdout_bytes=observed["stdout"],
-        stderr_bytes=observed["stderr"],
-        stdout=bytes(stdout_buffer),
-        stderr=bytes(stderr_buffer),
+        stdout_bytes=stdout_bytes,
+        stderr_bytes=stderr_bytes,
+        stdout=stdout,
+        stderr=stderr,
         timed_out=status == "timed-out",
         cancelled=status == "cancelled",
         output_limited=terminal_reason == "output_limit_exceeded",
     )
+
+
+def _cancel_process(process: subprocess.Popen, command: tuple[str, ...]) -> None:
+    # Windows npm's gemini.cmd is a launcher, not the actual Node process.
+    # Kill only the tree rooted at our own child PID, without a shell or secrets.
+    if os.name == "nt" and Path(command[0]).suffix.lower() in {".cmd", ".bat"}:
+        system_root = Path(os.environ.get("SystemRoot", ""))
+        taskkill = system_root / "System32" / "taskkill.exe"
+        if system_root.is_absolute() and taskkill.is_file() and process.poll() is None:
+            try:
+                subprocess.run(
+                    [str(taskkill), "/PID", str(process.pid), "/T", "/F"],
+                    shell=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=.8,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                    env={"SystemRoot": str(system_root)},
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    if process.poll() is None:
+        process.kill()
 
 
 def _read_bounded(
@@ -190,20 +224,23 @@ def _read_bounded(
 ) -> None:
     if stream is None:
         return
-    while not limit_event.is_set():
-        chunk = stream.read(8192)
-        if not chunk:
-            break
-        with lock:
-            observed[name] += len(chunk)
-            captured_total = len(buffer)
-            other_total = sum(observed.values()) - observed[name]
-            remaining = max(0, maximum - other_total - captured_total)
-            if remaining:
-                buffer.extend(chunk[:remaining])
-            if sum(observed.values()) > maximum:
-                limit_event.set()
+    try:
+        while not limit_event.is_set():
+            chunk = stream.read(8192)
+            if not chunk:
                 break
+            with lock:
+                observed[name] += len(chunk)
+                captured_total = len(buffer)
+                other_total = sum(observed.values()) - observed[name]
+                remaining = max(0, maximum - other_total - captured_total)
+                if remaining:
+                    buffer.extend(chunk[:remaining])
+                if sum(observed.values()) > maximum:
+                    limit_event.set()
+                    break
+    finally:
+        stream.close()
 
 
 def _write_input(stream: BinaryIO | None, input_data: bytes) -> None:

@@ -66,6 +66,7 @@
       <button type="button" id="companion-toggle" aria-controls="workspace-companion" aria-expanded="true">Ocultar compañero</button>
     </div>
     <div class="header-status">
+      <span id="chat-activity" role="status" aria-live="polite" aria-atomic="true"></span>
       <span class="badge" id="workspace-badge">Sin proyecto</span>
       <span class="badge" id="privacy-badge">Cargando…</span>
     </div>
@@ -75,11 +76,22 @@
 
 <section class="module-panel conversation is-active" id="module-conversation" aria-label="Conversación">
   <div class="chat-top">
-<details id="code-context" hidden>
-  <summary>Contexto de código · Tests y parches</summary>
+    <button type="button" id="code-context-toggle" aria-controls="code-context" aria-expanded="false" hidden>Contexto de código</button>
+    <span class="badge" id="code-attachments" role="status" hidden>Sin adjuntos</span>
+    <span class="badge" id="code-test-chip" role="status" hidden>Pruebas: sin ejecutar</span>
+    <button type="button" id="chat-reset">Limpiar chat</button>
+  </div>
+  <div id="code-context" class="code-drawer" hidden>
+  <div id="code-tabs" class="code-tabs" role="tablist" aria-label="Herramientas de código">
+    <button type="button" id="code-tab-files" role="tab" aria-selected="true" aria-controls="code-panel-files">Archivos</button>
+    <button type="button" id="code-tab-tests" role="tab" aria-selected="false" aria-controls="code-panel-tests" tabindex="-1">Pruebas</button>
+    <button type="button" id="code-tab-patches" role="tab" aria-selected="false" aria-controls="code-panel-patches" tabindex="-1">Parches</button>
+  </div>
+  <div class="code-drawer-body">
   <p id="code-no-repo" hidden>Vincula un repositorio de confianza para usar estas herramientas.
     <button type="button" id="code-go-projects">Ir a Proyectos</button>
   </p>
+  <div id="code-panel-files" role="tabpanel" aria-labelledby="code-tab-files" tabindex="0">
   <fieldset id="code-fields">
     <button type="button" id="code-load">Cargar archivos</button>
     <label for="code-files">Archivos para el siguiente turno (hasta 5)</label>
@@ -87,6 +99,8 @@
     <label><input type="checkbox" id="code-git"> Adjuntar git status + git diff</label>
     <button type="button" id="code-clear">Quitar adjuntos</button>
   </fieldset>
+  </div>
+  <div id="code-panel-patches" role="tabpanel" aria-labelledby="code-tab-patches" tabindex="0" hidden>
   <section id="code-patch-controls">
     <p id="code-patch-status" role="status"></p>
     <div id="code-patch-preview"></div>
@@ -94,6 +108,8 @@
     <button type="button" id="code-patch-undo" hidden>Deshacer último parche</button>
     <button type="button" id="code-patch-tests" hidden>Ejecutar tests</button>
   </section>
+  </div>
+  <div id="code-panel-tests" role="tabpanel" aria-labelledby="code-tab-tests" tabindex="0" hidden>
   <fieldset id="code-test-fields">
     <legend>Pruebas del repositorio</legend>
     <small>Ejecuta código local. Usa únicamente repositorios de confianza.</small>
@@ -106,15 +122,15 @@
     <pre id="code-test-output" hidden></pre>
     <button type="button" id="code-test-send" disabled>Enviar resultado al chat</button>
   </fieldset>
-</details>
-<p id="code-attachments" role="status" hidden></p>
-    <button type="button" id="chat-reset">Limpiar chat</button>
+  </div>
+  </div>
   </div>
 <div id="messages" role="log" aria-label="Mensajes"></div>
 <form id="composer">
   <textarea id="prompt" rows="2" maxlength="4000" aria-label="Mensaje"
     placeholder="Escribe un mensaje"></textarea>
   <button type="button" id="mic" aria-pressed="false">Micrófono PTT</button>
+  <button type="button" id="chat-stop" hidden>Detener</button>
   <button type="submit" id="send">Enviar</button>
 </form>
 </section>
@@ -303,7 +319,6 @@ __FACE_SCREEN__
   <p id="troko-status" role="status"></p>
 </div>
 __FACE_CONTROLS__
-<button type="button" id="customize-face">Personalizar rostro</button>
 </div>
 </div>
 </main>

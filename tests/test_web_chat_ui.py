@@ -17,6 +17,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
@@ -62,6 +63,18 @@ class _HttpClient:
             return response.status, response.headers, response.read()
         finally:
             connection.close()
+
+    def chat_stream(self, payload, *, status=200):
+        actual, headers, raw = self.request(
+            "POST", "/api/chat/stream", payload, headers={"Origin": self.server.url},
+        )
+        self.assertEqual(actual, status, raw)
+        if status != 200:
+            return []
+        self.assertEqual(headers["Content-Type"], "application/x-ndjson; charset=utf-8")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        return [json.loads(line) for line in raw.splitlines()]
 
     def api(self, method, path, body=None, status=200):
         actual, headers, response = self.request(method, path, body)
@@ -284,14 +297,14 @@ nextTimer(); assert.deepEqual(displayed, work);
             self.assertIn(zone, ids)
         groups = {
             "module-conversation": ("messages", "composer", "mic", "send", "code-context", "code-git",
-                                    "code-test-run", "code-test-send"),
+                                    "code-test-run", "code-test-send", "code-context-toggle", "code-tabs", "code-test-chip"),
             "module-projects": ("chat-workspace", "workspace-form", "repo-form", "workspace-reindex"),
             "module-focus": ("brief-form", "rescue-form", "tool-result"),
             "module-organizer": ("organize-form", "organize-result"),
             "module-memory": ("profile-status", "notes", "memory-form"),
             "module-appearance": ("appearance-controls",),
             "module-settings": ("chat-provider", "chat-model", "chat-skill", "chat-voice", "theme-select"),
-            "workspace-companion": ("live-state", "live-emotion", "zoom", "troko-view", "customize-face"),
+            "workspace-companion": ("live-state", "live-emotion", "zoom", "troko-view"),
             "workspace-sidebar": ("module-nav", "sidebar-workspace", "sidebar-provider",
                                   "sidebar-model", "sidebar-privacy"),
         }
@@ -299,6 +312,10 @@ nextTimer(); assert.deepEqual(displayed, work);
             for control in controls:
                 with self.subTest(zone=zone, control=control):
                     self.assertIn(zone, ids[control][2])
+        self.assertNotIn("customize-face", ids)
+        for tab in ("files", "tests", "patches"):
+            self.assertEqual(ids["code-tab-" + tab][1]["aria-controls"], "code-panel-" + tab)
+            self.assertEqual(ids["code-panel-" + tab][1]["role"], "tabpanel")
         js = self.request("GET", "/assets/app.js")[2]
         css = self.request("GET", "/assets/design-system.css")[2]
         self.assertIn(b'$("appearance-controls").append($("style-title").closest("section"))', js)
@@ -396,14 +413,19 @@ applyTheme("__proto__"); assert.equal(document.documentElement.dataset.theme, "m
 $("nav-toggle").click(); assert.equal(sidebar.hidden, true); assert.equal(saved.get(navKey), "true");
 $("companion-toggle").click(); assert.equal(companion.hidden, true);
 selectWorkspaceMode("development");
-assert.equal(companion.hidden, false); assert.equal($("code-context").hidden, false);
-assert.equal($("code-context").open, true); assert.equal($("code-no-repo").hidden, false);
+assert.equal(companion.hidden, false); assert.equal($("code-context-toggle").hidden, false);
+assert.equal($("code-context").hidden, true); assert.equal($("code-no-repo").hidden, false);
+$("code-context-toggle").click();
+assert.equal($("code-context").hidden, false);
 assert.equal($("code-test-fields").hidden, true);
 workspaceState = {repo_revision: "test"}; syncCodeWorkspaceDisplay();
 assert.equal($("code-no-repo").hidden, true); assert.equal($("code-test-fields").hidden, false);
+assert.equal($("code-panel-files").hidden, false); assert.equal($("code-panel-patches").hidden, true);
+$("code-tab-patches").click();
+assert.equal($("code-panel-files").hidden, true); assert.equal($("code-panel-patches").hidden, false);
 selectWorkspaceMode("productivity");
 assert.equal($("module-focus").inert, false); assert.equal(views.at(-1), "today");
-assert.equal($("code-context").open, false);
+assert.equal($("code-context").hidden, true);
 selectWorkspaceMode("conversation"); assert.equal(views.at(-1), "face");
 const key = {ctrlKey: true, key: "k", preventDefault() { this.prevented = true; }};
 listeners.keydown(key); assert.equal(key.prevented, true); assert.equal(palette.open, true);
@@ -423,6 +445,176 @@ assert.equal(palette.open, false);
         checked = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
                                  capture_output=True, timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stderr.decode("utf-8"))
+
+    def test_stream_injected_plain_and_structured_replies(self):
+        for fragments, expected, emotion in (
+            (["Hola ", "desde ", "el asistente."], "Hola desde el asistente.", "neutral"),
+            (['{"emotion":"happy","rep', 'ly":"Hola ', 'desde ', 'el asistente."}'],
+             "Hola desde el asistente.", "happy"),
+            (['{"reply":"Hola ', 'mundo \\u00', 'e9 ", "emotion":"happy"}'],
+             "Hola mundo é", "happy"),
+        ):
+            with self.subTest(fragments=fragments):
+                def stream(prompt, *, on_fragment, cancel):
+                    for fragment in fragments:
+                        self.assertFalse(cancel.is_set())
+                        on_fragment(fragment)
+                    return "".join(fragments)
+
+                self.chat.stream_chat = stream
+                events = self.chat_stream({"text": "prueba"})
+                deltas = [event["text"] for event in events if event["type"] == "delta"]
+                self.assertGreaterEqual(len(deltas), 2)
+                self.assertEqual("".join(deltas).strip(), expected)
+                self.assertEqual(events[0], {"type": "activity", "phase": "reading_context"})
+                self.assertEqual(events[1], {"type": "activity", "phase": "thinking"})
+                self.assertEqual(events[2], {"type": "activity", "phase": "streaming"})
+                self.assertEqual(events[-2], {"type": "activity", "phase": "done"})
+                self.assertEqual(events[-1]["type"], "final")
+                self.assertEqual(events[-1]["reply"], expected)
+                self.assertEqual(events[-1]["emotion"], emotion)
+                self.assertEqual(events[-1]["expression"]["operational_state"], "idle")
+
+    def test_stream_action_does_not_call_model_and_requires_origin(self):
+        self.chat.chat = Mock(side_effect=AssertionError("must not call LLM"))
+        self.chat.stream_chat = Mock(side_effect=AssertionError("must not stream LLM"))
+        for headers in ({}, {"Origin": "https://foreign.example"}):
+            status, _, _ = self.request(
+                "POST", "/api/chat/stream", {"text": "pomodoro 35"}, headers=headers,
+            )
+            self.assertEqual(status, 400)
+        self.chat_stream({"text": ""}, status=400)
+        self.chat_stream({"text": "consulta", "route": {
+            "workspace": "stale", "provider": "local_llm",
+        }}, status=409)
+        events = self.chat_stream({"text": "pomodoro 35"})
+        self.assertEqual(events[-1]["type"], "final")
+        self.assertIn("pending_action", events[-1])
+        self.assertEqual(self.api("GET", "/api/troko")["pomodoro"]["state"], "idle")
+        self.chat.chat.assert_not_called()
+        self.chat.stream_chat.assert_not_called()
+
+    def test_stream_fallback_and_redacted_preview(self):
+        self.chat.chat = Mock(return_value='{"emotion":"happy","reply":"Respuesta completa"}')
+        events = self.chat_stream({"text": "consulta"})
+        self.assertEqual([event["type"] for event in events],
+                         ["activity", "activity", "activity", "delta", "activity", "final"])
+        self.assertEqual(events[-1]["reply"], "Respuesta completa")
+
+        def fragmented(prompt, *, on_fragment, cancel):
+            chunks = ["Hola ", "contacto ", "private@", "example.test ", "fin"]
+            for chunk in chunks:
+                on_fragment(chunk)
+            return "".join(chunks)
+
+        self.chat.stream_chat = fragmented
+        events = self.chat_stream({"text": "consulta"})
+        self.assertNotIn("private@", json.dumps(events))
+        self.assertIn("[REDACTED]", events[-1]["reply"])
+
+    def test_stream_voice_phase_and_remote_policy(self):
+        bridge = self.server.session.bridge
+        bridge.set_voice_mode("piper")
+        with patch.object(bridge, "_synthesize_voice", return_value=b"audio") as synth, \
+                patch.object(bridge, "audio_player") as player:
+            events = self.chat_stream({"text": "consulta"})
+        phases = [event["phase"] for event in events if event["type"] == "activity"]
+        self.assertEqual(phases, ["reading_context", "thinking", "streaming", "synthesizing_voice", "done"])
+        self.assertTrue(events[-1]["voice_played"])
+        synth.assert_called_once()
+        player.assert_called_once_with(b"audio")
+        bridge.set_voice_mode("off")
+        self.api("POST", "/api/workspaces", {
+            "name": "private-stream", "tone": "work", "privacy_level": "private-context",
+            "allow_remote": True,
+        })
+        self.api("POST", "/api/workspaces/select", {"name": "private-stream"})
+        self.chat_stream({"text": "consulta", "route": {
+            "workspace": "private-stream", "provider": "chatgpt",
+        }}, status=409)
+        for executor in self.executors.values():
+            executor.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_stream_reader_never_replays_an_interrupted_turn(self):
+        app = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        fragment = app.split("const activityLabels =", 1)[1].split('$("chat-stop").onclick', 1)[0]
+        harness = """
+const assert = require("node:assert/strict");
+let requests = [], acknowledged = [];
+const api = async (path, payload, signal) => { requests.push(path); return {reply: "legacy"}; };
+const encoded = new TextEncoder();
+let status = 200, chunks = [];
+global.fetch = async path => {
+  requests.push(path);
+  return {status, ok: status === 200, headers: new Headers({"Content-Type": "application/x-ndjson"}),
+    body: new ReadableStream({start(c) { chunks.forEach(x => c.enqueue(encoded.encode(x))); c.close(); }})};
+};
+""" + "const activityLabels =" + fragment + """
+(async () => {
+  const signal = new AbortController().signal;
+  const accept = event => acknowledged.push(event);
+  chunks = ['{"type":"delta","text":"<img', ' src=x>"}\\n'];
+  await assert.rejects(streamChat({}, signal, accept), /interrumpió/);
+  assert.deepEqual(requests, ["/api/chat/stream"]);
+  assert.equal(acknowledged[0].text, "<img src=x>");
+  requests = []; status = 404;
+  assert.equal((await streamChat({}, signal, accept)).reply, "legacy");
+  assert.deepEqual(requests, ["/api/chat/stream", "/api/chat"]);
+  status = 200; requests = [];
+  chunks = ['{"type":"activity","phase":"thinking"}\\n', '{"type":"final","reply":"OK"}\\n'];
+  assert.equal((await streamChat({}, signal, accept)).reply, "OK");
+  assert.deepEqual(requests, ["/api/chat/stream"]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_immediate_stream_http_rejection_removes_both_bubbles_and_keeps_draft(self):
+        app = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        fragment = app.split("const activityLabels =", 1)[1].split('$("prompt").oninput', 1)[0]
+        harness = """
+const assert = require("node:assert/strict");
+const nodes = new Map(), bubbles = [];
+let chatBusy = false, micActive = false, chatStreamController = null, testDraft = false;
+let calls = 0;
+function element(tag, text = "") {
+  return {textContent: text, classList: {add() {}, remove() {}},
+    setAttribute() {}, append() {}, remove() { bubbles.splice(bubbles.indexOf(this), 1); }};
+}
+const $ = id => {
+  if (!nodes.has(id)) nodes.set(id, element(id));
+  return nodes.get(id);
+};
+$("messages").append = node => bubbles.push(node);
+$("prompt").value = "conservar borrador";
+const message = () => { const node = element("article"); bubbles.push(node); return node; };
+const activeRoute = () => ({}), codeSelection = () => null;
+const nearMessagesEnd = () => true, scrollMessages = () => {}, syncControls = () => {};
+const chatAction = async action => {
+  try { await action(); } catch(error) { $("chat-status").textContent = error.message; }
+};
+global.fetch = async () => {
+  calls++;
+  return {status: 409, ok: false, json: async () => ({error: "Ya hay una operación en curso."})};
+};
+""" + "const activityLabels =" + fragment + """
+(async () => {
+  for (let i = 0; i < 2; i++) {
+    await $("composer").onsubmit({preventDefault() {}});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bubbles.length, 0);
+    assert.equal($("prompt").value, "conservar borrador");
+    assert.equal($("chat-status").textContent, "Ya hay una operación en curso.");
+  }
+  assert.equal(calls, 2);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
 
     def test_chat_actions_confirm_cancel_and_replay_without_llm(self):
         self.chat.chat = Mock(side_effect=AssertionError("must not call LLM"))
@@ -909,6 +1101,25 @@ class _OllamaHandler(BaseHTTPRequestHandler):
         self.server.requests.append((
             self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
         ))
+        chunks = getattr(self.server, "stream_chunks", None)
+        if chunks is not None and self.server.requests[-1][1].get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for index, chunk in enumerate(chunks):
+                    data = json.dumps({"choices": [{"delta": {"content": chunk}}]})
+                    self.wfile.write(("data: " + data + "\n\n").encode())
+                    self.wfile.flush()
+                    gate = getattr(self.server, "stream_gate", None)
+                    if index == 0 and gate is not None:
+                        gate.wait(5)
+                if not getattr(self.server, "omit_done", False):
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+            except OSError:
+                pass
+            return
         status, payload = self.server.chat_response
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
@@ -1017,6 +1228,168 @@ class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
             "text": "turno simulado",
             "route": {"workspace": workspace, "provider": provider},
         }, status=status)
+
+    def test_real_ollama_sse_arrives_before_completion_and_updates_history(self):
+        self.ollama.stream_chunks = ["Hola ", "desde ", "Ollama."]
+        self.ollama.stream_gate = Event()
+        self.addCleanup(self.ollama.stream_gate.set)
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("POST", "/api/chat/stream", body=json.dumps({"text": "consulta"}),
+                           headers={"Content-Type": "application/json", "Origin": self.server.url})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        events = []
+        for _ in range(4):
+            events.append(json.loads(response.readline()))
+        self.assertEqual(events[-1], {"type": "delta", "text": "Hola "})
+        self.assertFalse(self.ollama.stream_gate.is_set())
+        self.ollama.stream_gate.set()
+        events.extend(json.loads(line) for line in response)
+        self.assertEqual(events[-1]["reply"], "Hola desde Ollama.")
+        self.assertTrue(self.ollama.requests[-1][1]["stream"])
+        self.assertEqual(self.server.session.bridge.chat_client.history[-1]["content"],
+                         "Hola desde Ollama.")
+        self.assertEqual(self._turn(None, "local_llm")["reply"], "Respuesta local")
+        self.assertFalse(self.ollama.requests[-1][1]["stream"])
+
+    def test_client_disconnect_cancels_upstream_without_recording_partial_turn(self):
+        self.ollama.stream_chunks = ["Hola ", "segunda parte"]
+        gate = self.ollama.stream_gate = Event()
+        self.addCleanup(gate.set)
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.request("POST", "/api/chat/stream", body=json.dumps({"text": "consulta"}),
+                               headers={"Content-Type": "application/json", "Origin": self.server.url})
+            response = connection.getresponse()
+            for _ in range(4):
+                event = json.loads(response.readline())
+            self.assertEqual(event["type"], "delta")
+            response.close()
+        finally:
+            connection.close()
+        acquired = self.server.session.operation.acquire(timeout=3)
+        try:
+            self.assertTrue(acquired)
+            self.assertFalse(gate.is_set())
+            self.assertEqual(self.server.session.bridge.chat_client.history, ())
+            self.assertEqual(self.server.session.expression.operational_state, "idle")
+        finally:
+            if acquired:
+                self.server.session.operation.release()
+            gate.set()
+
+    def test_remote_disconnect_cancels_provider_and_immediately_allows_reset_and_b2(self):
+        # Gemini executes an actual offline child; ChatGPT uses a gated transport.
+        self.gemini_command = replace(self.gemini_command, launcher_arguments=(
+            str(Path(__file__).resolve().with_name("fake_gemini_cli.py")), "timeout", "1.0.0",
+        ))
+        original_run = self.gemini_process._mock_wraps
+        for provider in ("gemini_cli", "chatgpt"):
+            with self.subTest(provider=provider):
+                entered, stopped = Event(), Event()
+                outcomes = []
+
+                def run(*args, **kwargs):
+                    if kwargs["success_reason"] != "gemini_execution_succeeded":
+                        return original_run(*args, **kwargs)
+                    entered.set()
+                    outcome = original_run(*args, **kwargs)
+                    outcomes.append(outcome.cancelled)
+                    stopped.set()
+                    return outcome
+
+                def send(request, *, cancel_event, **kwargs):
+                    entered.set()
+                    if cancel_event.wait(5):
+                        outcomes.append(True)
+                        stopped.set()
+                        raise chatgpt_execution.ChatGptTransportError(
+                            "chatgpt_cancelled", retryable=False, cancelled=True,
+                        )
+                    raise AssertionError("remote request was not cancelled")
+
+                self.gemini_process.side_effect = run
+                self.transport.send.side_effect = send
+                self._provider(provider)
+                connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+                try:
+                    connection.request("POST", "/api/chat/stream", body=json.dumps({"text": "consulta"}),
+                                       headers={"Content-Type": "application/json", "Origin": self.server.url})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue(entered.wait(3))
+                    self.assertEqual(self.server.session.expression.operational_state, "thinking")
+                    # Closing the receiving browser must cancel work without waiting for a delta.
+                    started = monotonic()
+                    response.close()
+                finally:
+                    connection.close()
+                self.assertEqual(self.api("POST", "/api/chat/reset", {}), {"reset": True})
+                self.assertLess(monotonic() - started, 2)
+                self.assertTrue(stopped.is_set())
+                self.assertEqual(outcomes, [True])
+                self.assertEqual(self.server.session.expression.operational_state, "idle")
+                proposal = self.chat_stream({"text": "pomodoro 25"})[-1]["pending_action"]
+                self.assertEqual(proposal["type"], "pomodoro_start")
+                confirmed = self.api("POST", "/api/actions/confirm", {"action_id": proposal["action_id"]})
+                self.assertEqual(confirmed["troko"]["pomodoro"]["work_minutes"], 25)
+                self.assertFalse(self.server.session.operation.locked())
+
+    def test_incomplete_ollama_stream_is_not_replayed_or_added_to_history(self):
+        self.ollama.stream_chunks = ["Hola ", "incompleto"]
+        self.ollama.omit_done = True
+        events = self.chat_stream({"text": "consulta"})
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertFalse(any(event["type"] == "final" for event in events))
+        self.assertEqual(len(self.ollama.requests), 1)
+        self.assertEqual(self.server.session.bridge.chat_client.history, ())
+
+    def test_non_sse_local_and_remote_fallback_and_stale_revision(self):
+        self.assertEqual(self.chat_stream({"text": "consulta"})[-1]["reply"], "Respuesta local")
+        self.assertTrue(self.ollama.requests[-1][1]["stream"])
+        repo = self.root / "stream-repo"
+        repo.mkdir()
+        (repo / "example.py").write_text("original\n", encoding="utf-8")
+        self.api("POST", "/api/workspaces", {
+            "name": "streaming", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        self._select("streaming")
+        self._provider("chatgpt")
+        events = self.chat_stream({"text": "consulta", "route": {
+            "workspace": "streaming", "provider": "chatgpt",
+        }})
+        self.assertEqual(events[-1]["reply"], "Respuesta ChatGPT")
+        self._provider("local_llm")
+        self.chat_stream({"text": "consulta", "route": {
+            "workspace": "streaming", "provider": "local_llm",
+        }, "code_context": {"files": ["example.py"], "include_git": False,
+                            "repo_revision": "stale"}}, status=409)
+        self.assertEqual(len(self.ollama.requests), 1)
+
+    def test_stream_pending_patch_requires_confirmation(self):
+        repo = self.root / "stream-patch"
+        repo.mkdir()
+        target = repo / "example.py"
+        target.write_bytes(b"original\n")
+        self.api("POST", "/api/workspaces", {
+            "name": "stream-patch", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        self._select("stream-patch")
+        fence = chr(96) * 3
+        reply = fence + "json\n" + json.dumps({"code_patch": {
+            "title": "Review fixture", "edits": [{"path": "example.py", "new_content": "updated\n"}],
+        }}) + "\n" + fence
+        contract = json.dumps({"emotion": "neutral", "reply": reply})
+        self.ollama.stream_chunks = [contract[:20], contract[20:]]
+        events = self.chat_stream({"text": "consulta", "route": {
+            "workspace": "stream-patch", "provider": "local_llm",
+        }})
+        self.assertIn("pending_patch", events[-1])
+        self.assertIn("+updated", events[-1]["pending_patch"]["diff"])
+        self.assertEqual(target.read_bytes(), b"original\n")
 
     def test_real_boundaries_and_workspace_switches(self):
         for name, privacy, consent, allowed in (

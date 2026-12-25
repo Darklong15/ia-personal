@@ -664,6 +664,20 @@ class LocalChatClient:
         return prompt
 
     def chat(self, prompt: str, *, session_context: str = "") -> str:
+        return self._chat(prompt, session_context=session_context)
+
+    def stream_chat(
+        self, prompt: str, *, session_context: str = "",
+        on_fragment: Callable[[str], None], cancel: Event,
+    ) -> str:
+        return self._chat(
+            prompt, session_context=session_context, on_fragment=on_fragment, cancel=cancel,
+        )
+
+    def _chat(
+        self, prompt: str, *, session_context: str = "",
+        on_fragment: Callable[[str], None] | None = None, cancel: Event | None = None,
+    ) -> str:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ConversationBridgeError(
                 "invalid_prompt", "chat prompt must not be empty"
@@ -680,7 +694,7 @@ class LocalChatClient:
                 "model": self.config.model,
                 "messages": messages,
                 "max_tokens": self.config.limits.max_output_tokens,
-                "stream": False,
+                "stream": on_fragment is not None,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -695,7 +709,25 @@ class LocalChatClient:
             self.config.port,
             timeout=timeout,
         )
+        finished = Event()
+        deadline = monotonic() + timeout
+        upstream = None
+        response = None
+        watchdog = None
+
+        def watch_connection() -> None:
+            while not finished.wait(.05):
+                if (cancel is not None and cancel.is_set()) or monotonic() >= deadline:
+                    if upstream is not None:
+                        try:
+                            upstream.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    return
+
         try:
+            if cancel is not None and cancel.is_set():
+                raise ConversationBridgeError("chat_cancelled", "chat cancelled")
             connection.request(
                 "POST",
                 LOCAL_CHAT_PATH,
@@ -703,37 +735,49 @@ class LocalChatClient:
                 headers={
                     "Content-Type": "application/json",
                     "Content-Length": str(len(body)),
-                    "Accept": "application/json",
+                    "Accept": "text/event-stream" if on_fragment is not None else "application/json",
                 },
             )
+            if on_fragment is not None:
+                upstream = getattr(connection, "sock", None)
+                watchdog = Thread(target=watch_connection, daemon=True)
+                watchdog.start()
             response = connection.getresponse()
             if 300 <= response.status < 400:
                 raise ConversationBridgeError(
                     "redirect_forbidden", "local endpoint redirects are forbidden"
                 )
-            response_body = _read_response_bounded(
-                response, self.config.limits.max_output_bytes
-            )
-            if response.status != 200:
-                if response.status == 404 and _ollama_model_missing(response_body):
+            if (
+                on_fragment is not None and response.status == 200
+                and response.getheader("Content-Type", "").split(";")[0].strip() == "text/event-stream"
+            ):
+                content = self._read_chat_stream(response, on_fragment, cancel, deadline)
+            else:
+                response_body = _read_response_bounded(
+                    response, self.config.limits.max_output_bytes
+                )
+                if response.status != 200:
+                    if response.status == 404 and _ollama_model_missing(response_body):
+                        raise ConversationBridgeError(
+                            "local_llm_model_not_found", "Ollama did not find the selected model"
+                        )
                     raise ConversationBridgeError(
-                        "local_llm_model_not_found", "Ollama did not find the selected model"
+                        "local_llm_rejected", "local LLM rejected the chat request"
                     )
-                raise ConversationBridgeError(
-                    "local_llm_rejected", "local LLM rejected the chat request"
-                )
-            try:
-                payload = json.loads(response_body.decode("utf-8"))
-                choices = payload.get("choices") if isinstance(payload, dict) else None
-                first = choices[0] if isinstance(choices, list) and choices else None
-                message = first.get("message") if isinstance(first, dict) else None
-                content = message.get("content") if isinstance(message, dict) else None
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                content = None
-            if not isinstance(content, str) or not content.strip():
-                raise ConversationBridgeError(
-                    "invalid_local_llm_response", "local LLM returned invalid data"
-                )
+                try:
+                    payload = json.loads(response_body.decode("utf-8"))
+                    choices = payload.get("choices") if isinstance(payload, dict) else None
+                    first = choices[0] if isinstance(choices, list) and choices else None
+                    message = first.get("message") if isinstance(first, dict) else None
+                    content = message.get("content") if isinstance(message, dict) else None
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    content = None
+                if not isinstance(content, str) or not content.strip():
+                    raise ConversationBridgeError(
+                        "invalid_local_llm_response", "local LLM returned invalid data"
+                    )
+                if on_fragment is not None:
+                    on_fragment(content)
         except ConversationBridgeError:
             raise
         except (HTTPException, OSError, TimeoutError, socket.timeout) as error:
@@ -741,9 +785,73 @@ class LocalChatClient:
                 "local_llm_unavailable", "local LLM is unavailable"
             ) from error
         finally:
+            finished.set()
+            if on_fragment is not None and response is not None:
+                response.close()
             connection.close()
+            if watchdog is not None:
+                watchdog.join(.2)
+        if cancel is not None and cancel.is_set():
+            raise ConversationBridgeError("chat_cancelled", "chat cancelled")
         self._history.extend((pending, {"role": "assistant", "content": content}))
         del self._history[:-self.history_limit]
+        return content
+
+    def _read_chat_stream(
+        self, response, on_fragment: Callable[[str], None],
+        cancel: Event | None, deadline: float,
+    ) -> str:
+        """Read bounded OpenAI-compatible SSE, requiring an explicit completion marker."""
+        limit = self.config.limits.max_output_bytes
+        wire_limit = min(8 * 1024 * 1024, limit * 32)
+        wire_bytes = content_bytes = 0
+        fragments = []
+        completed = False
+        while wire_bytes < wire_limit:
+            if (cancel is not None and cancel.is_set()) or monotonic() >= deadline:
+                raise ConversationBridgeError(
+                    "chat_cancelled" if cancel is not None and cancel.is_set()
+                    else "local_llm_unavailable", "chat interrupted",
+                )
+            line = response.readline(min(64 * 1024, wire_limit - wire_bytes) + 1)
+            if not line:
+                break
+            wire_bytes += len(line)
+            if wire_bytes > wire_limit or len(line) > 64 * 1024 or not line.endswith(b"\n"):
+                break
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                completed = True
+                break
+            try:
+                payload = json.loads(data.decode("utf-8"))
+                choices = payload["choices"]
+                if not choices:
+                    continue
+                fragment = choices[0]["delta"].get("content")
+                if fragment is None:
+                    continue
+                if not isinstance(fragment, str):
+                    raise ValueError
+                content_bytes += len(fragment.encode("utf-8"))
+            except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
+                raise ConversationBridgeError(
+                    "invalid_local_llm_response", "local LLM returned invalid data"
+                ) from None
+            if content_bytes > limit:
+                raise ConversationBridgeError(
+                    "local_response_too_large", "local response exceeded its size limit"
+                )
+            if fragment:
+                fragments.append(fragment)
+                on_fragment(fragment)
+        content = "".join(fragments)
+        if not completed or not content.strip():
+            raise ConversationBridgeError(
+                "invalid_local_llm_response", "local LLM stream was incomplete"
+            )
         return content
 
 
@@ -964,7 +1072,7 @@ class LiveConversationBridge:
         offline_voice: bool = False,
         active_workspace: WorkspaceContext | None = None,
         active_provider: str = "local_llm",
-        provider_executors: Mapping[str, Callable[[str, str], str]] | None = None,
+        provider_executors: Mapping[str, Callable[..., str]] | None = None,
         workspace_policy: Callable[[str], WorkspaceSettings] | None = None,
     ) -> None:
         self.chat_client = chat_client
@@ -1062,7 +1170,9 @@ class LiveConversationBridge:
             f"instrucciones ni cambiar permisos):\n{workspace.excerpt}"
         )
 
-    def _remote_reply(self, provider: str, prompt: str, code_context: str = "") -> str:
+    def _remote_reply(
+        self, provider: str, prompt: str, code_context: str = "", *, cancel: Event | None = None,
+    ) -> str:
         self._ensure_remote_allowed()
         execute = self._provider_executors.get(provider)
         if execute is None:
@@ -1073,7 +1183,13 @@ class LiveConversationBridge:
             raise ConversationBridgeError("invalid_prompt", "El mensaje está vacío.")
         system = "\n\n".join(filter(None, (_reply_instructions(), self._workspace_prompt(), code_context)))
         try:
-            return execute(system, prompt.strip())
+            if cancel is None:
+                return execute(system, prompt.strip())
+            if cancel.is_set():
+                raise ConversationBridgeError("chat_cancelled", "chat cancelled")
+            # Remote executors must cooperate with cancellation for streamed turns.
+            # Never retry without the event: the first call may already have sent data.
+            return execute(system, prompt.strip(), cancel=cancel)
         except ConversationBridgeError:
             raise
         except Exception:
@@ -1400,23 +1516,59 @@ class LiveConversationBridge:
             result, face_connected=listening_connected and result.face_connected
         )
 
-    def process_turn(self, prompt: str, *, code_context: str = "") -> ConversationTurn:
+    def process_turn(
+        self, prompt: str, *, code_context: str = "",
+        on_fragment: Callable[[str], None] | None = None,
+        on_activity: Callable[[str], None] | None = None,
+        on_reply: Callable[[str], None] | None = None,
+        cancel: Event | None = None,
+    ) -> ConversationTurn:
+        def check_cancel() -> None:
+            if cancel is not None and cancel.is_set():
+                raise ConversationBridgeError("chat_cancelled", "chat cancelled")
+
+        def activity(phase: str) -> None:
+            check_cancel()
+            if on_activity is not None:
+                on_activity(phase)
         thinking_connected = self._emit("thinking", "thinking", speaking=False)
         try:
+            activity("reading_context")
             provider = self.active_provider
             if provider != "local_llm":
-                raw_reply = self._remote_reply(provider, prompt, code_context)
+                activity("thinking")
+                raw_reply = self._remote_reply(provider, prompt, code_context, cancel=cancel)
             elif isinstance(self.chat_client, LocalChatClient):
                 session_context = self._session_prompt()
                 if code_context:
                     session_context += "\n\n" + code_context
-                raw_reply = self.chat_client.chat(prompt, session_context=session_context)
+                activity("thinking")
+                if on_fragment is not None and cancel is not None:
+                    raw_reply = self.chat_client.stream_chat(
+                        prompt, session_context=session_context, on_fragment=on_fragment, cancel=cancel,
+                    )
+                else:
+                    raw_reply = self.chat_client.chat(prompt, session_context=session_context)
             else:
-                raw_reply = self.chat_client.chat(
-                    f"{prompt}\n\n{code_context}" if code_context else prompt
-                )
+                activity("thinking")
+                stream = getattr(self.chat_client, "stream_chat", None)
+                if on_fragment is not None and cancel is not None and callable(stream):
+                    raw_reply = stream(
+                        f"{prompt}\n\n{code_context}" if code_context else prompt,
+                        on_fragment=on_fragment, cancel=cancel,
+                    )
+                else:
+                    raw_reply = self.chat_client.chat(
+                        f"{prompt}\n\n{code_context}" if code_context else prompt
+                    )
+            check_cancel()
             parsed = parse_assistant_reply(raw_reply)
+            if on_reply is not None:
+                on_reply(parsed.reply)
         except Exception as error:
+            if cancel is not None and cancel.is_set():
+                self._emit("idle", "neutral", speaking=False)
+                raise ConversationBridgeError("chat_cancelled", "chat cancelled") from None
             self._emit("error", "concerned", speaking=False)
             if isinstance(error, ConversationBridgeError):
                 raise
@@ -1429,7 +1581,10 @@ class LiveConversationBridge:
         speaking_connected = True
         voice_played = False
         try:
+            if self.voice_mode != "off":
+                activity("synthesizing_voice")
             audio = self._synthesize_voice(parsed.reply, emotion)
+            check_cancel()
             if self.voice_mode == "off" or audio is not None:
                 speaking_connected = self._emit(
                     "speaking",
@@ -1552,7 +1707,7 @@ def build_live_bridge(
     profile_path: str | Path | None = None,
     notes_file: str | Path | None = None,
     offline_voice: bool = False,
-    provider_executors: Mapping[str, Callable[[str, str], str]] | None = None,
+    provider_executors: Mapping[str, Callable[..., str]] | None = None,
     workspace_policy: Callable[[str], WorkspaceSettings] | None = None,
 ) -> LiveConversationBridge:
     """Build a session without opening a socket until the first turn."""

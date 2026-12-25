@@ -10,6 +10,7 @@ from importlib.util import find_spec
 import json
 from pathlib import Path
 import sys
+from threading import Event
 import tomllib
 from typing import Sequence
 from uuid import uuid4
@@ -1279,8 +1280,12 @@ def _run_chat_live(args: argparse.Namespace) -> int:
         return 2
 
 
-def _chat_remote_turn(provider: str, system: str, prompt: str) -> str:
+def _chat_remote_turn(
+    provider: str, system: str, prompt: str, *, cancel: Event | None = None,
+) -> str:
     label = {"gemini_cli": "Gemini CLI", "chatgpt": "ChatGPT"}[provider]
+    if cancel is not None and cancel.is_set():
+        raise ConversationBridgeError("chat_cancelled", "chat cancelled")
     try:
         branch = current_git_branch(ROOT)
         if branch == "main":
@@ -1319,7 +1324,10 @@ def _chat_remote_turn(provider: str, system: str, prompt: str) -> str:
             request=ExecutionRequest(task_id=f"chat-{uuid4().hex}", prompt=text),
             capabilities=(),
             allow_remote=True,
+            cancel_event=cancel,
         )
+        if cancel is not None and cancel.is_set():
+            raise ConversationBridgeError("chat_cancelled", "chat cancelled")
         if result.succeeded and result.response is not None:
             return result.response
         reason = result.reason_code

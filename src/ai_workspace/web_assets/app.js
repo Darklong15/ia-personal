@@ -1,6 +1,7 @@
 const chatControls = ["chat-skill", "chat-voice", "chat-model", "chat-reset", "send",
   "chat-workspace", "chat-provider", "workspace-fields", "repo-fields", "code-fields"];
 let chatBusy = false;
+let chatStreamController = null;
 let micActive = false;
 let workspaceState = null;
 let lastSequence = null;
@@ -14,9 +15,9 @@ let testRunning = false;
 let testResult = null;
 let testDraft = false;
 
-async function api(path, data) {
+async function api(path, data, signal) {
   const response = await fetch(path, {
-    cache: "no-store",
+    cache: "no-store", signal,
     ...(data === undefined ? {} : {
       method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(data)
     })
@@ -92,11 +93,6 @@ function selectModule(name) {
 for (const button of navButtons) {
   button.onclick = () => selectModule(button.dataset.module);
 }
-$("customize-face").onclick = () => {
-  selectModule("appearance");
-  $("module-title").setAttribute("tabindex", "-1");
-  $("module-title").focus();
-};
 
 const themes = ["midnight", "cyber", "graphite", "studio-light"];
 const themeKey = "ia-personal.visual-theme";
@@ -113,12 +109,44 @@ $("theme-select").onchange = event => applyTheme(event.target.value, true);
 
 // Work modes navigate existing modules; none executes tests or applies patches.
 let currentMode = "conversation";
+let codeDrawerOpen = false;
+let codeTab = "files";
+const codeTabs = ["files", "tests", "patches"];
 function syncCodeWorkspaceDisplay() {
   const linked = Boolean(workspaceState?.repo_revision);
-  $("code-context").hidden = !linked && currentMode !== "development";
+  const available = linked || currentMode === "development";
+  $("code-context-toggle").hidden = !available;
+  $("code-context-toggle").setAttribute("aria-expanded", String(available && codeDrawerOpen));
+  $("code-context").hidden = !available || !codeDrawerOpen;
   $("code-no-repo").hidden = linked;
+  $("code-tabs").hidden = !linked;
+  for (const tab of codeTabs) {
+    const selected = tab === codeTab;
+    $("code-tab-" + tab).setAttribute("aria-selected", String(selected));
+    $("code-tab-" + tab).tabIndex = selected ? 0 : -1;
+    $("code-panel-" + tab).hidden = !linked || !selected;
+  }
   for (const id of ["code-fields", "code-test-fields", "code-patch-controls"]) $(id).hidden = !linked;
-  $("code-attachments").hidden = !linked;
+  $("code-attachments").hidden = $("code-test-chip").hidden = !linked;
+}
+function setCodeDrawer(open, tab = codeTab) {
+  codeDrawerOpen = open;
+  codeTab = tab;
+  syncCodeWorkspaceDisplay();
+  if (open && tab === "tests" && workspaceState?.repo_revision
+      && !$("code-test-runner").options.length) return loadCodeTestRunners();
+}
+$("code-context-toggle").onclick = () => setCodeDrawer(!codeDrawerOpen);
+for (const [index, tab] of codeTabs.entries()) {
+  const button = $("code-tab-" + tab);
+  button.onclick = () => setCodeDrawer(true, tab);
+  button.onkeydown = event => {
+    const next = {ArrowLeft: (index + 2) % 3, ArrowRight: (index + 1) % 3, Home: 0, End: 2}[event.key];
+    if (next === undefined) return;
+    event.preventDefault();
+    setCodeDrawer(true, codeTabs[next]);
+    $("code-tab-" + codeTabs[next]).focus();
+  };
 }
 function selectWorkspaceMode(mode) {
   if (!["conversation", "development", "productivity"].includes(mode)) return;
@@ -127,7 +155,7 @@ function selectWorkspaceMode(mode) {
   setCompanionCollapsed(false);
   syncCodeWorkspaceDisplay();
   selectModule(mode === "productivity" ? "focus" : "conversation");
-  $("code-context").open = mode === "development";
+  setCodeDrawer(false, "files");
   requestTrokoView(mode === "productivity" ? "today" : "face");
 }
 $("workspace-mode").onchange = event => selectWorkspaceMode(event.target.value);
@@ -765,14 +793,30 @@ function renderReply(target, text) {
   flush();
 }
 
-function message(role, text) {
+function nearMessagesEnd() {
+  const list = $("messages");
+  return list.scrollHeight - list.scrollTop - list.clientHeight < 90;
+}
+
+function scrollMessages(follow, smooth = false) {
+  if (!follow) return;
+  const list = $("messages");
+  if (smooth && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    list.scrollTo({top: list.scrollHeight, behavior: "smooth"});
+  } else {
+    list.scrollTop = list.scrollHeight;
+  }
+}
+
+function message(role, text, follow = true) {
   const article = element("article");
   article.classList.add("message", role);
   article.append(element("strong", role === "user" ? "Tú" : "Asistente"));
   if (role === "user") article.append(element("p", text));
   else renderReply(article, text);
   $("messages").append(article);
-  $("messages").scrollTop = $("messages").scrollHeight;
+  scrollMessages(follow);
+  return article;
 }
 
 let patchReview = null;
@@ -834,9 +878,8 @@ function patchCard(patch) {
         if (action === "apply") {
           patchUndo = result.patch_id;
           $("code-patch-undo").hidden = $("code-patch-tests").hidden = false;
-          $("code-context").open = true;
           resetCodeTests();
-          loadCodeTestRunners();
+          setCodeDrawer(true, "tests");
         }
         reactToAction(action === "apply" ? "confirmed" : "cancelled");
       } catch (error) {
@@ -868,11 +911,10 @@ $("code-patch-undo").onclick = () => {
   });
 };
 $("code-patch-tests").onclick = async () => {
-  $("code-context").open = true;
-  await loadCodeTestRunners();
+  await setCodeDrawer(true, "tests");
   $("code-test-runner").focus();
 };
-function actionCard(action) {
+function actionCard(action, follow = true) {
   const card = element("section");
   card.className = "action-card";
   const labels = {
@@ -924,7 +966,7 @@ function actionCard(action) {
   confirm.onclick = () => finish("confirm");
   cancel.onclick = () => finish("cancel");
   $("messages").lastElementChild.append(card);
-  $("messages").scrollTop = $("messages").scrollHeight;
+  scrollMessages(follow);
 }
 
 function syncControls() {
@@ -936,6 +978,8 @@ function syncControls() {
   $("chat-model").disabled ||= remote;
   $("model-form").querySelector("button").disabled = chatBusy || micActive || remote;
   $("mic").disabled = chatBusy;
+  $("chat-stop").hidden = chatStreamController === null;
+  $("chat-stop").disabled = chatStreamController?.signal.aborted ?? false;
   $("mic").textContent = micActive ? "Detener y enviar" : "Micrófono PTT";
   $("mic").setAttribute("aria-pressed", String(micActive));
   syncTestControls();
@@ -991,7 +1035,9 @@ function showAttachments() {
   const selection = codeSelection();
   const parts = selection ? selection.files.slice() : [];
   if (selection?.include_git) parts.push("git status + git diff");
-  $("code-attachments").textContent = parts.length ? "Adjuntos: " + parts.join(", ") : "Sin adjuntos";
+  $("code-attachments").textContent = parts.length
+    ? (selection.files.length + " archivos" + (selection.include_git ? " + Git" : "")) : "Sin adjuntos";
+  $("code-attachments").title = parts.length ? "Adjuntos: " + parts.join(", ") : "Sin adjuntos";
 }
 
 function clearAttachments() {
@@ -1024,6 +1070,8 @@ $("code-load").onclick = () => chatAction(async () => {
   if (!data.files.length) $("chat-status").textContent = "No se encontraron archivos disponibles.";
 });
 function syncTestControls() {
+  $("code-test-chip").textContent = "Pruebas: " + $("code-test-badge").textContent;
+  $("code-test-chip").dataset.status = $("code-test-badge").dataset.status || "";
   const unavailable = !workspaceState?.repo_revision || chatBusy || micActive;
   $("code-test-runner").disabled = unavailable || testLoading || testRunning;
   $("code-test-refresh").disabled = unavailable || testLoading || testRunning;
@@ -1085,9 +1133,6 @@ async function loadCodeTestRunners() {
 
 $("code-test-refresh").onclick = loadCodeTestRunners;
 $("code-test-runner").onchange = () => { clearTestResult(); syncTestControls(); };
-$("code-context").ontoggle = () => {
-  if ($("code-context").open && !$("code-test-runner").options.length) loadCodeTestRunners();
-};
 $("code-test-run").onclick = async () => {
   if ($("code-test-run").disabled) return;
   const generation = testGeneration;
@@ -1120,7 +1165,7 @@ $("code-test-run").onclick = async () => {
   } finally {
     testRunning = false;
     syncTestControls();
-    if (generation !== testGeneration && $("code-context").open) loadCodeTestRunners();
+    if (generation !== testGeneration && codeDrawerOpen && codeTab === "tests") loadCodeTestRunners();
   }
 };
 $("code-test-send").onclick = () => {
@@ -1192,7 +1237,7 @@ function workspaceFields(data) {
     clearAttachments();
     resetPatchControls();
     resetCodeTests();
-    if ($("code-context").open) loadCodeTestRunners();
+    if (codeDrawerOpen && codeTab === "tests") loadCodeTestRunners();
   }
   if (before.provider !== after.provider) resetPatchControls();
   if (before.workspace !== after.workspace) {
@@ -1263,23 +1308,161 @@ $("chat-reset").onclick = () => chatAction(async () => {
   $("messages").replaceChildren();
   clearAttachments();
 });
+const activityLabels = Object.freeze({
+  reading_context: "Leyendo contexto…", thinking: "Pensando…",
+  streaming: "Escribiendo…", synthesizing_voice: "Preparando voz…",
+  done: "", error: ""
+});
+
+function showChatActivity(phase) {
+  $("chat-activity").textContent = Object.hasOwn(activityLabels, phase)
+    ? activityLabels[phase] : "";
+}
+
+async function streamChat(payload, signal, accept) {
+  if (typeof ReadableStream === "undefined") {
+    return api("/api/chat", payload, signal);
+  }
+  const response = await fetch("/api/chat/stream", {
+    method: "POST", cache: "no-store", signal,
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)
+  });
+  // Only retry when an older server explicitly lacks the endpoint. A broken
+  // connection may already have completed a turn; never submit it again.
+  if ([404, 405].includes(response.status)) {
+    return api("/api/chat", payload, signal);
+  }
+  if (!response.ok) {
+    let reason = "No se pudo iniciar la respuesta (HTTP " + response.status + ").";
+    try {
+      const error = await response.json();
+      reason = error.message || error.error || reason;
+    } catch { /* A non-JSON validation failure is still a rejection. */ }
+    const rejection = new Error(reason);
+    rejection.httpRejected = true;
+    throw rejection;
+  }
+  if (!response.body || !response.headers.get("Content-Type")?.startsWith("application/x-ndjson")) {
+    throw new Error("El servicio no devolvió una respuesta válida.");
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8", {fatal: true});
+  let buffer = "", final = null;
+  const parse = line => {
+    const event = JSON.parse(line);
+    if (final !== null) throw new Error("Respuesta inesperada después del cierre.");
+    if (event.type === "error") throw new Error(event.message || "La respuesta falló.");
+    if (event.type === "final") {
+      if (typeof event.reply !== "string") throw new Error("Respuesta final inválida.");
+      final = event;
+    } else if (event.type === "delta" && typeof event.text === "string") {
+      accept(event);
+    } else if (event.type === "activity" && Object.hasOwn(activityLabels, event.phase)) {
+      accept(event);
+    } else {
+      throw new Error("Evento de respuesta inválido.");
+    }
+  };
+  try {
+    for (;;) {
+      const {done, value} = await reader.read();
+      if (done) {
+        buffer += decoder.decode();
+        if (buffer.trim() || final === null) throw new Error("La respuesta se interrumpió.");
+        return final;
+      }
+      buffer += decoder.decode(value, {stream: true});
+      if (buffer.length > 4 * 1024 * 1024) throw new Error("Respuesta demasiado grande.");
+      let split;
+      while ((split = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, split);
+        buffer = buffer.slice(split + 1);
+        if (line.trim()) parse(line);
+      }
+    }
+  } finally {
+    try { await reader.cancel(); } catch { /* Disconnected or already closed. */ }
+    reader.releaseLock();
+  }
+}
+
+$("chat-stop").onclick = () => {
+  chatStreamController?.abort();
+  $("chat-stop").disabled = true;
+};
 $("composer").onsubmit = event => {
   event.preventDefault();
   const text = $("prompt").value.trim();
-  if (!text || micActive) return;
+  if (!text || micActive || chatBusy) return;
   chatAction(async () => {
-    const turn = await api("/api/chat", {text, route: activeRoute(), code_context: codeSelection()});
-    if ($("prompt").value.trim() === text) {
-      $("prompt").value = "";
-      testDraft = false;
-    }
-    clearAttachments();
-    message("user", text);
-    message("assistant", turn.reply);
-    if (turn.pending_action) actionCard(turn.pending_action);
-    if (turn.pending_patch) patchCard(turn.pending_patch);
-    if (turn.voice_warning) {
-      $("chat-status").textContent = turn.voice_warning;
+    const payload = {text, route: activeRoute(), code_context: codeSelection()};
+    const controller = new AbortController();
+    chatStreamController = controller;
+    syncControls();
+    showChatActivity("reading_context");
+    const follow = nearMessagesEnd();
+    const userArticle = message("user", text, follow);
+    const article = element("article");
+    article.classList.add("message", "assistant", "streaming");
+    article.setAttribute("aria-busy", "true");
+    const heading = element("strong", "Asistente"), live = element("p");
+    article.append(heading, live);
+    $("messages").append(article);
+    scrollMessages(follow);
+    let partial = "", frame = null;
+    const paint = () => {
+      frame = null;
+      const atEnd = nearMessagesEnd();
+      live.textContent = partial;
+      scrollMessages(atEnd, true);
+    };
+    try {
+      const turn = await streamChat(payload, controller.signal, event => {
+        if (event.type === "activity") showChatActivity(event.phase);
+        if (event.type === "delta") {
+          partial += event.text;
+          if (frame === null) frame = requestAnimationFrame(paint);
+        }
+      });
+      if (controller.signal.aborted) throw new DOMException("Detenido", "AbortError");
+      const atEnd = nearMessagesEnd();
+      article.classList.remove("streaming");
+      article.replaceChildren(heading);
+      renderReply(article, turn.reply);
+      if (turn.pending_action) actionCard(turn.pending_action, atEnd);
+      if (turn.pending_patch) patchCard(turn.pending_patch);
+      scrollMessages(atEnd, true);
+      if (turn.voice_warning) $("chat-status").textContent = turn.voice_warning;
+      if ($("prompt").value.trim() === text) {
+        $("prompt").value = "";
+        testDraft = false;
+      }
+      clearAttachments();
+    } catch (error) {
+      if (error.httpRejected && !partial) {
+        // The server rejected this turn before accepting it. Keep the draft
+        // and attachments for an explicit retry, not duplicate chat bubbles.
+        article.remove();
+        userArticle.remove();
+      } else if (!partial && controller.signal.aborted) {
+        article.remove();
+        userArticle.remove();
+        $("chat-status").textContent = "Generación detenida.";
+      } else {
+        article.classList.remove("streaming");
+        live.textContent = partial;
+        const note = element("p", controller.signal.aborted
+          ? "Generación detenida." : "Respuesta incompleta. No se reenvió automáticamente.");
+        note.className = "stream-note";
+        article.append(note);
+      }
+      if (!controller.signal.aborted) throw error;
+    } finally {
+      if (frame !== null) cancelAnimationFrame(frame);
+      article.setAttribute("aria-busy", "false");
+      chatStreamController = null;
+      showChatActivity("done");
+      syncControls();
     }
   });
 };
