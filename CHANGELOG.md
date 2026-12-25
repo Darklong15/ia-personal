@@ -5,6 +5,41 @@ y usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+## [0.5.0] - 2026-12-24
+
+### Añadido
+
+- Modo Programador completo: contexto de código y `git diff` por workspace
+  en solo lectura (`code_context.py`); ejecutor gobernado de pruebas con lista
+  blanca y envío manual de fallos al chat (`code_test_runner.py`); parches
+  revisables en formato `unified_diff`, con confirmación, bloqueo de `main`,
+  verificación SHA-256, respaldos atómicos y deshacer (`code_patches.py`).
+- Subcomando `launch` y lanzador de un clic en Windows
+  (`scripts/start-ia-personal.cmd`); apertura predeterminada en ventana
+  independiente (`--window-mode app`) y ocho acciones reales deterministas
+  desde el chat con tarjetas de confirmación (`chat_actions.py`).
+
+### Cambiado
+
+- AI Workspace de tres zonas y siete módulos reales, con activos web
+  modularizados en `src/ai_workspace/web_assets/`. Design System con cuatro
+  temas (Midnight, Cyber, Graphite y Studio Light), modos adaptativos
+  (Conversación, Desarrollo y Productividad), paneles plegables y paleta
+  de comandos `Ctrl + K`.
+- Transiciones emocionales continuas mediante los ejes PAD y trama
+  *halftone* cacheada (`face_simulator.py` y `canvas.js`).
+
+### Seguridad
+
+- Lista blanca estricta de activos web y CSP reforzada. Las pruebas de código
+  se ejecutan por solicitud explícita; los parches y las acciones reales
+  requieren revisión y confirmación antes de aplicarse.
+
+### Calidad
+
+- Corte de los PRs #66–#74 desde v0.4.0: 438 pruebas automatizadas y
+  146 archivos de texto validados. El núcleo conserva `dependencies = []`.
+
 ## [0.4.0] - 2026-12-20
 
 ### Añadido
