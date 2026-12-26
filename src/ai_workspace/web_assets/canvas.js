@@ -36,6 +36,7 @@ const poses = {
 };
 const $ = id => document.getElementById(id);
 const canvas = document.querySelector("canvas");
+const dockMode = typeof location !== "undefined" && location.pathname === "/companion";
 const ctx = canvas.getContext("2d");
 let style = __DEFAULT_STYLE__;
 let availablePacks = [];
@@ -167,7 +168,7 @@ function sample(now) {
 
 function apply(data) {
   const json = JSON.stringify(data, null, 2);
-  if (json === $("contract").textContent) return;
+  if (contract && json === JSON.stringify(contract, null, 2)) return;
   const now = performance.now();
   const next = visual(data);
   from = contract ? sample(now) : next;
@@ -177,6 +178,7 @@ function apply(data) {
   if (contract && data.emotion !== contract.emotion) emotionSince = now;
   if (contract && lowerShades(data) !== lowerShades(contract)) shadesSince = now;
   contract = data;
+  if (dockMode) { $("dock-state").textContent = data.operational_state; return; }
   $("contract").textContent = json;
   $("pad-vector").textContent = next.pad.map(value => value.toFixed(2)).join(" / ");
   for (const [field, values] of Object.entries(catalogs)) {
@@ -258,6 +260,7 @@ function update(change) {
   });
 }
 
+if (!dockMode) {
 for (const [field, values] of Object.entries(catalogs)) {
   for (const value of values) {
     const button = document.createElement("button");
@@ -276,6 +279,8 @@ $("fallback").onclick = () => update({emotion: "invalid-emotion"});
 $("zoom").onclick = event => {
   event.currentTarget.setAttribute("aria-pressed", String(canvas.classList.toggle("zoom")));
 };
+
+}
 
 const styleEndpoint = "/api/style";
 const styleSliders = __STYLE_RANGES__;
@@ -296,7 +301,7 @@ function option(value, name = value) {
   return entry;
 }
 
-for (const [field, [min, max]] of Object.entries(styleSliders)) {
+if (!dockMode) for (const [field, [min, max]] of Object.entries(styleSliders)) {
   const label = document.createElement("label");
   label.className = "slider";
   label.append(styleLabels[field]);
@@ -356,6 +361,7 @@ function renderGallery(packs) {
 }
 
 function packNotice(message = "") {
+  if (dockMode) return;
   const element = $("pack-render-status");
   if (element.textContent !== message) element.textContent = message;
   element.hidden = !message;
@@ -388,6 +394,7 @@ function applyStyle(data, refreshPack) {
     resetPointer();
     pointer.x = pointer.y = 0;
   }
+  if (!dockMode) {
   const descriptions = {
     desktop: "Hasta 60 FPS · capas completas y seguimiento del puntero.",
     embedded: "Hasta 30 FPS · simulación visual 5 V / ESP32-S3, no certificación de hardware real.",
@@ -429,6 +436,8 @@ function applyStyle(data, refreshPack) {
     else input.value = style[field];
     if (field in styleSliders) $(field + "-value").value = input.value;
   }
+  renderNamedProfiles(data.named_profiles || []);
+  }
   const id = style.render_mode === "pack" ? style.pack_id : null;
   if (id !== previousId || refreshPack) {
     packManifest = null;
@@ -441,28 +450,99 @@ function applyStyle(data, refreshPack) {
   }
 }
 
+// History contains confirmed styles only: slider previews never become entries.
+class StyleHistory {
+  constructor(limit = 30) { this.limit = limit; this.entries = []; this.index = -1; }
+  record(value) {
+    const snapshot = {...value};
+    if (this.index >= 0 && JSON.stringify(this.entries[this.index]) === JSON.stringify(snapshot)) return;
+    this.entries.splice(this.index + 1);
+    this.entries.push(snapshot);
+    if (this.entries.length > this.limit) this.entries.shift();
+    this.index = this.entries.length - 1;
+  }
+  peek(direction) { return this.entries[this.index + direction]; }
+  accept(direction) { if (this.peek(direction)) this.index += direction; }
+}
+const styleHistory = new StyleHistory();
+let committedStyle = null;
+let namedProfileKey = null;
+function historyButtons() {
+  $("style-undo").disabled = !styleHistory.peek(-1);
+  $("style-redo").disabled = !styleHistory.peek(1);
+}
+function acceptStyle(data, refreshPack = false, record = true) {
+  applyStyle(data, refreshPack);
+  committedStyle = {...data.style};
+  if (record) styleHistory.record(committedStyle);
+  historyButtons();
+}
+async function styleRequest(path, value) {
+  const response = await fetch(styleEndpoint + path, {cache: "no-store", ...(value === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(value)
+  })});
+  if (!response.ok) throw new Error("Style request failed");
+  return response.json();
+}
 function updateStyle(change) {
   styleWrites = styleWrites.then(async () => {
     $("style-status").textContent = "";
     try {
-      const options = change ? {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(change)
-      } : {};
-      const response = await fetch(styleEndpoint, {cache: "no-store", ...options});
-      if (!response.ok) throw new Error("Style request failed");
-      const data = await response.json();
-      applyStyle(data, !change);
+      acceptStyle(await styleRequest("", change), !change);
       if (change?.render_mode === "pack" && style.render_mode === "eyes") {
         $("style-status").textContent = "Pack no disponible. Se muestran los ojos.";
       }
     } catch {
+      if (committedStyle) style = {...committedStyle};
       $("style-status").textContent = "No se pudo actualizar el estilo.";
     }
   });
 }
-
+function moveStyleHistory(direction) {
+  styleWrites = styleWrites.then(async () => {
+    const next = styleHistory.peek(direction);
+    if (!next) return;
+    try {
+      const data = await styleRequest("", next);
+      acceptStyle(data, false, false);
+      styleHistory.accept(direction);
+      // A pack may have disappeared since the snapshot was recorded.
+      if (JSON.stringify(data.style) !== JSON.stringify(next)) {
+        styleHistory.entries[styleHistory.index] = {...data.style};
+      }
+      historyButtons();
+      $("style-status").textContent = "";
+    } catch {
+      $("style-status").textContent = "No se pudo restaurar el estilo.";
+    }
+  });
+}
+function renderNamedProfiles(names) {
+  const select = $("named-profiles");
+  const key = style.render_mode === "pack" ? style.pack_id : "__procedural__";
+  const previous = key === namedProfileKey ? select.value : "";
+  if (namedProfileKey !== key) $("named-name").value = "";
+  namedProfileKey = key;
+  select.replaceChildren(option("", "Seleccionar perfil"), ...names.map(name => option(name)));
+  select.value = names.includes(previous) ? previous : "";
+  select.disabled = !names.length;
+  $("named-apply").disabled = $("named-delete").disabled = !select.value;
+}
+if (!dockMode) {
+$("style-undo").onclick = () => moveStyleHistory(-1);
+$("style-redo").onclick = () => moveStyleHistory(1);
+document.addEventListener("keydown", event => {
+  if (!event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented) return;
+  const target = event.target;
+  if (target?.isContentEditable || target?.tagName === "TEXTAREA" ||
+      (target?.tagName === "INPUT" && !["range", "color", "checkbox", "radio", "button"].includes(target.type))) return;
+  const key = event.key.toLowerCase();
+  const direction = key === "y" || (key === "z" && event.shiftKey) ? 1 : key === "z" ? -1 : 0;
+  const section = $("style-title").closest("section");
+  if (!direction || section.closest("[hidden]") || !styleHistory.peek(direction)) return;
+  event.preventDefault();
+  moveStyleHistory(direction);
+});
 for (const field of styleFields) {
   $(field).disabled = true;
   if (field.endsWith("_color")) {
@@ -509,25 +589,83 @@ $("export-profile").onclick = () => profileAction(async status => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
   status.textContent = "Perfil exportado.";
 });
+$("named-profiles").onchange = () => {
+  const name = $("named-profiles").value;
+  $("named-apply").disabled = $("named-delete").disabled = !name;
+  if (name) $("named-name").value = name;
+};
+for (const action of ["save", "apply", "delete"]) {
+  $("named-" + action).onclick = () => {
+    const name = action === "save" ? $("named-name").value : $("named-profiles").value;
+    const pack_id = style.render_mode === "pack" ? style.pack_id : "__procedural__";
+    profileAction(async status => {
+      const data = await styleRequest("/profile/" + action, {name, pack_id});
+      acceptStyle(data, false, action === "apply");
+      if (action === "save") {
+        $("named-profiles").value = name;
+        $("named-profiles").onchange();
+      }
+      status.textContent = {save: "Perfil guardado.", apply: "Perfil aplicado.", delete: "Perfil eliminado."}[action];
+    });
+  };
+}
+let pendingImport = null, previewGeneration = 0;
+function clearImportPreview() {
+  pendingImport = null;
+  $("import-preview").hidden = true;
+}
 $("import-profile").onclick = () => $("profile-file").click();
 $("profile-file").onchange = event => {
   const file = event.target.files[0];
   event.target.value = "";
   if (!file) return;
+  const generation = ++previewGeneration;
+  clearImportPreview();
   profileAction(async status => {
     if (!file.size || file.size > profileLimit) throw new Error("Profile size");
+    const response = await fetch(styleEndpoint + "/profile/preview", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: file
+    });
+    if (!response.ok) throw new Error("Profile preview failed");
+    const data = await response.json();
+    if (generation !== previewGeneration) return;
+    pendingImport = file;
+    $("import-summary").textContent = "Modo: " + data.render_mode +
+      (data.pack_id ? " · Pack: " + data.pack_id : "") + " · " +
+      data.pack_overrides + " ajustes de pack · " + data.named_profiles + " perfiles guardados.";
+    $("import-present").textContent = "Packs disponibles: " + (data.present_packs.join(", ") || "ninguno");
+    $("import-warnings").textContent = data.warnings.length
+      ? "Packs no instalados: " + data.warnings.join(", ") : "";
+    $("import-preview").hidden = false;
+    status.textContent = "Vista previa lista. La configuración no ha cambiado.";
+  });
+};
+$("cancel-import").onclick = () => {
+  previewGeneration++;
+  clearImportPreview();
+  $("avatar-profile-status").textContent = "Importación cancelada.";
+};
+$("confirm-import").onclick = () => {
+  const file = pendingImport;
+  if (!file) return;
+  clearImportPreview();
+  profileAction(async status => {
     const response = await fetch(styleEndpoint + "/profile/import", {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: await file.text()
+      method: "POST", headers: {"Content-Type": "application/json"}, body: file
     });
     if (!response.ok) throw new Error("Profile import failed");
     const data = await response.json();
-    applyStyle(data, true);
+    acceptStyle(data, true);
     status.textContent = data.warnings?.length
       ? "Perfil importado. Packs no instalados: " + data.warnings.join(", ")
       : "Perfil importado.";
   });
 };
+$("open-companion").onclick = () => window.open("/companion", "_blank",
+  "popup,width=360,height=390,noopener,noreferrer");
+historyButtons();
 updateStyle();
+}
 
 async function loadPack(id, generation) {
   try {
@@ -1702,7 +1840,7 @@ function drawPadBackground(inactive) {
   ctx.globalAlpha = alpha * Math.min(1, visualGlow()) * (1 - inactive);
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, 240, 240);
-  if (!reducedMotion.matches && $("pad-halftone").checked) {
+  if (!reducedMotion.matches && (dockMode || $("pad-halftone").checked)) {
     if (!halftonePattern) {
       const tile = document.createElement("canvas");
       tile.width = tile.height = 6;
@@ -1795,4 +1933,35 @@ __BEFORE_FACE__
       draw(t);
     }
   }
+}
+
+// Dedicated dock: read-only same-origin polling, without chat or studio controls.
+async function dockPollStyle() {
+  try {
+    if (document.visibilityState !== "hidden") {
+      const data = await styleRequest("");
+      if (JSON.stringify(style) !== JSON.stringify(data.style)) applyStyle(data, false);
+    }
+  } catch { $("dock-state").textContent = "sin conexión"; }
+  finally { setTimeout(dockPollStyle, 750); }
+}
+async function dockPollExpression() {
+  try {
+    if (document.visibilityState !== "hidden") {
+      const data = await expressionRequest();
+      apply(data);
+      $("dock-state").textContent = data.operational_state;
+    }
+  } catch { $("dock-state").textContent = "sin conexión"; }
+  finally { setTimeout(dockPollExpression, 150); }
+}
+if (dockMode) {
+  $("dock-toggle").onclick = () => {
+    $("dock-details").hidden = !$("dock-details").hidden;
+    $("dock-toggle").setAttribute("aria-pressed", String(!$("dock-details").hidden));
+  };
+  apply(initial);
+  dockPollStyle();
+  dockPollExpression();
+  startFaceRender();
 }

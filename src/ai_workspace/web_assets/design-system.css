@@ -309,3 +309,7 @@ kbd { border: 1px solid var(--edge); border-radius: 5px; padding: 2px 4px; }
 
 #fps-monitor { color: var(--muted); }
 #appearance-controls #avatar-profile-status { overflow-wrap: anywhere; margin: 8px 0 0; }
+
+#appearance-controls .studio-profiles, #appearance-controls .import-review { border-color: var(--edge); }
+#appearance-controls .studio-profiles input { color: var(--text); background: var(--surface); border-color: var(--edge); }
+#appearance-controls #import-warnings { color: var(--warning); }

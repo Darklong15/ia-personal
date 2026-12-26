@@ -43,6 +43,9 @@ _EXPRESSION_PATH = "/api/expression"
 _STYLE_PATH = "/api/style"
 _PROFILE_EXPORT = "/api/style/profile/export"
 _PROFILE_IMPORT = "/api/style/profile/import"
+_PROFILE_PREVIEW = "/api/style/profile/preview"
+_NAMED_PATHS = {"/api/style/profile/" + action: action for action in ("save", "apply", "delete")}
+_STYLE_POSTS = {_STYLE_PATH, _PROFILE_IMPORT, _PROFILE_PREVIEW, *_NAMED_PATHS}
 _PACKS_PATH = "/api/packs/"
 _MAX_STYLE_BYTES = 1024
 _DEFAULT_EXPRESSION = create_expression_state(operational_state="idle")
@@ -207,7 +210,7 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
                 "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
             )
             if content_type.startswith("text/html"):
-                if self.external_page_assets:
+                if self.external_page_assets or self.path == "/companion":
                     policy = (
                         "default-src 'none'; script-src 'self'; style-src 'self'; "
                         "connect-src 'self'; img-src 'self'; frame-ancestors 'none'; "
@@ -235,6 +238,12 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             self.send_error(400)
         elif self.path == "/":
             self._send(200, "text/html; charset=utf-8", _HTML)
+        elif self.path == "/companion":
+            self._send(200, "text/html; charset=utf-8", _COMPANION_HTML)
+        elif self.path == "/assets/companion.js":
+            self._send(200, "text/javascript; charset=utf-8", _COMPANION_JS)
+        elif self.path == "/assets/face.css":
+            self._send(200, "text/css; charset=utf-8", _web_asset("face.css").encode("utf-8"))
         elif self.path == _EXPRESSION_PATH:
             self._json(200, self.server.expression.to_dict())
         elif self.path in (_STYLE_PATH, _PROFILE_EXPORT):
@@ -253,16 +262,16 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         if not self._valid_authority():
             self.send_error(400)
             return
-        if self.path not in (_EXPRESSION_PATH, _STYLE_PATH, _PROFILE_IMPORT):
+        if self.path not in {_EXPRESSION_PATH, *_STYLE_POSTS}:
             self.send_error(404)
             return
-        limit = (MAX_PROFILE_BYTES if self.path == _PROFILE_IMPORT else
-                 _MAX_STYLE_BYTES if self.path == _STYLE_PATH else MAX_EXPRESSION_BYTES)
+        limit = (MAX_PROFILE_BYTES if self.path in (_PROFILE_IMPORT, _PROFILE_PREVIEW) else
+                 _MAX_STYLE_BYTES if self.path in _STYLE_POSTS else MAX_EXPRESSION_BYTES)
         origins = self.headers.get_all("Origin")
         lengths = self.headers.get_all("Content-Length", [])
         if (
             (origins is not None and origins != [self.server.url])
-            or (self.path == _PROFILE_IMPORT and origins != [self.server.url])
+            or (self.path in {_PROFILE_IMPORT, _PROFILE_PREVIEW, *_NAMED_PATHS} and origins != [self.server.url])
             or len(self.headers.get_all("Content-Type", [])) != 1
             or self.headers.get_all("Transfer-Encoding") is not None
             or self.headers.get_content_type() != "application/json"
@@ -288,13 +297,24 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             body = self.rfile.read(size)
             if len(body) != size:
                 raise ValueError("incomplete request")
-            if self.path in (_STYLE_PATH, _PROFILE_IMPORT):
+            if self.path == _PROFILE_PREVIEW:
+                preview = AvatarStudioState.parse(body)
+                self._json(200, preview.preview(self.server.packs))
+                return
+            if self.path in _STYLE_POSTS:
                 with self.server.style_lock:
                     self.server.refresh_studio()
                     if self.path == _PROFILE_IMPORT:
                         studio = AvatarStudioState.parse(body)
                         warnings = studio.reconcile(self.server.packs)
                         studio.remember()
+                    elif self.path in _NAMED_PATHS:
+                        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+                        if type(data) is not dict or data.keys() != {"name", "pack_id"}:
+                            raise FaceStyleError("invalid named profile request")
+                        studio = AvatarStudioState.parse(json.dumps(self.server.studio.to_dict()).encode("ascii"))
+                        studio.named_action(_NAMED_PATHS[self.path], data["name"], data["pack_id"])
+                        warnings = []
                     else:
                         studio = self.server.updated_studio(body)
                         warnings = []
@@ -332,6 +352,7 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             "performance_profiles": PERFORMANCE_PROFILES,
             "packs": [pack.to_dict() for pack in packs],
             "packs_diagnostics": diagnostics,
+            "named_profiles": sorted(self.server.studio.named_profiles.get(self.server.studio.active_profile_key, {})),
         }
 
     def _serve_pack(self, path: str) -> None:
@@ -392,9 +413,11 @@ class FaceSimulatorServer(ThreadingHTTPServer):
         if type(data) is not dict:
             raise FaceStyleError("invalid style fields")
         current = self.style
-        studio = AvatarStudioState(current, dict(self.studio.overrides))
+        studio = AvatarStudioState(current, dict(self.studio.overrides), self.studio.named_profiles)
         if data == {"reset_pack_style": True} and type(data["reset_pack_style"]) is bool:
             studio.style = neutral_pack_style(current, current.pack_id if current.render_mode == "pack" else None)
+        elif data.keys() == FaceStyleConfig.__dataclass_fields__.keys():
+            studio.style = FaceStyleConfig.from_dict(data)
         else:
             # Validate the original request before considering stored defaults.
             candidate = _parse_style(body, current)
@@ -512,3 +535,24 @@ def render_face_page(
 
 
 _HTML = render_face_page()
+
+
+_COMPANION_HTML = b"""<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Companion Dock | IA Personal</title>
+<link rel="stylesheet" href="/assets/face.css">
+<script defer src="/assets/companion.js"></script></head>
+<body class="companion-dock">
+<main class="dock-frame">
+<canvas width="240" height="240" aria-label="Avatar"></canvas>
+<div class="dock-overlay">
+<button type="button" id="dock-toggle" aria-pressed="false">Estado</button>
+<div id="dock-details" hidden>
+<output id="dock-state" role="status"></output>
+<output id="fps-monitor" hidden></output>
+</div>
+</div>
+</main>
+</body></html>"""
+_COMPANION_JS = render_face_script(start=False).encode("utf-8")

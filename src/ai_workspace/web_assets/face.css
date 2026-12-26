@@ -49,3 +49,18 @@ select { color: inherit; background: #1a272d; border: 1px solid #43606b;
 #fps-monitor { margin: 6px 0; font-size: .8rem; color: #b9ccd3; font-variant-numeric: tabular-nums; }
 #fps-monitor:not([hidden]) { display: block; }
 #avatar-profile-status:empty { display: none; }
+
+.studio-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.studio-toolbar button:disabled { opacity: .5; cursor: default; }
+.studio-profiles, .import-review { border: 1px solid #43606b; border-radius: 8px; padding: 10px; margin: 12px 0; }
+.studio-profiles summary { cursor: pointer; font-weight: 600; }
+.studio-profiles label { display: grid; grid-template-columns: 5em minmax(0,1fr); align-items: center; gap: 6px; margin-top: 10px; }
+.studio-profiles input { min-width: 0; color: inherit; background: #1a272d; border: 1px solid #43606b; border-radius: 5px; padding: 5px; font: inherit; }
+.import-review p { margin: 6px 0; overflow-wrap: anywhere; font-size: .9rem; }
+#import-warnings { color: #ffb295; }
+.companion-dock { background: #101619; }
+.dock-frame { box-sizing: border-box; width: 100vw; height: 100dvh; max-width: none; padding: 0; display: grid; place-items: center; position: relative; }
+.dock-frame canvas { width: min(100vw, 100dvh); height: min(100vw, 100dvh); }
+.dock-overlay { position: absolute; bottom: 6px; right: 6px; text-align: right; }
+.dock-overlay button, #dock-details { background: #101619ee; color: #e6fbff; padding: 4px 8px; font-size: .8rem; border-radius: 5px; }
+#dock-details:not([hidden]) { display: grid; gap: 3px; margin-top: 4px; }

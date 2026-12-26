@@ -570,6 +570,50 @@ assert($("fps-monitor").textContent.includes("15/15 FPS"));
                                          headers | {"Origin": "null"})[0])
         self.assertEqual(before, self.request("GET", "/api/style/profile/export")[2])
 
+    def test_named_crud_and_preview_dry_run(self):
+        install_pack(self.packs_dir)
+        self.post_style({"render_mode": "pack", "pack_id": "robot", "glow": 0.7})
+        headers = {"Content-Type": "application/json", "Origin": self.server.url}
+        base = "/api/style/profile/"
+        def post(action, payload, origin=headers):
+            return self.request("POST", base + action, json.dumps(payload), origin)
+
+        name = {"pack_id": "robot", "name": "Mi perfil"}
+        self.assertEqual(200, post("save", name)[0])
+        self.post_style({"glow": 0.1})
+        self.assertEqual(0.7, json.loads(post("apply", name)[2])["style"]["glow"])
+        self.assertEqual(400, post("delete", name, headers | {"Origin": "null"})[0])
+        self.assertEqual(400, post("apply", name | {"pack_id": "other"})[0])
+        before = self.server.store.path.read_bytes()
+        active = self.server.style
+        profile = json.loads(before)
+        profile["named_profiles"]["missing"] = {"Otro": {"glow": 0.2}}
+        status, _, result = post("preview", profile)
+        self.assertEqual(200, status)
+        self.assertEqual(["robot"], json.loads(result)["present_packs"])
+        self.assertEqual(["missing"], json.loads(result)["missing_packs"])
+        self.assertEqual(2, json.loads(result)["named_profiles"])
+        self.assertEqual(before, self.server.store.path.read_bytes())
+        self.assertEqual(active, self.server.style)
+        self.assertEqual(400, post("preview", profile, headers | {"Origin": "null"})[0])
+        self.assertEqual(400, post("preview", profile | {"named_profiles": {"../bad": {}}})[0])
+        self.assertEqual(200, post("delete", name)[0])
+        self.assertEqual([], json.loads(self.request("GET", STYLE_PATH)[2])["named_profiles"])
+
+    def test_companion_read_only_route(self):
+        status, headers, html = self.request("GET", "/companion", all_headers=True)
+        self.assertEqual(200, status)
+        self.assertEqual("no-store", headers["Cache-Control"])
+        self.assertEqual("nosniff", headers["X-Content-Type-Options"])
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertIn(b'<canvas width="240" height="240"', html)
+        self.assertNotIn(b'id="style-title"', html)
+        script = self.request("GET", "/assets/companion.js")[2]
+        self.assertNotIn(b"innerHTML", script)
+        self.assertIn(b"dockPollExpression", script)
+        self.assertIn(b"dockPollStyle", script)
+        self.assertEqual(400, self.request("GET", "/companion", headers={"Host": "bad"})[0])
+
     def test_style_api_validates_presets_and_partial_changes_independently(self) -> None:
         expression = self.request("GET", EXPRESSION_PATH)[2]
         status, _, body = self.request("GET", STYLE_PATH)
@@ -579,6 +623,7 @@ assert($("fps-monitor").textContent.includes("15/15 FPS"));
             "presets": list(FACE_STYLE_PRESETS), "shapes": list(EYE_SHAPES), "packs": [],
             "eyewear_styles": list(EYEWEAR_STYLES), "headwear_styles": list(HEADWEAR_STYLES),
             "performance_profiles": ["desktop", "embedded", "lite"],
+            "named_profiles": [],
             "packs_diagnostics": {"directory_status": "ready", "valid_count": 0,
                                   "invalid_count": 0, "codes": []},
         }, json.loads(body))

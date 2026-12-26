@@ -198,3 +198,42 @@ performance profile and current recolor LRU occupancy (maximum 24).
 Metrics update at most twice per second, are suspended for hidden tabs and
 do not run when disabled. They are browser measurements, not a hardware
 benchmark or certification for ESP32-S3.
+
+## Avatar Studio avanzado (D4.2)
+
+The optional `named_profiles` map extends schema 1.0 without changing legacy
+packs or D4.1 imports. Keys are pack IDs (or `__procedural__` for eyes), then
+profile names, then validated style overrides. Names contain 1–40 letters,
+digits, spaces, underscores or hyphens, without leading/trailing spaces.
+There are at most 20 names per pack; the complete JSON is limited to 128 KiB.
+The FPS monitor remains a global preference rather than part of a named style.
+
+Expand **Perfiles guardados** to save/update the current style, apply or delete
+a named profile. The same-origin POST endpoints
+`/api/style/profile/save`, `/api/style/profile/apply` and
+`/api/style/profile/delete` take `{"pack_id":"robot","name":"Mi perfil"}`.
+The pack must still be active; use `__procedural__` in eyes mode.
+Applying changes the active style and its remembered override; deleting does
+not change the current style.
+
+Import now starts with `POST /api/style/profile/preview`, using the same
+validated JSON and 128 KiB limit as import. It returns the effective render
+mode, active pack, counts of pack overrides and named profiles, present/missing
+pack IDs and warnings (missing IDs). It never writes or changes active state.
+Confirm to send the same file to the existing import endpoint, or cancel.
+Missing packs are retained. Import revalidates the file and availability.
+
+**Deshacer / Rehacer** stores up to 30 confirmed style snapshots in memory,
+including pack and preset selections. Slider drags create only one snapshot
+on commit; unchanged styles are not duplicated. Ctrl+Z and Ctrl+Y (or
+Ctrl+Shift+Z) work while Avatar Studio is visible, outside editing controls.
+Undo/redo persists the restored style via the existing style endpoint. It
+does not undo named-profile CRUD or replace the entire imported library.
+History is local to the current page and disappears on reload.
+
+**Abrir Companion Dock** opens `/companion` in a separate window on either
+server. The read-only dock uses the shared canvas renderer, local expression
+polling (150 ms) and style polling (750 ms), suspended while hidden. The
+discrete Estado toggle reveals the operational state and FPS monitor, if
+enabled. Browser window size/position is subject to popup settings. Both
+routes retain loopback-only access, CSP and no-store responses.

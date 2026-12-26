@@ -629,17 +629,31 @@ def neutral_pack_style(style: FaceStyleConfig, pack_id: str | None) -> FaceStyle
     )
 
 
+MAX_NAMED_PROFILES = 20
+PROCEDURAL_PROFILE_KEY = "__procedural__"
+NAMED_OVERRIDE_FIELDS = PACK_OVERRIDE_FIELDS | {"preset"}
+
+
+def _profile_name(name: object) -> str:
+    if (type(name) is not str or not 1 <= len(name) <= 40 or name != name.strip()
+            or not all(char.isalnum() or char in " _-" for char in name)):
+        raise FaceStyleError("invalid profile name")
+    return name
+
+
 class AvatarStudioState:
     """Bounded, portable style state; no paths or arbitrary metadata in the schema."""
 
-    def __init__(self, style: FaceStyleConfig, overrides: dict | None = None) -> None:
+    def __init__(self, style: FaceStyleConfig, overrides: dict | None = None,
+                 named_profiles: dict | None = None) -> None:
         self.style = style
         self.overrides = overrides or {}
+        self.named_profiles = named_profiles or {}
 
     def to_dict(self) -> dict[str, object]:
         return {
             "schema_version": "1.0", "active_style": self.style.to_dict(),
-            "pack_overrides": self.overrides,
+            "pack_overrides": self.overrides, "named_profiles": self.named_profiles,
         }
 
     @classmethod
@@ -647,7 +661,7 @@ class AvatarStudioState:
         if not 0 < len(body) <= MAX_PROFILE_BYTES:
             raise FaceStyleError("invalid profile size")
         data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_pack_fields)
-        if (type(data) is not dict or set(data) != {
+        if (type(data) is not dict or set(data) - {"named_profiles"} != {
             "schema_version", "active_style", "pack_overrides"
         } or data["schema_version"] != "1.0"):
             raise FaceStyleError("invalid profile schema")
@@ -664,12 +678,81 @@ class AvatarStudioState:
                 raise FaceStyleError("invalid pack overrides")
             normalized = FaceStyleConfig.from_dict(values).to_dict()
             overrides[pack_id] = {key: normalized[key] for key in values}
-        return cls(style, overrides)
+        named = data.get("named_profiles", {})
+        if type(named) is not dict:
+            raise FaceStyleError("invalid named profiles")
+        validated = {}
+        for pack_id, profiles in named.items():
+            if ((pack_id != PROCEDURAL_PROFILE_KEY and not _valid_pack_id(pack_id))
+                    or type(profiles) is not dict or len(profiles) > MAX_NAMED_PROFILES):
+                raise FaceStyleError("invalid named profiles")
+            validated[pack_id] = {}
+            for name, values in profiles.items():
+                _profile_name(name)
+                if type(values) is not dict or values.keys() - NAMED_OVERRIDE_FIELDS:
+                    raise FaceStyleError("invalid named profile fields")
+                normalized = FaceStyleConfig.from_dict(values).to_dict()
+                validated[pack_id][name] = {key: normalized[key] for key in values}
+        return cls(style, overrides, validated)
 
-    def reconcile(self, packs: CharacterPackRegistry) -> list[str]:
-        referenced = set(self.overrides)
+    @property
+    def active_profile_key(self) -> str:
+        return self.style.pack_id if self.style.render_mode == "pack" and self.style.pack_id else PROCEDURAL_PROFILE_KEY
+
+    def named_action(self, action: str, name: object, pack_id: object) -> None:
+        name = _profile_name(name)
+        key = self.active_profile_key
+        if pack_id != key:
+            raise FaceStyleError("active pack changed")
+        profiles = self.named_profiles.setdefault(key, {})
+        if action == "save":
+            if name not in profiles and len(profiles) >= MAX_NAMED_PROFILES:
+                raise FaceStyleError("too many profiles")
+            values = self.style.to_dict()
+            profiles[name] = {field: values[field] for field in sorted(NAMED_OVERRIDE_FIELDS)}
+        elif name not in profiles:
+            raise FaceStyleError("unknown profile")
+        elif action == "apply":
+            baseline = neutral_pack_style(self.style, self.style.pack_id) if key != PROCEDURAL_PROFILE_KEY else replace(
+                FaceStyleConfig(), show_fps=self.style.show_fps)
+            self.style = replace(baseline, **profiles[name])
+            self.remember()
+        elif action == "delete":
+            del profiles[name]
+            if not profiles:
+                del self.named_profiles[key]
+        else:
+            raise FaceStyleError("invalid profile action")
+
+    def referenced_packs(self) -> set[str]:
+        referenced = set(self.overrides) | (set(self.named_profiles) - {PROCEDURAL_PROFILE_KEY})
         if self.style.pack_id is not None:
             referenced.add(self.style.pack_id)
+        return referenced
+
+    def preview(self, packs: CharacterPackRegistry) -> dict[str, object]:
+        referenced = self.referenced_packs()
+        missing = self.reconcile(packs)
+        summary = {
+            "render_mode": self.style.render_mode,
+            "pack_id": self.style.pack_id if self.style.render_mode == "pack" else None,
+            "pack_overrides": len(self.overrides),
+            "named_profiles": sum(map(len, self.named_profiles.values())),
+            "present_packs": sorted(referenced - set(missing)),
+            "missing_packs": missing,
+            "warnings": missing,
+        }
+        self.remember()
+        self.serialized()
+        return summary
+
+    def serialized(self) -> bytes:
+        body = json.dumps(self.to_dict(), ensure_ascii=True, sort_keys=True).encode("ascii")
+        self.parse(body)
+        return body
+
+    def reconcile(self, packs: CharacterPackRegistry) -> list[str]:
+        referenced = self.referenced_packs()
         installed, _ = packs.studio_snapshot() if referenced else ([], {})
         missing = referenced - {pack.pack_id for pack in installed}
         if self.style.pack_id in missing:
@@ -708,8 +791,7 @@ class AvatarStudioStore:
             return AvatarStudioState(fallback)
 
     def save(self, state: AvatarStudioState) -> None:
-        body = json.dumps(state.to_dict(), ensure_ascii=True, sort_keys=True).encode("ascii")
-        AvatarStudioState.parse(body)
+        body = state.serialized()
         self._check_path()
         self.directory.mkdir(parents=True, exist_ok=True)
         self._check_path()
