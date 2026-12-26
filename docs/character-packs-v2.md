@@ -2,7 +2,15 @@
 
 Character Packs are local, offline artwork. Put a folder with a lowercase
 slug and a UTF-8 `pack.json` in `.ai-workspace/face/packs/` (or the local
-directory selected by `--packs-dir`). The original v1.0 flat sprite and
+directory selected by `--packs-dir`). In a source checkout (including an
+editable install), the default is relative to the IA Personal project root,
+not the directory from which you launch the CLI. For a standalone wheel
+installation without a checkout, it is relative to the current directory.
+An explicit `--packs-dir` always uses the supplied directory (relative to
+the launch directory if not absolute); a missing or invalid directory does
+not silently fall back to another location. All three commands use the same
+registry: `face-packs validate`, `face-simulate` and `chat-ui`.
+The original v1.0 flat sprite and
 speaking-sprite schema remains supported. Select the pack and performance
 profile in Apariencia in chat-ui or the style panel in face-simulate.
 

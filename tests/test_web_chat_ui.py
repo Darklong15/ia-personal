@@ -21,7 +21,8 @@ from time import monotonic
 import unittest
 from unittest.mock import Mock, patch
 
-from ai_workspace import FaceSimulatorConfig, FaceSimulatorError, WebChatServer, WebChatSession
+from ai_workspace import FaceSimulatorConfig, FaceSimulatorError, FaceSimulatorServer, WebChatServer, WebChatSession
+from ai_workspace import face_style
 from ai_workspace import chatgpt_execution, cli, gemini_cli_execution
 from ai_workspace.chatgpt_execution import ChatGptHttpResponse
 from ai_workspace.conversation_bridge import (
@@ -1756,6 +1757,233 @@ class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
         self.assertEqual(error["code"], "gemini_execution_failed")
         self.assertIn("autenticación", error["error"])
         self.assertNotIn("fixture auth detail", error["error"])
+
+
+class DefaultCharacterPackHttpTests(_HttpClient, unittest.TestCase):
+    def test_complete_v2_packs_from_project_root_with_foreign_cwd(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        project = self.root / "checkout"
+        module = project / "src" / "ai_workspace" / "face_style.py"
+        module.parent.mkdir(parents=True)
+        (project / "pyproject.toml").write_text("[project]\nname = 'test'\n", encoding="utf-8")
+        packs_dir = project / ".ai-workspace" / "face" / "packs"
+        names = ("anime_violet_v2", "chibi_spark_v2", "cosmic_star_v2",
+                 "cyber_hud_v2", "shonen_v2_demo")
+        layers = {name: name + ".svg" for name in (
+            "sclera", "iris_left", "iris_right", "highlights", "eyelids", "brows",
+            "mouth", "speaking_mouth", "status_indicator", "effects", "lite_sprite",
+        )}
+        overrides = {"happy": {"layers": {"mouth": "happy-mouth.svg"},
+                               "lite_sprite": "happy-lite.svg"}}
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"><circle r="2"/></svg>'
+        for name in names:
+            directory = packs_dir / name
+            directory.mkdir(parents=True)
+            for filename in (*layers.values(), "happy-mouth.svg", "happy-lite.svg"):
+                (directory / filename).write_text(svg, encoding="utf-8")
+            (directory / "pack.json").write_text(json.dumps({
+                "name": name, "schema_version": "2.0", "layers": layers,
+                "emotion_overrides": overrides,
+            }), encoding="utf-8")
+        # Simulate an editable source install launched from another directory.
+        # The project root is derived from the module, not from this process cwd.
+        foreign = self.root / "launch"
+        foreign.mkdir()
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(foreign)
+        self.enterContext(patch.object(face_style, "__file__", str(module)))
+
+        def run_cli(args, expected_code=0):
+            with redirect_stdout(StringIO()) as stream:
+                self.assertEqual(expected_code, cli.main(args))
+            raw = stream.getvalue()
+            self.assertNotIn(json.dumps(str(self.root))[1:-1], raw)
+            return json.loads(raw)
+
+        report = run_cli(["face-packs", "validate"])
+        self.assertTrue(report["valid"])
+        self.assertEqual(list(names), [pack["pack_id"] for pack in report["packs"]])
+        self.assertEqual([], report["issues"])
+        self.assertEqual([], report["warnings"])
+        self.assertEqual(5, run_cli(["face-simulate", "--dry-run"])["packs_count"])
+        self.assertEqual(5, run_cli(["chat-ui", "--dry-run", "--voice", "off"])["web"]["packs_count"])
+
+        # An explicit relative path is still relative to the launch directory,
+        # including an explicit spelling identical to the default. No fallback.
+        missing = run_cli(["face-packs", "validate", "--packs-dir",
+                           ".ai-workspace/face/packs"], expected_code=2)
+        self.assertFalse(missing["valid"])
+        self.assertEqual("packs_directory_missing", missing["issues"][0]["code"])
+        self.assertEqual(0, run_cli(["face-simulate", "--dry-run",
+                                    "--packs-dir", "missing"])["packs_count"])
+        self.assertEqual(0, run_cli(["chat-ui", "--dry-run", "--voice", "off",
+                                    "--packs-dir", "missing"])["web"]["packs_count"])
+        registry = face_style.CharacterPackRegistry("relative-packs")
+        os.chdir(project)
+        self.assertEqual(foreign / "relative-packs", registry.packs_dir)
+        os.chdir(foreign)
+
+        for command in ("face-simulate", "chat-ui"):
+            with self.subTest(command=command):
+                args = cli.build_parser().parse_args([command, "--port", "0"])
+                config = FaceSimulatorConfig(port=0, packs_dir=args.packs_dir)
+                if command == "chat-ui":
+                    bridge = LiveConversationBridge(FakeChat(), workspace_root=self.root,
+                                                    voice_mode="off")
+                    session = WebChatSession(bridge, model="local-test",
+                                             expression=config.expression,
+                                             workspace_manager=WorkspaceManager(self.root))
+                    server = WebChatServer(config, session)
+                else:
+                    server = FaceSimulatorServer(config)
+                with server:
+                    self.server = server
+                    worker = Thread(target=server.serve_forever,
+                                    kwargs={"poll_interval": .02}, daemon=True)
+                    worker.start()
+                    try:
+                        status, headers, html = self.request("GET", "/")
+                        self.assertEqual(200, status)
+                        self.assertIn("img-src 'self'", headers["Content-Security-Policy"])
+                        self.assertIn(b'id="pack_id"', html)
+                        self.assertIn(b'id="refresh-style"', html)
+                        initial_style = self.api("GET", "/api/style")
+                        self.assertEqual(list(names), [
+                            pack["pack_id"] for pack in initial_style["packs"]
+                        ])
+                        for name in names:
+                            status, _, body = self.request("POST", "/api/style", {
+                                "render_mode": "pack", "pack_id": name,
+                            }, headers={"Origin": server.url})
+                            self.assertEqual(200, status)
+                            selected = json.loads(body)
+                            self.assertEqual("pack", selected["style"]["render_mode"])
+                            self.assertEqual(name, selected["style"]["pack_id"])
+                            pack = next(p for p in selected["packs"] if p["pack_id"] == name)
+                            manifest = self.api("GET", "/api/packs/" + name)
+                            self.assertEqual(pack["layers"], manifest["layers"])
+                            self.assertEqual(pack["emotion_overrides"], manifest["emotion_overrides"])
+                            self.assertEqual(set(layers), set(manifest["layers"]))
+                            self.assertEqual({"mouth", "lite_sprite"},
+                                             set(manifest["emotion_overrides"]["happy"]))
+                            urls = (*manifest["layers"].values(),
+                                    *manifest["emotion_overrides"]["happy"].values())
+                            for url in urls:
+                                code, headers, body = self.request("GET", url)
+                                self.assertEqual(200, code)
+                                self.assertEqual("image/svg+xml", headers["Content-Type"])
+                                self.assertEqual("no-store", headers["Cache-Control"])
+                                self.assertEqual("nosniff", headers["X-Content-Type-Options"])
+                                self.assertEqual("same-origin", headers["Cross-Origin-Resource-Policy"])
+                                self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+                                self.assertEqual(svg.encode(), body)
+                        self.assertEqual(400, self.request("POST", "/api/style",
+                            {"render_mode": "eyes"}, headers={"Origin": "http://external.invalid"})[0])
+                        self.assertEqual(names[-1], self.api("GET", "/api/style")["style"]["pack_id"])
+                        if shutil.which("node"):
+                            if command == "chat-ui":
+                                script = self.request("GET", "/assets/canvas.js")[2].decode("utf-8")
+                            else:
+                                script = re.search(rb"<script>(.*?)</script>", html, re.S)[1].decode("utf-8")
+                            self.assert_pack_selector_and_render(script, initial_style, selected, manifest)
+                    finally:
+                        server.shutdown()
+                        worker.join(2)
+
+
+    def assert_pack_selector_and_render(self, script, initial_style, selected, manifest):
+        # Execute the actual shared script with the JSON returned by this server.
+        # DOM and images are controlled test doubles; HTTP/MIME was tested above.
+        payload = json.dumps({"initial": initial_style, "selected": selected, "manifest": manifest})
+        harness = "const fixtures = " + payload + ";\n" + r"""
+const assert = require("node:assert/strict");
+const nodes = new Map(), drawn = [];
+let selectedOnServer = false;
+function node() {
+  return {value: "", textContent: "", checked: false, disabled: false, hidden: false,
+    options: [{}, {}], selectedIndex: 0, append() {}, setAttribute() {},
+    replaceChildren(...items) { this.options = items; }};
+}
+function context() {
+  return new Proxy({canvas: {}, drawImage(image) { if (image.src) drawn.push(image.src); }},
+    {get(target, key) { return key in target ? target[key] : () => {}; }});
+}
+const canvasMock = {getContext: context, addEventListener() {},
+  getBoundingClientRect: () => ({left:0, top:0, width:240, height:240})};
+globalThis.document = {
+  visibilityState: "visible", querySelector: () => canvasMock,
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, node());
+    return nodes.get(id);
+  },
+  createElement(kind) { return kind === "canvas" ? {getContext: context} : node(); },
+  addEventListener() {}
+};
+globalThis.matchMedia = () => ({matches: false, addEventListener() {}});
+globalThis.requestAnimationFrame = () => 1;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.setTimeout = () => 1;
+globalThis.Image = class {
+  set src(value) { this.url = value; this.complete = true; this.naturalWidth = this.naturalHeight = 240; }
+  get src() { return this.url; }
+};
+globalThis.fetch = async (route, options) => {
+  if (route === "/api/style") {
+    if (options.method === "POST") {
+      assert.deepEqual(JSON.parse(options.body), {
+        render_mode:"pack", pack_id: fixtures.selected.style.pack_id
+      });
+      selectedOnServer = true;
+    }
+    return {ok:true, json:async () => selectedOnServer ? fixtures.selected : fixtures.initial};
+  }
+  if (route === "/api/packs/" + fixtures.selected.style.pack_id)
+    return {ok:true, json:async () => fixtures.manifest};
+  if (route === "/api/expression") return {ok:true, json:async () => initial};
+  throw new Error("Unexpected route " + route);
+};
+""" + script + r"""
+(async () => {
+  await styleWrites;
+  assert.equal($("pack_id").disabled, false);
+  assert.equal($("pack-note").hidden, true);
+  assert.deepEqual($("pack_id").options.slice(1).map(o => o.value),
+    fixtures.initial.packs.map(p => p.pack_id));
+  $("pack_id").onchange({target:{value:fixtures.selected.style.pack_id}});
+  await styleWrites;
+  await new Promise(setImmediate);
+  assert.equal(style.render_mode, "pack");
+  assert.equal($("pack_id").value, fixtures.selected.style.pack_id);
+  assert.equal(packManifest.render_mode, "layered");
+  $("refresh-style").onclick();
+  await styleWrites;
+  await new Promise(setImmediate);
+  assert.equal($("pack_id").disabled, false);
+  assert.equal($("pack_id").value, fixtures.selected.style.pack_id);
+  apply(initial);
+  currentVariants = {neutral:1};
+  assert(drawPack(100, 1, [0,0], 16, 0));
+  for (const name of ["sclera","iris_left","iris_right","highlights","eyelids","brows",
+      "mouth","status_indicator","effects"]) assert(drawn.includes(packManifest.layers[name]), name);
+  drawn.length = 0;
+  contract = {...contract, speaking:true};
+  assert(drawPack(120, 1, [0,0], 16, 0));
+  assert(drawn.includes(packManifest.layers.speaking_mouth));
+  style.performance_profile = "lite";
+  currentVariants = {happy:1};
+  contract = {...contract, speaking:false};
+  drawPack(200, 1, [0,0], 16, 0);
+  drawn.length = 0;
+  assert(drawPack(400, 1, [0,0], 16, 0));
+  assert(drawn.includes(packManifest.emotion_overrides.happy.lite_sprite));
+  assert(drawn.includes(packManifest.emotion_overrides.happy.mouth));
+  assert(drawn.includes(packManifest.layers.status_indicator));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        checked = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                 capture_output=True, timeout=10)
+        self.assertEqual(0, checked.returncode, checked.stderr.decode("utf-8", errors="replace"))
 
 
 class WebChatConfigTests(unittest.TestCase):
