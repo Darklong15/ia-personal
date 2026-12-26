@@ -15,7 +15,7 @@
 <section><h2>Expression JSON v1.0</h2><pre id="contract"></pre>
 <p>PAD objetivo (P / A / D): <output id="pad-vector"></output></p></section>
 <section aria-labelledby="style-title">
-<h2 id="style-title">Estilo y Character Pack</h2>
+<h2 id="style-title">Avatar Studio</h2>
 <div class="buttons" id="presets" role="group" aria-label="Presets"></div>
 <div class="style-grid">
 <label class="wide">Rendimiento <select id="performance_profile" aria-describedby="profile-note">
@@ -28,6 +28,7 @@
 <option value="eyes">Ojos</option><option value="pack">Character Pack</option>
 </select></label>
 <label>Forma <select id="shape"></select></label>
+<label class="wide pack-tint-toggle"><input id="pack_tint_enabled" type="checkbox"><span>Aplicar colores personalizados al pack</span></label>
 <label>Ojo izquierdo <input id="left_color" type="color"></label>
 <label>Ojo derecho <input id="right_color" type="color"></label>
 <label>Alerta <input id="alert_color" type="color"></label>
@@ -39,9 +40,13 @@
 <label>Boca <input id="show_mouth" type="checkbox"></label>
 <label class="wide">Character Pack <select id="pack_id"></select></label>
 </div>
+<div id="pack-gallery" class="pack-gallery" role="group" aria-label="Galería de Character Packs"></div>
+<p id="packs-diagnostics" class="studio-note" role="status" hidden></p>
+<p id="pack-render-status" class="studio-note" role="status" hidden></p>
 <div id="style-sliders"></div>
 <p id="pack-note" hidden></p>
-<div class="actions"><button id="refresh-style">Actualizar packs</button>
+<div class="actions"><button id="reset-pack-style" type="button">Restaurar valores del pack</button>
+<button id="refresh-style" type="button">Actualizar packs</button>
 <span id="style-status" role="status"></span></div>
 </section>
 </aside>

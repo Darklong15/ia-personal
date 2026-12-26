@@ -40,6 +40,7 @@ const ctx = canvas.getContext("2d");
 let style = __DEFAULT_STYLE__;
 let availablePacks = [];
 let packManifest, packGeneration = 0;
+let packGalleryKey = "", packCards = new Map();
 const mix = (a, b, t) => a + (b - a) * t;
 const ease = value => {
   const t = Math.max(0, Math.min(1, value));
@@ -117,7 +118,7 @@ function visual(data) {
     eyes,
     pad,
     emotions: emotionNames.map(name => name === emotion ? data.intensity : 0),
-    variants: emotionNames.map(name => Number(name === emotion)),
+    variants: emotionNames.map(name => name === emotion ? data.intensity : 0),
     weights: states.map(state => Number(state === data.operational_state)),
     rhythm: Number(data.speaking || data.operational_state === "speaking")
   };
@@ -257,7 +258,7 @@ const styleLabels = {
 const styleFields = [
   "shape", "eyewear", "headwear", "left_color", "right_color", "alert_color",
   "background_color", "accessory_color", "show_blush", "show_mouth", "performance_profile",
-  ...Object.keys(styleSliders)
+  "pack_tint_enabled", ...Object.keys(styleSliders)
 ];
 let styleWrites = Promise.resolve();
 
@@ -277,9 +278,72 @@ for (const [field, [min, max]] of Object.entries(styleSliders)) {
   const input = document.createElement("input");
   Object.assign(input, {id: field, type: "range", min, max, step: .01});
   output.setAttribute("for", field);
-  input.oninput = () => { output.value = input.value; };
+  input.oninput = () => {
+    output.value = input.value;
+    style = {...style, [field]: Number(input.value)};
+  };
   label.append(output, input);
   $("style-sliders").append(label);
+}
+
+// Use only URLs in the server's validated manifest and the matching pack namespace.
+function renderGallery(packs) {
+  const key = JSON.stringify(packs);
+  if (key !== packGalleryKey) {
+    packGalleryKey = key;
+    packCards = new Map();
+    $("pack-gallery").replaceChildren(...packs.map(pack => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "pack-card";
+      const preview = document.createElement("span");
+      preview.className = "pack-preview";
+      const layers = pack.layers || {};
+      const urls = pack.render_mode === "layered"
+        ? ["base", "sclera", "iris", "iris_left", "iris_right", "eyelids",
+          "eyelid_upper", "eyelid_lower", "brows", "highlights"].map(name => layers[name])
+        : [pack.sprites?.neutral];
+      const prefix = "/api/packs/" + encodeURIComponent(pack.pack_id) + "/sprites/";
+      for (const url of urls) {
+        if (!safePackUrl(url, prefix)) continue;
+        const image = document.createElement("img");
+        image.alt = "";
+        image.loading = "lazy";
+        image.onerror = () => { image.hidden = true; };
+        image.src = url;
+        preview.append(image);
+      }
+      const title = document.createElement("span");
+      title.textContent = pack.name;
+      const version = document.createElement("small");
+      version.textContent = pack.render_mode === "layered" ? "v2 capas" : "v1 sprite";
+      button.append(preview, title, version);
+      button.onclick = () => updateStyle({render_mode: "pack", pack_id: pack.pack_id});
+      packCards.set(pack.pack_id, button);
+      return button;
+    }));
+  }
+  for (const [id, button] of packCards) {
+    button.setAttribute("aria-pressed", String(style.render_mode === "pack" && style.pack_id === id));
+  }
+}
+
+function packNotice(message = "") {
+  const element = $("pack-render-status");
+  if (element.textContent !== message) element.textContent = message;
+  element.hidden = !message;
+}
+
+function showPackDiagnostics(diagnostics) {
+  const element = $("packs-diagnostics");
+  const messages = [];
+  if (diagnostics?.directory_status === "packs_directory_missing") messages.push("Carpeta de packs no encontrada.");
+  if (diagnostics?.directory_status === "packs_directory_unreadable") messages.push("Carpeta de packs no accesible.");
+  if (diagnostics?.invalid_count) messages.push(
+    diagnostics.invalid_count + " pack(s) inválido(s). " + diagnostics.valid_count + " válido(s)."
+    + " (" + (diagnostics.codes || []).join(", ") + ")");
+  element.textContent = messages.join(" ");
+  element.hidden = !messages.length;
 }
 
 function applyStyle(data, refreshPack) {
@@ -298,6 +362,8 @@ function applyStyle(data, refreshPack) {
   };
   $("profile-note").textContent = descriptions[profile()];
   availablePacks = data.packs;
+  renderGallery(availablePacks);
+  showPackDiagnostics(data.packs_diagnostics);
   $("presets").replaceChildren(...data.presets.map(preset => {
     const button = document.createElement("button");
     button.textContent = preset;
@@ -333,8 +399,12 @@ function applyStyle(data, refreshPack) {
   const id = style.render_mode === "pack" ? style.pack_id : null;
   if (id !== previousId || refreshPack) {
     packManifest = null;
+    packNotice();
     const generation = ++packGeneration;
-    if (id) loadPack(id, generation);
+    if (id) {
+      packNotice("Cargando pack; vista procedural temporal.");
+      loadPack(id, generation);
+    }
   }
 }
 
@@ -362,6 +432,9 @@ function updateStyle(change) {
 
 for (const field of styleFields) {
   $(field).disabled = true;
+  if (field.endsWith("_color")) {
+    $(field).oninput = ({target: input}) => { style = {...style, [field]: input.value}; };
+  }
   $(field).onchange = ({target: input}) => {
     let value = input.value;
     if (input.type === "checkbox") value = input.checked;
@@ -375,6 +448,11 @@ $("render_mode").onchange = event => updateStyle(event.target.value === "pack" ?
   render_mode: "pack", pack_id: $("pack_id").value || availablePacks[0].pack_id
 } : {render_mode: "eyes"});
 $("refresh-style").onclick = () => updateStyle();
+$("reset-pack-style").onclick = () => updateStyle({
+  eye_scale: 1, eye_spacing: 1, glow: 0, pack_tint_enabled: false,
+  eyewear: "none", headwear: "none", accessory_color: "#F8FAFC",
+  background_color: "#000000", show_blush: false, show_mouth: true
+});
 updateStyle();
 
 async function loadPack(id, generation) {
@@ -384,7 +462,7 @@ async function loadPack(id, generation) {
     const manifest = await response.json();
     if (generation !== packGeneration) return;
     packManifest = {...manifest, prefix: "/api/packs/" + encodeURIComponent(id) + "/sprites/",
-      images: new Map(), readySince: new Map()};
+      images: new Map(), readySince: new Map(), tints: new Map()};
     // Preload the base and every declared override once per active pack.
     for (const map of [manifest.sprites, manifest.speaking_sprites, manifest.layers,
       ...Object.values(manifest.emotion_overrides || {})]) {
@@ -392,14 +470,14 @@ async function loadPack(id, generation) {
     }
   } catch {
     if (generation === packGeneration) {
-      $("style-status").textContent = "Pack no disponible. Se muestran los ojos.";
+      packNotice("Pack no disponible. Se muestran ojos procedurales.");
     }
   }
 }
 
-function safePackUrl(url) {
-  if (typeof url !== "string" || !url.startsWith(packManifest.prefix)) return false;
-  const path = url.slice(packManifest.prefix.length);
+function safePackUrl(url, prefix = packManifest?.prefix) {
+  if (!prefix || typeof url !== "string" || !url.startsWith(prefix)) return false;
+  const path = url.slice(prefix.length);
   try {
     const segments = path.split("/").map(decodeURIComponent);
     return segments.every(segment => segment && segment !== "." && segment !== ".."
@@ -413,8 +491,8 @@ function loadedSprite(url) {
   const images = packManifest.images;
   if (!images.has(url)) {
     const image = new Image();
-    image.src = url;
     images.set(url, image);
+    image.src = url;
   }
   const image = images.get(url);
   return image.complete && image.naturalWidth && image.naturalHeight ? image : null;
@@ -451,6 +529,47 @@ function layerImage(context, image) {
   if (image) context.drawImage(image, 0, 0, 240, 240);
 }
 
+// Bounded LRU, scoped to the active pack. Preserve alpha and Rec.709 luminance.
+function tintedLayer(image, color) {
+  if (!image || !style.pack_tint_enabled) return image;
+  const cache = packManifest.tints ||= new Map();
+  const key = image.src + ":" + color;
+  if (cache.has(key)) {
+    const hit = cache.get(key);
+    cache.delete(key); cache.set(key, hit);
+    return hit;
+  }
+  const output = surface();
+  try {
+    layerImage(output, image);
+    const pixels = output.getImageData(0, 0, 240, 240);
+    const data = pixels.data;
+    const rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
+    const luminance = (r, g, b) => .2126 * r + .7152 * g + .0722 * b;
+    const target = luminance(...rgb);
+    for (let i = 0; i < data.length; i += 4) {
+      if (!data[i + 3]) continue;
+      const light = luminance(data[i], data[i + 1], data[i + 2]);
+      for (let channel = 0; channel < 3; channel++) {
+        data[i + channel] = light <= target && target > 0
+          ? rgb[channel] * light / target
+          : target < 255 ? mix(rgb[channel], 255, (light - target) / (255 - target)) : light;
+      }
+    }
+    output.putImageData(pixels, 0, 0);
+  } catch {
+    // Cache failures as well; never retry pixel reads on every frame.
+    cache.set(key, image);
+    if (cache.size > 24) cache.delete(cache.keys().next().value);
+    return image;
+  }
+  cache.set(key, output.canvas);
+  if (cache.size > 24) cache.delete(cache.keys().next().value);
+  return output.canvas;
+}
+
+const packSpacing = () => Math.max(-10, Math.min(10, (style.eye_spacing - 1) * 25));
+
 function layerMotion(t, blink, dt, inactive, state = {[contract.operational_state]: 1}) {
   const [pleasure, arousal, dominance] = currentPad;
   const {max_iris_shift_px: iris, max_brow_shift_px: brow, max_brow_tilt_deg: tilt} =
@@ -459,8 +578,15 @@ function layerMotion(t, blink, dt, inactive, state = {[contract.operational_stat
   const thinking = state.thinking || 0;
   const listening = state.listening || 0;
   const error = state.error || 0;
-  const surprised = emotionWeight("surprised");
-  const curious = emotionWeight("curious");
+  const work = (state.generating || 0) + (state.executing || 0);
+  const done = state.completed || 0;
+  const surprised = Math.max(emotionWeight("surprised"), emotionWeight("alert"));
+  const curious = emotionWeight("curious") - emotionWeight("confused");
+  const smile = emotionWeight("happy") + .75 * emotionWeight("empathetic");
+  const droop = .78 * emotionWeight("sleepy") + .55 * emotionWeight("sad")
+    + .40 * emotionWeight("concerned");
+  const focus = .65 * emotionWeight("focused") + .50 * emotionWeight("serious");
+  const tension = focus + .50 * error;
   advancePointer(dt);
   const micro = dynamic ? .10 * Math.sin(t * 1.7) + .06 * Math.sin(t * 8.3) : 0;
   const limit = (value, max) => Math.max(-max, Math.min(max, value));
@@ -472,19 +598,23 @@ function layerMotion(t, blink, dt, inactive, state = {[contract.operational_stat
   const dy = iris * vertical / magnitude;
   const breathing = dynamic && profile() === "desktop" ? .025 * Math.sin(t * 2.2) : 0;
   const browY = limit(brow * (.50 * dominance - .35 * arousal - .15 * pleasure
-    - .30 * surprised - .16 * listening - .23 * error), brow);
-  const browTilt = limit(tilt * (.65 * dominance - .25 * pleasure - .35 * error), tilt);
-  const browOffsets = [-.28, .21].map(offset => limit(browY + brow * offset * curious, brow));
+    - .45 * surprised - .16 * listening + .4 * tension + .25 * droop - .23 * error), brow);
+  const browTilt = limit(tilt * (.65 * dominance - .25 * pleasure - .65 * error + .55 * focus - .45 * droop), tilt);
+  const browOffsets = [-.75, .60].map(offset => limit(browY + brow * offset * curious, brow));
   const browAngles = [1, -1].map(sign =>
-    limit(sign * browTilt + tilt * .22 * curious, tilt) * Math.PI / 180);
+    limit(sign * browTilt + tilt * .45 * curious, tilt) * Math.PI / 180);
   return {
     // Packs may bake iris and pupil into one asset; scale both together.
-    dx, dy, scale: 1 + .08 * arousal - .24 * surprised,
+    dx, dy, scale: 1 + .08 * arousal - .38 * surprised,
+    centerY: 120 + Math.min(10, 12 * droop - 9 * smile),
+    lidAngles: [1, -1].map(sign => limit(sign * (droop * 12 - tension * 8), tilt)
+      * Math.PI / 180),
     browY, browTilt: browTilt * Math.PI / 180, browOffsets, browAngles,
     open: blink.map((value, side) => Math.max(.035, Math.min(1.35,
       (1 - value) * (1 - inactive) * (1 + .22 * arousal + .09 * pleasure + breathing
-        + .26 * surprised + .12 * listening - .15 * thinking - .12 * error
-        + (side === 0 ? .08 : -.12) * curious))))
+        + .42 * surprised + .12 * listening - .15 * thinking - .26 * error - .12 * work + .10 * done
+        - .48 * smile - .72 * droop - .64 * focus
+        + (side === 0 ? .36 : -.36) * curious))))
   };
 }
 
@@ -545,17 +675,27 @@ function drawLayerVariant(context, override, motion, t) {
   if (!primary) return false;
   const speaking = Boolean(contract.speaking && layers.speaking_mouth);
   const drawSemanticLayers = () => {
-    drawLayerMouth(context, speaking ? assets.speaking_mouth : assets.mouth, t, speaking);
+    drawLayerMouth(context, speaking ? assets.speaking_mouth
+      : style.show_mouth ? assets.mouth : null, t, speaking);
     // Semantic signals are not decorative effects and survive every profile.
-    layerImage(context, assets.status_indicator);
+    const alert = contract.operational_state === "error" || contract.emotion === "alert";
+    context.save();
+    if (alert && profile() === "desktop") {
+      context.shadowColor = style.alert_color;
+      context.shadowBlur = 8 * visualGlow();
+    }
+    layerImage(context, alert ? tintedLayer(assets.status_indicator, style.alert_color) : assets.status_indicator);
+    context.restore();
   };
-  if (profile() === "lite" && assets.lite_sprite) {
+  const independent = style.pack_tint_enabled || style.eye_spacing !== 1
+    || (!style.show_mouth && !speaking && Boolean(layers.mouth));
+  if (profile() === "lite" && assets.lite_sprite && !independent) {
     layerImage(context, assets.lite_sprite);
     drawSemanticLayers();
     return true;
   }
   // Without a lite sprite use essential layers, never a heavy full override.
-  const flat = profile() !== "lite" && override && loadedSprite(override.sprite);
+  const flat = profile() !== "lite" && !independent && override && loadedSprite(override.sprite);
   if (flat) {
     layerImage(context, flat);
     drawSemanticLayers();
@@ -566,14 +706,18 @@ function drawLayerVariant(context, override, motion, t) {
     const x = side === 0 ? 60 : 180;
     context.save();
     clipHalf(context, side);
+    context.translate((side === 0 ? -1 : 1) * packSpacing(), 0);
+    clipHalf(context, side);
     // The full ocular group closes around the eye line, including the
     // sclera, iris and illustrated eyelids. Each half blinks independently.
-    context.translate(x, 120);
+    context.translate(x, motion.centerY);
+    context.rotate(motion.lidAngles[side]);
     context.scale(1, motion.open[side]);
     context.translate(-x, -120);
     layerImage(context, assets.base);
     layerImage(context, assets.sclera);
-    const irises = assets[side === 0 ? "iris_left" : "iris_right"] || assets.iris;
+    const irises = tintedLayer(assets[side === 0 ? "iris_left" : "iris_right"] || assets.iris,
+      side === 0 ? style.left_color : style.right_color);
     if (irises || (profile() !== "lite" && assets.highlights)) {
       // Mask moving artwork by the transparent sclera (or base silhouette).
       irisSurface.clearRect(0, 0, 240, 240);
@@ -586,7 +730,13 @@ function drawLayerVariant(context, override, motion, t) {
       irisSurface.globalCompositeOperation = "destination-in";
       layerImage(irisSurface, assets.sclera || primary);
       irisSurface.restore();
+      if (profile() === "desktop") {
+        context.shadowColor = emotionWeight("happy") + emotionWeight("empathetic") > .15
+          ? "#FFD6A0" : side === 0 ? style.left_color : style.right_color;
+        context.shadowBlur = 7 * visualGlow();
+      }
       context.drawImage(irisSurface.canvas, 0, 0);
+      context.shadowBlur = 0;
     }
     layerImage(context, assets.eyelids);
     layerImage(context, assets.eyelid_upper);
@@ -596,6 +746,8 @@ function drawLayerVariant(context, override, motion, t) {
   for (let side = 0; side < 2; side++) {
     const x = side === 0 ? 60 : 180;
     context.save();
+    clipHalf(context, side);
+    context.translate((side === 0 ? -1 : 1) * packSpacing(), 0);
     clipHalf(context, side);
     moveLayer(context, assets.brows, x, 78, 0, motion.browOffsets[side], 1,
       motion.browAngles[side]);
@@ -624,7 +776,18 @@ function overrideProgress(emotion, override, now) {
 
 function drawLayeredPack(now, t, blink, dt, inactive, state) {
   const base = packManifest.layers;
-  if (!loadedSprite(base.base || base.sclera)) return false;
+  if (!loadedSprite(base.base || base.sclera) || (base.sclera && !loadedSprite(base.sclera))) {
+    const required = [base.base || base.sclera, base.sclera].filter(Boolean);
+    const failed = required.some(url => {
+      const image = packManifest.images.get(url);
+      return image?.complete && !image.naturalWidth;
+    });
+    packNotice(failed ? "Capa base/sclera no disponible. Se muestran ojos procedurales."
+      : "Cargando capas; vista procedural temporal.");
+    return false;
+  }
+  const failed = [...packManifest.images.values()].some(image => image.complete && !image.naturalWidth);
+  packNotice(failed ? "Una o más capas no cargaron; se usan las capas disponibles." : "");
   const motion = layerMotion(t, blink, dt, inactive, state);
   const overrides = packManifest.emotion_overrides || {};
   const variants = [];
@@ -656,9 +819,37 @@ function drawLayeredPack(now, t, blink, dt, inactive, state) {
 
 function drawPack(now, t, blink, dt, inactive, state) {
   if (!packManifest) return false;
-  return packManifest.render_mode === "layered"
-    ? drawLayeredPack(now, t, blink, dt, inactive, state)
-    : drawFlatPack(t);
+  if (packManifest.render_mode !== "layered") {
+    const ready = drawFlatPack(t);
+    packNotice(ready ? "" : "Sprite no disponible. Se muestran ojos procedurales.");
+    return ready;
+  }
+  ctx.save();
+  ctx.translate(120, 120);
+  ctx.scale(style.eye_scale, style.eye_scale);
+  ctx.translate(-120, -120);
+  const ready = drawLayeredPack(now, t, blink, dt, inactive, state);
+  if (ready) {
+    const spacing = 39 + packSpacing();
+    drawDetails(t, 0, spacing, false, true);
+    drawEyewear(now, t, spacing, 0, 0);
+    drawHeadwear(now, t, 0, 0, 0);
+  }
+  ctx.restore();
+  if (ready && state) {
+    // Explicit operational cues remain readable even on precomposed variants.
+    ctx.save();
+    ctx.translate(0, 52);
+    ctx.lineWidth = 2;
+    ctx.lineCap = "round";
+    for (const [name, draw] of Object.entries(cues)) {
+      if (!(state[name] > .01) || name === "speaking") continue;
+      ctx.globalAlpha = state[name] * .8;
+      draw(profile() === "lite" || reducedMotion.matches ? 0 : t);
+    }
+    ctx.restore();
+  }
+  return ready;
 }
 
 function polygon(points) {
@@ -1061,8 +1252,8 @@ function rebound(age) {
   return age < 1 ? Math.exp(-6 * age) * Math.cos(20 * age) : 0;
 }
 
-function drawDetails(t, rhythm, spacing) {
-  if (style.show_blush && profile() === "desktop") {
+function drawDetails(t, rhythm, spacing, mouth = true, pack = false) {
+  if (style.show_blush && (pack || profile() === "desktop")) {
     ctx.save();
     ctx.lineCap = "round";
     ctx.lineWidth = 1.9;
@@ -1079,7 +1270,7 @@ function drawDetails(t, rhythm, spacing) {
     }
     ctx.restore();
   }
-  if (!style.show_mouth) return;
+  if (!mouth || !style.show_mouth) return;
   const color = style.right_color;
   ctx.lineWidth = 3.5;
   ctx.lineCap = "round";

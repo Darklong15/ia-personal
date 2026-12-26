@@ -136,3 +136,25 @@ is limited to 16 KiB, each asset to 512 KiB, and all distinct referenced assets
 plus the manifest to 16 MiB. SVG illustrations must be static and self-contained
 (local fragment references are allowed); active or external-resource SVGs are
 rejected on serving. HTTP assets use same-origin protections and no-store.
+
+## Avatar Studio (D4)
+
+Both local interfaces use the shared appearance controls. Select a pack in the
+thumbnail gallery or accessible select; the gallery uses only validated local
+sprite URLs. GET /api/style adds `packs_diagnostics` (directory status, valid
+and invalid counts, fixed codes without filesystem paths). Missing essential
+layers degrade to procedural eyes; optional failures retain available layers.
+
+`pack_tint_enabled` defaults to false, including legacy style payloads. Enable
+it to recolor left/right irises and alert/error indicators without modifying
+assets. A bounded per-pack cache preserves alpha and luminance. Size scales
+the 240x240 composition around its center; spacing offsets eye halves within
+10 px. Background is configurable except in lite; glow is desktop only.
+Shared eyewear, headwear and blush overlay v2 layers. The mouth switch hides
+the resting mouth; a declared speaking mouth remains independent. Precomposed
+flat overrides and lite sprites cannot independently edit baked features;
+tint/spacing customization uses independent layers instead. Restore resets
+shared geometry, tint, glow, background and accessories, not the pack itself.
+The standalone simulator retains its own expression controls. In chat-ui,
+the avatar follows the live expression state. Reduced motion disables
+time-based animation.

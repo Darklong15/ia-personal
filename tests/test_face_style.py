@@ -67,6 +67,13 @@ class FaceStyleTests(unittest.TestCase):
             self.assertEqual(headwear, FaceStyleConfig(headwear=headwear).headwear)
         self.assertEqual("#beE012", FaceStyleConfig(accessory_color="#beE012").accessory_color)
 
+    def test_pack_tint_legacy_default_and_strict_boolean(self):
+        self.assertFalse(FaceStyleConfig.from_dict({"shape": "circle"}).pack_tint_enabled)
+        self.assertTrue(FaceStyleConfig.from_dict({"pack_tint_enabled": True}).pack_tint_enabled)
+        for value in (0, 1, "true", None, []):
+            with self.subTest(value=value), self.assertRaises(FaceStyleError):
+                FaceStyleConfig.from_dict({"pack_tint_enabled": value})
+
     def test_combined_presets_configure_eyes_and_accessories(self) -> None:
         for name, expected in {
             "shonen_spark": ("manga_hero", "none", "none", False, True),
@@ -371,6 +378,20 @@ class CharacterPackTests(unittest.TestCase):
         self.assertEqual("invalid_manifest", report["issues"][0]["code"])
         self.assertNotIn("private-value", json.dumps(report))
         self.assertNotIn(str(self.root), json.dumps(report))
+
+    def test_studio_snapshot_sanitizes_invalid_directory_and_svg(self):
+        packs, diagnostic = self.registry.studio_snapshot()
+        self.assertEqual(1, len(packs))
+        self.assertEqual(1, diagnostic["valid_count"])
+        (self.pack_dir / "faces" / "open mouth.svg").write_text(
+            "<svg><script/></svg>", encoding="utf-8")
+        packs, diagnostic = self.registry.studio_snapshot()
+        self.assertEqual([], packs)
+        self.assertEqual({"directory_status": "ready", "valid_count": 0,
+                          "invalid_count": 1, "codes": ["unsafe_svg"]}, diagnostic)
+        self.assertNotIn(str(self.root), json.dumps(diagnostic))
+        _, diagnostic = CharacterPackRegistry(self.root / "missing").studio_snapshot()
+        self.assertEqual("packs_directory_missing", diagnostic["directory_status"])
 
     def test_layered_rejects_invalid_fields_missing_files_and_traversal(self):
         self.install_layered()

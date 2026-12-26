@@ -154,7 +154,21 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         html = body.decode("utf-8")
         self.assertIn('<canvas width="240" height="240"', html)
         self.assertIn("requestAnimationFrame(render)", html)
-        self.assertIn("Estilo y Character Pack", html)
+        self.assertIn("Avatar Studio", html)
+        for control in ("pack-gallery", "packs-diagnostics", "pack_tint_enabled",
+                        "reset-pack-style", "refresh-style", "pack_id",
+                        "emotion", "operational_state", "intensity", "speaking"):
+            self.assertIn('id="' + control + '"', html)
+        for removed in ("studio-preview", "studio-emotion", "studio-intensity",
+                        "studio-speaking", "studio-live", "Probar expresión",
+                        "Volver al estado real", "previewStudio", "endStudioPreview"):
+            self.assertNotIn(removed, html)
+        studio = html.split('id="style-title"', 1)[1].split("</section>", 1)[0]
+        self.assertIn("Restaurar valores del pack", studio)
+        self.assertIn("Actualizar packs", studio)
+        self.assertRegex(studio, r'<div class="actions"><button id="reset-pack-style"[^>]*>[^<]+</button>\s*<button id="refresh-style"')
+        self.assertIn('class="wide pack-tint-toggle"', html)
+        self.assertRegex(html, r"\.style-grid label\.pack-tint-toggle\s*\{\s*justify-content:\s*flex-start;")
         self.assertIn('id="performance_profile"', html)
         self.assertIn("img-src 'self'", self.request("GET", "/", all_headers=True)[1][
             "Content-Security-Policy"
@@ -233,6 +247,12 @@ function mockContext(name) {
     }
   });
   context.canvas = {src: name};
+  context.getImageData = () => ({data: new Uint8ClampedArray([100, 100, 100, 123])});
+  context.putImageData = pixels => {
+    assert.equal(pixels.data[3], 123);
+    const [r, g, b] = pixels.data;
+    assert(Math.abs(.2126*r + .7152*g + .0722*b - 100) < 1);
+  };
   return context;
 }
 const mainContext = mockContext("main");
@@ -269,7 +289,7 @@ packManifest = {render_mode: "layered", prefix, images: new Map(), readySince: n
   layers: Object.fromEntries(layerNames.map(name => [name, url(name)])),
   emotion_overrides: {happy: {sprite: url("happy")}, wink: {brows: url("wink")}},
   motion: {max_iris_shift_px: 14, max_brow_shift_px: 12, max_brow_tilt_deg: 18}};
-style = {...style, render_mode: "pack", performance_profile: "desktop"};
+style = {...style, render_mode: "pack", performance_profile: "desktop", show_mouth: true};
 contract = {...initial, speaking: true};
 currentPad = [.3, .8, -.6];
 currentVariants = {neutral: 1};
@@ -304,7 +324,24 @@ assert(drawNames().includes(url("iris_left")));
 const base = loadedSprite(url("base"));
 base.naturalWidth = 0;
 assert.equal(drawPack(140, 1, [0, 0], 16, 0), false);
+assert.match($("pack-render-status").textContent, /procedurales/);
 base.naturalWidth = 240;
+// D4: independent tint LRU, geometry, and accessory drawing.
+style = {...style, pack_tint_enabled: true, eye_scale: 1.2, eye_spacing: 1.3,
+  eyewear: "glasses_round", headwear: "cat_ears", show_blush: true, accessory_color: "#FA1234"};
+const source = loadedSprite(url("iris_left"));
+const tinted = tintedLayer(source, "#FF0000");
+assert.notEqual(tinted, source);
+assert.equal(tintedLayer(source, "#FF0000"), tinted);
+assert.equal(packManifest.tints.size, 1);
+operations = [];
+assert(drawPack(150, 1, [0, 0], 16, 0));
+assert(operations.some(op => op[1] === "scale" && op[2] === 1.2 && op[3] === 1.2));
+assert(operations.some(op => op[1] === "translate" && Math.abs(op[2] - 7.5) < .001));
+assert(operations.some(op => op[1] === "stroke"));
+style = {...style, pack_tint_enabled: false, eye_scale: 1, eye_spacing: 1,
+  eyewear: "none", headwear: "none", show_blush: false};
+assert.equal(tintedLayer(source, "#FF0000"), source);
 style.performance_profile = "embedded";
 operations = [];
 assert(drawPack(160, 1, [0, 0], 16, 0));
@@ -385,6 +422,10 @@ operations = [];
 assert(drawPack(800, 1, [0, 0], 16, 0));
 assert(drawNames().includes(url("mouth")));
 packManifest.layers.speaking_mouth = url("speaking_mouth");
+style.show_mouth = false; contract.speaking = false; operations = [];
+assert(drawPack(810, 1, [0, 0], 16, 0));
+assert(!drawNames().includes(url("mouth")));
+style.show_mouth = true;
 
 // PAD and state cues work with layered overrides and respect configured bounds.
 style.performance_profile = "embedded";
@@ -399,6 +440,12 @@ assert(worried.browAngles[0] < idleMotion.browAngles[0]);
 currentEmotions = {surprised: 1};
 const surprise = layerMotion(0, [0, 0], 100, 0, {});
 assert(surprise.open[0] > idleMotion.open[0] && surprise.scale < idleMotion.scale);
+currentEmotions = {sleepy: .5};
+const halfSleep = layerMotion(0, [0, 0], 100, 0, {});
+currentEmotions = {sleepy: 1};
+const fullSleep = layerMotion(0, [0, 0], 100, 0, {});
+assert(fullSleep.open[0] < halfSleep.open[0] && halfSleep.open[0] < idleMotion.open[0]);
+assert(fullSleep.centerY > halfSleep.centerY);
 currentEmotions = {curious: 1};
 const curiosity = layerMotion(0, [0, 0], 100, 0, {});
 assert.notEqual(curiosity.browOffsets[0], curiosity.browOffsets[1]);
@@ -446,6 +493,7 @@ document.visibilityState = "visible";
 listeners.visibilitychange();
 assert.equal(raf.size, 1);
 base.naturalWidth = 0;
+style.background_color = "#123456";
 const [id, tick] = [...raf][0];
 raf.delete(id);
 tick(1100);
@@ -477,7 +525,13 @@ assert(operations.some(op => op[0] === "main" && op[1] === "fill"));
             "presets": list(FACE_STYLE_PRESETS), "shapes": list(EYE_SHAPES), "packs": [],
             "eyewear_styles": list(EYEWEAR_STYLES), "headwear_styles": list(HEADWEAR_STYLES),
             "performance_profiles": ["desktop", "embedded", "lite"],
+            "packs_diagnostics": {"directory_status": "ready", "valid_count": 0,
+                                  "invalid_count": 0, "codes": []},
         }, json.loads(body))
+        self.assertEqual(400, self.post_style({"pack_tint_enabled": 1})[0])
+        status, _, body = self.post_style({"pack_tint_enabled": True})
+        self.assertEqual(200, status)
+        self.assertTrue(json.loads(body)["style"]["pack_tint_enabled"])
         status, _, body = self.post_style({"preset": "shonen_aura"})
         self.assertEqual(200, status)
         self.assertEqual(FACE_STYLE_PRESETS["shonen_aura"].to_dict(), json.loads(body)["style"])
