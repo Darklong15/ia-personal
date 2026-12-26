@@ -120,7 +120,7 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.packs_dir = Path(folder.name)
-        self.server = FaceSimulatorServer(FaceSimulatorConfig(port=0, packs_dir=self.packs_dir))
+        self.server = FaceSimulatorServer(FaceSimulatorConfig(port=0, packs_dir=self.packs_dir, state_dir=self.packs_dir))
         self.addCleanup(self.server.server_close)
         thread = threading.Thread(
             target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
@@ -499,6 +499,21 @@ raf.delete(id);
 tick(1100);
 assert(operations.some(op => op[0] === "main" && op[1] === "fillRect"));
 assert(operations.some(op => op[0] === "main" && op[1] === "fill"));
+style.show_fps = false;
+resetFpsMonitor();
+$("fps-monitor").textContent = "unchanged";
+measureFps(0); measureFps(1000);
+assert.equal($("fps-monitor").textContent, "unchanged");
+style.show_fps = true;
+style.performance_profile = "embedded";
+packManifest.tints = new Map([["a", {}]]);
+for (let i = 0; i <= 30; i++) measureFps(i * 1000 / 30);
+assert($("fps-monitor").textContent.includes("30/30 FPS"));
+assert($("fps-monitor").textContent.includes("embedded"));
+assert($("fps-monitor").textContent.includes("1/24"));
+media.matches = true; resetFpsMonitor();
+for (let i = 0; i <= 15; i++) measureFps(i * 1000 / 15);
+assert($("fps-monitor").textContent.includes("15/15 FPS"));
 """
         checked = subprocess.run(
             ["node", "-"], input=harness.encode("utf-8"), capture_output=True, timeout=10,
@@ -515,6 +530,45 @@ assert(operations.some(op => op[0] === "main" && op[1] === "fill"));
         return self.request(
             "POST", STYLE_PATH, json.dumps(payload), {"Content-Type": "application/json"}
         )
+
+    def test_profile_persistence_switch_reset_and_import(self):
+        import shutil
+        install_pack(self.packs_dir)
+        shutil.copytree(self.packs_dir / "robot", self.packs_dir / "other")
+        self.assertEqual(200, self.post_style({"render_mode": "pack", "pack_id": "robot"})[0])
+        self.assertEqual(200, self.post_style({"left_color": "#123456", "eye_scale": 1.3,
+                                              "show_fps": True})[0])
+        self.assertEqual(200, self.post_style({"render_mode": "pack", "pack_id": "other"})[0])
+        self.assertEqual(200, self.post_style({"glow": 0.9})[0])
+        style = json.loads(self.post_style({"render_mode": "pack", "pack_id": "robot"})[2])["style"]
+        self.assertEqual("#123456", style["left_color"])
+        self.assertEqual(1.3, style["eye_scale"])
+        with FaceSimulatorServer(self.server.config) as second:
+            self.assertEqual(style, second.style.to_dict())
+        self.assertEqual(200, self.post_style({"reset_pack_style": True})[0])
+        status, headers, raw = self.request("GET", "/api/style/profile/export", all_headers=True)
+        self.assertEqual(200, status)
+        self.assertIn("attachment", headers["Content-Disposition"])
+        profile = json.loads(raw)
+        self.assertEqual(1, profile["pack_overrides"]["robot"]["eye_scale"])
+        self.assertEqual(0.9, profile["pack_overrides"]["other"]["glow"])
+        self.assertTrue(profile["active_style"]["show_fps"])
+        self.assertNotIn(str(self.packs_dir), raw.decode())
+        profile["active_style"]["pack_id"] = "absent"
+        profile["pack_overrides"]["absent"] = {"eye_scale": 1.2}
+        headers = {"Content-Type": "application/json", "Origin": self.server.url}
+        status, _, raw = self.request("POST", "/api/style/profile/import", json.dumps(profile), headers)
+        self.assertEqual(200, status)
+        self.assertEqual(["absent"], json.loads(raw)["warnings"])
+        self.assertEqual("eyes", json.loads(raw)["style"]["render_mode"])
+        before = self.request("GET", "/api/style/profile/export")[2]
+        for invalid in (b"{", json.dumps(profile | {"schema_version": "9"}).encode(),
+                        json.dumps(profile | {"pack_overrides": {"../escape": {}}}).encode(),
+                        b"x" * (128 * 1024 + 1)):
+            self.assertEqual(400, self.request("POST", "/api/style/profile/import", invalid, headers)[0])
+        self.assertEqual(400, self.request("POST", "/api/style/profile/import", json.dumps(profile),
+                                         headers | {"Origin": "null"})[0])
+        self.assertEqual(before, self.request("GET", "/api/style/profile/export")[2])
 
     def test_style_api_validates_presets_and_partial_changes_independently(self) -> None:
         expression = self.request("GET", EXPRESSION_PATH)[2]

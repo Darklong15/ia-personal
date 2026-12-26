@@ -465,3 +465,44 @@ class CharacterPackTests(unittest.TestCase):
                 self.assertIsNone(self.registry.read_sprite("robot_01", "faces/open mouth.svg"))
         svg.write_text('<svg><rect fill="url(#gradient)"/></svg>', encoding="utf-8")
         self.assertIsNotNone(self.registry.read_sprite("robot_01", "faces/open mouth.svg"))
+
+
+class AvatarStudioStoreTests(unittest.TestCase):
+    def test_atomic_roundtrip_corruption_and_strict_schema(self):
+        from ai_workspace.face_style import AvatarStudioState, AvatarStudioStore, MAX_PROFILE_BYTES
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            registry = CharacterPackRegistry(root / "packs")
+            store = AvatarStudioStore(registry)
+            style = replace(FaceStyleConfig(), render_mode="pack", pack_id="robot", show_fps=True)
+            state = AvatarStudioState(style)
+            state.remember()
+            store.save(state)
+            self.assertEqual(state.to_dict(), AvatarStudioStore(registry).load(FaceStyleConfig()).to_dict())
+            self.assertEqual([store.path], list(root.iterdir()))
+            for raw in (b"{", b"{}", b"x" * (MAX_PROFILE_BYTES + 1)):
+                store.path.write_bytes(raw)
+                self.assertEqual(FaceStyleConfig(), store.load(FaceStyleConfig()).style)
+            for change in ({"schema_version": "2.0"}, {"pack_overrides": {"../bad": {}}},
+                           {"pack_overrides": {"robot": {"eye_scale": 9}}},
+                           {"pack_overrides": {"robot": {"path": "C:/private"}}}):
+                with self.subTest(change=change), self.assertRaises(FaceStyleError):
+                    AvatarStudioState.parse(json.dumps(state.to_dict() | change).encode())
+
+    def test_redirected_state_file_cannot_be_read_or_replaced(self):
+        from ai_workspace.face_style import AvatarStudioState, AvatarStudioStore
+
+        with TemporaryDirectory() as folder, TemporaryDirectory() as outside:
+            root = Path(folder)
+            store = AvatarStudioStore(CharacterPackRegistry(root / "packs"))
+            external = Path(outside) / "private.json"
+            external.write_text("private", encoding="utf-8")
+            try:
+                store.path.symlink_to(external)
+            except OSError:
+                self.skipTest("filesystem symlinks unavailable")
+            self.assertEqual(FaceStyleConfig(), store.load(FaceStyleConfig()).style)
+            with self.assertRaises(FaceStyleError):
+                store.save(AvatarStudioState(FaceStyleConfig()))
+            self.assertEqual("private", external.read_text(encoding="utf-8"))

@@ -24,6 +24,7 @@
 <option value="lite">Lite · 15 FPS</option>
 </select></label>
 <p class="wide" id="profile-note" role="status">Hasta 60 FPS · capas completas.</p>
+<label class="wide pack-tint-toggle"><input id="show_fps" type="checkbox"><span>Mostrar monitor FPS</span></label>
 <label>Modo <select id="render_mode" disabled>
 <option value="eyes">Ojos</option><option value="pack">Character Pack</option>
 </select></label>
@@ -47,6 +48,10 @@
 <p id="pack-note" hidden></p>
 <div class="actions"><button id="reset-pack-style" type="button">Restaurar valores del pack</button>
 <button id="refresh-style" type="button">Actualizar packs</button>
+<button id="export-profile" type="button">Exportar perfil</button>
+<button id="import-profile" type="button">Importar perfil</button>
+<input id="profile-file" type="file" accept=".json,application/json" hidden>
 <span id="style-status" role="status"></span></div>
+<p id="avatar-profile-status" class="studio-note" role="status"></p>
 </section>
 </aside>

@@ -306,3 +306,6 @@ kbd { border: 1px solid var(--edge); border-radius: 5px; padding: 2px 4px; }
 #appearance-controls .pack-preview { position: relative; display: block; aspect-ratio: 1; background: #000; border-radius: 5px; overflow: hidden; }
 #appearance-controls .pack-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 #appearance-controls .studio-note { color: var(--warning); font-size: .85rem; }
+
+#fps-monitor { color: var(--muted); }
+#appearance-controls #avatar-profile-status { overflow-wrap: anywhere; margin: 8px 0 0; }

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from tempfile import NamedTemporaryFile
 from types import MappingProxyType
 from typing import Mapping
 from unicodedata import category
@@ -96,6 +97,7 @@ class FaceStyleConfig:
     show_mouth: bool = False
     performance_profile: str = "desktop"
     pack_tint_enabled: bool = False
+    show_fps: bool = False
 
     def __post_init__(self) -> None:
         for field, choices in (
@@ -116,7 +118,7 @@ class FaceStyleConfig:
             value = getattr(self, field)
             if type(value) is not str or not _COLOR.fullmatch(value):
                 raise FaceStyleError(f"{field} must use #RRGGBB")
-        for field in ("show_blush", "show_mouth", "pack_tint_enabled"):
+        for field in ("show_blush", "show_mouth", "pack_tint_enabled", "show_fps"):
             if type(getattr(self, field)) is not bool:
                 raise FaceStyleError(f"{field} must be a boolean")
         for field, (minimum, maximum) in STYLE_RANGES.items():
@@ -612,3 +614,114 @@ class CharacterPackRegistry:
             return SPRITE_TYPES[suffix], body
         except (OSError, ValueError, RuntimeError, ElementTree.ParseError):
             return None
+
+
+MAX_PROFILE_BYTES = 128 * 1024
+PACK_OVERRIDE_FIELDS = frozenset(FaceStyleConfig.__dataclass_fields__) - {
+    "schema_version", "render_mode", "pack_id", "preset", "show_fps",
+}
+
+
+def neutral_pack_style(style: FaceStyleConfig, pack_id: str | None) -> FaceStyleConfig:
+    return replace(
+        FaceStyleConfig(), preset="custom", render_mode="pack" if pack_id else "eyes",
+        pack_id=pack_id, glow=0, show_mouth=True, show_fps=style.show_fps,
+    )
+
+
+class AvatarStudioState:
+    """Bounded, portable style state; no paths or arbitrary metadata in the schema."""
+
+    def __init__(self, style: FaceStyleConfig, overrides: dict | None = None) -> None:
+        self.style = style
+        self.overrides = overrides or {}
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": "1.0", "active_style": self.style.to_dict(),
+            "pack_overrides": self.overrides,
+        }
+
+    @classmethod
+    def parse(cls, body: bytes) -> AvatarStudioState:
+        if not 0 < len(body) <= MAX_PROFILE_BYTES:
+            raise FaceStyleError("invalid profile size")
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_pack_fields)
+        if (type(data) is not dict or set(data) != {
+            "schema_version", "active_style", "pack_overrides"
+        } or data["schema_version"] != "1.0"):
+            raise FaceStyleError("invalid profile schema")
+        active = data["active_style"]
+        if type(active) is not dict or set(active) != set(FaceStyleConfig.__dataclass_fields__):
+            raise FaceStyleError("invalid active style")
+        style = FaceStyleConfig.from_dict(active)
+        raw = data["pack_overrides"]
+        if type(raw) is not dict:
+            raise FaceStyleError("invalid pack overrides")
+        overrides = {}
+        for pack_id, values in raw.items():
+            if not _valid_pack_id(pack_id) or type(values) is not dict or values.keys() - PACK_OVERRIDE_FIELDS:
+                raise FaceStyleError("invalid pack overrides")
+            normalized = FaceStyleConfig.from_dict(values).to_dict()
+            overrides[pack_id] = {key: normalized[key] for key in values}
+        return cls(style, overrides)
+
+    def reconcile(self, packs: CharacterPackRegistry) -> list[str]:
+        referenced = set(self.overrides)
+        if self.style.pack_id is not None:
+            referenced.add(self.style.pack_id)
+        installed, _ = packs.studio_snapshot() if referenced else ([], {})
+        missing = referenced - {pack.pack_id for pack in installed}
+        if self.style.pack_id in missing:
+            self.style = replace(self.style, render_mode="eyes", pack_id=None)
+        elif self.style.render_mode == "pack" and self.style.pack_id is None:
+            self.style = replace(self.style, render_mode="eyes")
+        return sorted(missing)
+
+    def remember(self) -> None:
+        if self.style.render_mode == "pack" and self.style.pack_id:
+            values = self.style.to_dict()
+            self.overrides[self.style.pack_id] = {
+                key: values[key] for key in sorted(PACK_OVERRIDE_FIELDS)
+            }
+
+
+class AvatarStudioStore:
+    """An explicitly anchored, atomic local state file; unsafe paths fail closed."""
+
+    def __init__(self, packs: CharacterPackRegistry, state_dir: Path | str | None = None) -> None:
+        self.directory = Path(state_dir if state_dir is not None else packs.packs_dir.parent).absolute()
+        self.path = self.directory / "avatar-studio-state.json"
+
+    def _check_path(self) -> None:
+        # Reject redirected ancestors and state files, including Windows junctions.
+        if self.directory.resolve() != self.directory or self.path.resolve() != self.path:
+            raise FaceStyleError("unsafe avatar state location")
+        if self.path.is_symlink() or (self.path.exists() and not self.path.is_file()):
+            raise FaceStyleError("unsafe avatar state file")
+
+    def load(self, fallback: FaceStyleConfig) -> AvatarStudioState:
+        try:
+            self._check_path()
+            return AvatarStudioState.parse(_read_limited(self.path, MAX_PROFILE_BYTES))
+        except (OSError, ValueError, RuntimeError, RecursionError):
+            return AvatarStudioState(fallback)
+
+    def save(self, state: AvatarStudioState) -> None:
+        body = json.dumps(state.to_dict(), ensure_ascii=True, sort_keys=True).encode("ascii")
+        AvatarStudioState.parse(body)
+        self._check_path()
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self._check_path()
+        temporary = None
+        try:
+            with NamedTemporaryFile(dir=self.directory, prefix=".avatar-studio-", delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(body)
+                stream.flush()
+                os.fsync(stream.fileno())
+            self._check_path()
+            os.replace(temporary, self.path)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)

@@ -561,6 +561,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--packs-dir", type=Path,
         help="directorio local de Character Packs (por defecto: .ai-workspace/face/packs del proyecto)",
     )
+    face_simulate.add_argument("--avatar-state-dir", type=Path, help="directorio local de estado de Avatar Studio")
     face_simulate.add_argument("--dry-run", action="store_true")
     face_simulate.add_argument("--no-browser", action="store_true")
 
@@ -622,6 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat_ui.add_argument("--shape")
     chat_ui.add_argument("--packs-dir", type=Path,
                          help="directorio local de packs (por defecto: el del proyecto)")
+    chat_ui.add_argument("--avatar-state-dir", type=Path, help="directorio local de estado de Avatar Studio")
     chat_ui.add_argument("--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG)
     chat_ui.add_argument("--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG)
     launch = subparsers.add_parser("launch", help="inicia IA Personal y detecta Ollama local")
@@ -1461,7 +1463,8 @@ def _run_chat_ui(
         if args.shape is not None and args.shape != style.shape:
             style = replace(style, preset="custom", shape=args.shape)
         config = FaceSimulatorConfig(
-            host=args.host, port=int(args.port), style=style, packs_dir=args.packs_dir
+            host=args.host, port=int(args.port), style=style, packs_dir=args.packs_dir,
+            state_dir=getattr(args, "avatar_state_dir", None)
         )
         options = dict(
             local_llm_config=args.local_llm_config,
@@ -1618,6 +1621,7 @@ def _run_face_simulate(args: argparse.Namespace) -> int:
         config = FaceSimulatorConfig(
             style=style,
             packs_dir=args.packs_dir,
+            state_dir=getattr(args, "avatar_state_dir", None),
             host=args.host,
             port=port,
             expression=create_expression_state(

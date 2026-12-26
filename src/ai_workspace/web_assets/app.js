@@ -46,6 +46,7 @@ function savePreference(key, value) {
 function setCompanionCollapsed(collapsed, persist = false) {
   if (collapsed && companion.contains(document.activeElement)) $("companion-toggle").focus();
   companion.hidden = collapsed;
+  if (style.show_fps) resetFpsMonitor();
   layout.dataset.companionCollapsed = String(collapsed);
   $("companion-toggle").setAttribute("aria-expanded", String(!collapsed));
   $("companion-toggle").textContent = collapsed ? "Mostrar compañero" : "Ocultar compañero";
@@ -451,11 +452,13 @@ function trokoTodayLabel(today) {
 function renderTroko() {
   const data = trokoState;
   if (actionReactionTimer !== null || !data || data.view === "face") {
+    if (trokoFrame !== null && style.show_fps) resetFpsMonitor();
     trokoFrame = null;
     return false;
   }
   if (data === trokoFrame) return true;
   trokoFrame = data;
+  if (style.show_fps) resetFpsMonitor();
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.globalAlpha = 1;
