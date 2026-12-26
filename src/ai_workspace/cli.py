@@ -110,7 +110,7 @@ from .face_simulator import (
     FaceSimulatorError,
     FaceSimulatorServer,
 )
-from .face_style import CharacterPackRegistry, FACE_STYLE_PRESETS, FaceStyleError
+from .face_style import CharacterPackRegistry, DEFAULT_PACKS_DIR, FACE_STYLE_PRESETS, FaceStyleError
 from .launcher import DEFAULT_HOST, DEFAULT_PORT, LauncherError, open_app_window, prepare_launch_plan
 from .web_chat_ui import WebChatServer, WebChatSession
 from .workspace_manager import WorkspaceError, WorkspaceManager
@@ -558,8 +558,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="activa o desactiva la boca del preset",
     )
     face_simulate.add_argument(
-        "--packs-dir", type=Path,
-        help="directorio local de Character Packs (por defecto: .ai-workspace/face/packs del proyecto)",
+        "--packs-dir", type=Path, default=DEFAULT_PACKS_DIR,
+        help="directorio local de Character Packs (predeterminado: %(default)s)",
     )
     face_simulate.add_argument("--dry-run", action="store_true")
     face_simulate.add_argument("--no-browser", action="store_true")
@@ -567,8 +567,7 @@ def build_parser() -> argparse.ArgumentParser:
     face_packs = subparsers.add_parser("face-packs", help="valida Character Packs locales")
     face_pack_commands = face_packs.add_subparsers(dest="face_packs_command", required=True)
     validate_packs = face_pack_commands.add_parser("validate", help="valida packs sin modificar archivos")
-    validate_packs.add_argument("--packs-dir", type=Path,
-                                help="directorio local de packs (por defecto: el del proyecto)")
+    validate_packs.add_argument("--packs-dir", type=Path, default=DEFAULT_PACKS_DIR)
 
     chat_live = subparsers.add_parser(
         "chat-live",
@@ -620,8 +619,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat_ui.add_argument("--workspace")
     chat_ui.add_argument("--preset", default="cyber_cyan")
     chat_ui.add_argument("--shape")
-    chat_ui.add_argument("--packs-dir", type=Path,
-                         help="directorio local de packs (por defecto: el del proyecto)")
+    chat_ui.add_argument("--packs-dir", type=Path, default=DEFAULT_PACKS_DIR)
     chat_ui.add_argument("--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG)
     chat_ui.add_argument("--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG)
     launch = subparsers.add_parser("launch", help="inicia IA Personal y detecta Ollama local")
