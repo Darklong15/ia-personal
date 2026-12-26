@@ -45,11 +45,13 @@ from .face_simulator import (
     _STYLE_POSTS,
     _unique_fields,
     _web_asset,
+    render_face_controls,
     render_face_script,
     render_face_screen,
 )
 from .face_style import FaceStyleConfig
 from .file_organizer import FileOrganizerError, audit_directory, format_audit_report, plan_organization
+from .lip_sync import LIP_SYNC_PLAYBACK_PATH, LIP_SYNC_WAV_PATH, MAX_DURATION_MS, valid_playback_id
 from .local_llm_execution import LocalLlmConfig, LocalLlmTransport
 from .troko_views import MAX_TITLE, VIEWS, TrokoStore, summarize_today
 from .voice_emotion import ExpressionStateContract, create_expression_state
@@ -570,8 +572,10 @@ class WebChatSession:
 
     def turn_payload(self, turn: ConversationTurn) -> dict[str, object]:
         expression = self.expression
-        voice_warning = None if turn.voice_played else _VOICE_WARNINGS.get(self.bridge.voice_mode)
-        return {
+        voice_warning = None
+        if not turn.voice_played and turn.playback is None:
+            voice_warning = _VOICE_WARNINGS.get(self.bridge.voice_mode)
+        result: dict[str, object] = {
             "reply": _public_text(turn.reply, preserve_coordinates=True),
             "emotion": turn.emotion,
             "operational_state": expression.operational_state,
@@ -579,6 +583,9 @@ class WebChatSession:
             "voice_warning": voice_warning,
             "expression": expression.to_dict(),
         }
+        if turn.playback is not None:
+            result["playback"] = turn.playback
+        return result
 
     def text_turn(
         self, prompt: str, *, code_context: str = "",
@@ -594,13 +601,15 @@ class WebChatSession:
             )
         self.send(create_expression_state(operational_state="listening", emotion="curious"))
         if preview is None:
-            turn = self.bridge.process_turn(prompt, code_context=code_context)
+            turn = self.bridge.process_turn(prompt, code_context=code_context, cancel=cancel, browser_audio=True)
         else:
             turn = self.bridge.process_turn(
                 prompt, code_context=code_context, on_fragment=preview.fragment,
-                on_reply=preview.finish, on_activity=on_activity, cancel=cancel,
+                on_reply=preview.finish, on_activity=on_activity, cancel=cancel, browser_audio=True,
             )
         if cancel is not None and cancel.is_set():
+            if turn.playback is not None:
+                self.bridge.cancel_browser_voice(turn.playback["playback_id"])
             raise ConversationBridgeError("chat_cancelled", "chat cancelled")
         result = self.turn_payload(turn)
         edits = extract_patch_edits_from_reply(turn.reply)
@@ -650,7 +659,7 @@ class WebChatSession:
             turn = self.bridge.process_voice_turn(
                 stop=capture.stop, cancel=capture.cancel, on_started=capture.ready.set,
                 before_transcription=capture.submitted.is_set, output_func=accept_output,
-                code_context=code_context,
+                code_context=code_context, browser_audio=True,
             )
             result = self.turn_payload(turn) if turn is not None else {
                 "reply": "", "emotion": self.expression.emotion,
@@ -687,6 +696,10 @@ class WebChatSession:
             if self._capture is not None:
                 self._capture.cancel.set()
                 self._capture.stop.set()
+        with self._stream_lock:
+            if self._active_stream is not None:
+                self._active_stream[0].set()
+        self.bridge.cancel_browser_voice()
 
 
 class _WebChatHandler(_FaceRequestHandler):
@@ -722,7 +735,7 @@ class _WebChatHandler(_FaceRequestHandler):
         size = int(lengths[0])
         if not 0 < size <= max_bytes:
             raise ValueError("invalid length")
-        body = self.rfile.read(size)
+        body = self._read_post_body(size)
         if len(body) != size:
             raise ValueError("incomplete body")
         data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
@@ -776,7 +789,12 @@ class _WebChatHandler(_FaceRequestHandler):
             self._json(500, {"error": "Error interno del servicio local."})
         else:
             if result is not None:
-                self._json(200, result)
+                try:
+                    self._json(200, result)
+                except OSError:
+                    if "playback" in result:
+                        self.server.session.bridge.cancel_browser_voice(result["playback"]["playback_id"])
+                    raise
 
     def _state(self) -> dict[str, object]:
         style = self._style_payload(self.server.style)
@@ -790,6 +808,8 @@ class _WebChatHandler(_FaceRequestHandler):
         elif self.path in _WEB_ROUTES:
             content_type, body = _WEB_ROUTES[self.path]
             self._send(200, content_type, body)
+        elif self.path.partition("?")[0] == LIP_SYNC_WAV_PATH:
+            self._browser_wav()
         elif self.path == "/api/state":
             self._run(self._state)
         elif self.path == "/api/expression/events":
@@ -811,6 +831,44 @@ class _WebChatHandler(_FaceRequestHandler):
         else:
             super().do_GET()
 
+    def _browser_wav(self) -> None:
+        _, _, query = self.path.partition("?")
+        playback_id = query.removeprefix("playback_id=")
+        if not query.startswith("playback_id=") or not valid_playback_id(playback_id):
+            self.send_error(400)
+            return
+        if (self.headers.get_all("Origin") not in (None, [self.server.url])
+            or self.headers.get_all("Sec-Fetch-Site") not in (None, ["same-origin"])):
+            self.send_error(403)
+            return
+        bridge = self.server.session.bridge
+        audio = bridge.take_browser_wav(playback_id)
+        if audio is None:
+            self.send_error(404)
+            return
+        try:
+            self._send(200, "audio/wav", audio)
+        except OSError:
+            bridge.cancel_browser_voice(playback_id)
+
+    def _browser_playback(self) -> dict[str, object]:
+        data = self._read_object(max_bytes=1024)
+        playback_id = data.get("playback_id")
+        if not valid_playback_id(playback_id):
+            raise ValueError("invalid playback id")
+        bridge = self.server.session.bridge
+        if data.keys() == {"playback_id"}:
+            bridge.cancel_browser_voice(playback_id)
+        elif data.keys() == {"playback_id", "elapsed_ms"}:
+            elapsed = data["elapsed_ms"]
+            if type(elapsed) not in (int, float) or not 0 <= elapsed < MAX_DURATION_MS:
+                raise ValueError("invalid elapsed time")
+            if not bridge.start_browser_voice(playback_id, elapsed):
+                raise _RequestError(404, "La reproducción ya no está disponible.")
+        else:
+            raise ValueError("invalid playback fields")
+        return {"ok": True}
+
     def do_POST(self) -> None:
         if not self._valid_authority():
             self.send_error(400)
@@ -820,6 +878,12 @@ class _WebChatHandler(_FaceRequestHandler):
                 self.send_error(400)
                 return
             self._run(self._stream_post)
+            return
+        if self.path == LIP_SYNC_PLAYBACK_PATH:
+            if self.headers.get_all("Origin") != [self.server.url]:
+                self.send_error(403)
+                return
+            self._run(self._browser_playback)
             return
         if self.path in {"/api/expression", *_STYLE_POSTS}:
             super().do_POST()
@@ -952,6 +1016,7 @@ class _WebChatHandler(_FaceRequestHandler):
         return prompt, None, session.prepare_code_context(selection, route)
 
     def _chat_action_payload(self, action: ChatAction) -> dict:
+        self.server.session.bridge.cancel_browser_voice()
         return {
             "reply": "Confirma o cancela la acción propuesta.",
             "pending_action": self.server.session.actions.propose(action),
@@ -1004,6 +1069,8 @@ class _WebChatHandler(_FaceRequestHandler):
 
             watcher = Thread(target=watch_client, daemon=True)
             watcher.start()
+            result = None
+            delivered = False
             try:
                 if action is not None:
                     result = self._chat_action_payload(action)
@@ -1015,6 +1082,7 @@ class _WebChatHandler(_FaceRequestHandler):
                     )
                 emit("activity", {"phase": "done"})
                 emit("final", {**result, "activity": "done"})
+                delivered = True
             except Exception as error:
                 if not cancel.is_set():
                     code = getattr(error, "code", "")
@@ -1027,6 +1095,8 @@ class _WebChatHandler(_FaceRequestHandler):
                     except ConversationBridgeError:
                         pass
             finally:
+                if not delivered and result is not None and "playback" in result:
+                    session.bridge.cancel_browser_voice(result["playback"]["playback_id"])
                 if cancel.is_set():
                     session.send(create_expression_state(operational_state="idle", emotion="neutral"))
         finally:
@@ -1123,7 +1193,7 @@ class WebChatServer(FaceSimulatorServer):
             raise FaceSimulatorError("chat-ui requires 127.0.0.1")
         self.session = session
         self.transport = transport
-        super().__init__(config)
+        super().__init__(config, mouth_tracks=session.bridge.mouth_tracks)
 
     @property
     def expression(self) -> ExpressionStateContract:
@@ -1148,7 +1218,7 @@ _TROKO_LABELS = ("Rostro", "Pomodoro", "Hoy", "Hábitos", "Recordatorios")
 _HTML = (
     _web_asset("index.html")
     .replace("__FACE_SCREEN__", render_face_screen())
-    .replace("__FACE_CONTROLS__", _web_asset("face-controls.html").rstrip())
+    .replace("__FACE_CONTROLS__", render_face_controls())
     .replace("__TROKO_OPTIONS__", "".join(
         f'<option value="{view}">{label}</option>' for view, label in zip(VIEWS, _TROKO_LABELS)
     ))

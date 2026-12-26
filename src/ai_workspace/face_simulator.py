@@ -12,9 +12,14 @@ from pathlib import Path
 import socket
 from socketserver import TCPServer
 from threading import Lock
+from time import perf_counter
 from types import MappingProxyType
 from urllib.parse import unquote
 
+from .lip_sync import (
+    LIP_SYNC_DEMO_PATH, LIP_SYNC_PATH, LIP_SYNC_PLAYBACK_PATH, LIP_SYNC_WAV_PATH, MAX_TRACK_BYTES,
+    MouthTrack, MouthTrackStore, valid_playback_id,
+)
 from .face_style import (
     EYE_SHAPES,
     EYEWEAR_STYLES,
@@ -39,6 +44,8 @@ from .voice_emotion import (
 DEFAULT_FACE_HOST = "127.0.0.1"
 DEFAULT_FACE_PORT = 8766
 MAX_EXPRESSION_BYTES = 1024
+_MAX_POST_DRAIN_BYTES = 64 * 1024
+_POST_DRAIN_TIMEOUT = 1.0
 _EXPRESSION_PATH = "/api/expression"
 _STYLE_PATH = "/api/style"
 _PROFILE_EXPORT = "/api/style/profile/export"
@@ -193,6 +200,8 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         self._json(code, {"error": "invalid request"})
 
     def _send(self, status: int, content_type: str, body: bytes) -> None:
+        if self.command == "POST" and status in {400, 403, 413}:
+            self._drain_rejected_post()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
@@ -200,7 +209,9 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         if self.path == _PROFILE_EXPORT and status == 200:
             self.send_header("Content-Disposition", 'attachment; filename="avatar-studio-profile.json"')
         self.send_header("X-Content-Type-Options", "nosniff")
-        if content_type.startswith("image/"):
+        if content_type.startswith("image/") or self.path.partition("?")[0] in {
+            LIP_SYNC_PATH, LIP_SYNC_DEMO_PATH, LIP_SYNC_PLAYBACK_PATH, LIP_SYNC_WAV_PATH,
+        }:
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         if content_type == "image/svg+xml":
             policy = "default-src 'none'; style-src 'unsafe-inline'"
@@ -226,6 +237,44 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
     def _json(self, status: int, data: dict[str, object]) -> None:
         self._send(status, "application/json", json.dumps(data).encode("ascii"))
 
+    def _read_post_body(self, size: int) -> bytes:
+        self._post_body_read = True
+        return self.rfile.read(size)
+
+    def _drain_rejected_post(self) -> None:
+        headers = getattr(self, "headers", None)
+        if headers is None or getattr(self, "_post_body_read", False) or headers.get_all("Transfer-Encoding") is not None:
+            return
+        lengths = headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
+            return
+        digits = lengths[0].lstrip("0")
+        if not digits or len(digits) > len(str(_MAX_POST_DRAIN_BYTES)):
+            return
+        pending = int(digits)
+        if pending > _MAX_POST_DRAIN_BYTES:
+            return
+        # Read only well-framed bytes. A deadline also bounds slow uploads that
+        # send a few bytes at a time under the normal per-read socket timeout.
+        self._post_body_read = True
+        self.close_connection = True
+        previous_timeout = self.connection.gettimeout()
+        deadline = perf_counter() + _POST_DRAIN_TIMEOUT
+        try:
+            while pending:
+                remaining = deadline - perf_counter()
+                if remaining <= 0:
+                    break
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(min(pending, 8192))
+                if not chunk:
+                    break
+                pending -= len(chunk)
+        except OSError:
+            pass
+        finally:
+            self.connection.settimeout(previous_timeout)
+
     def _valid_authority(self) -> bool:
         # Reject browser requests to aliases, including DNS rebinding.
         authorities = [self.server.authority]
@@ -246,6 +295,16 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             self._send(200, "text/css; charset=utf-8", _web_asset("face.css").encode("utf-8"))
         elif self.path == _EXPRESSION_PATH:
             self._json(200, self.server.expression.to_dict())
+        elif self.path.partition("?")[0] == LIP_SYNC_PATH:
+            _, separator, query = self.path.partition("?")
+            known_id = query.removeprefix("playback_id=")
+            origins = self.headers.get_all("Origin")
+            if (origins is not None and origins != [self.server.url]) or (
+                separator and (not query.startswith("playback_id=") or not valid_playback_id(known_id))
+            ):
+                self.send_error(400)
+            else:
+                self._json(200, self.server.mouth_tracks.snapshot(known_id if separator else None))
         elif self.path in (_STYLE_PATH, _PROFILE_EXPORT):
             with self.server.style_lock:
                 self.server.refresh_studio()
@@ -262,15 +321,17 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         if not self._valid_authority():
             self.send_error(400)
             return
-        if self.path not in {_EXPRESSION_PATH, *_STYLE_POSTS}:
+        lip_sync = self.path in {LIP_SYNC_PATH, LIP_SYNC_DEMO_PATH}
+        if self.path not in {_EXPRESSION_PATH, *_STYLE_POSTS} and (not lip_sync or self.external_page_assets):
             self.send_error(404)
             return
         limit = (MAX_PROFILE_BYTES if self.path in (_PROFILE_IMPORT, _PROFILE_PREVIEW) else
+                 MAX_TRACK_BYTES if lip_sync else
                  _MAX_STYLE_BYTES if self.path in _STYLE_POSTS else MAX_EXPRESSION_BYTES)
         origins = self.headers.get_all("Origin")
         lengths = self.headers.get_all("Content-Length", [])
         if (
-            (origins is not None and origins != [self.server.url])
+            (not lip_sync and origins is not None and origins != [self.server.url])
             or (self.path in {_PROFILE_IMPORT, _PROFILE_PREVIEW, *_NAMED_PATHS} and origins != [self.server.url])
             or len(self.headers.get_all("Content-Type", [])) != 1
             or self.headers.get_all("Transfer-Encoding") is not None
@@ -283,20 +344,39 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         size = int(lengths[0])
+        if lip_sync and origins != [self.server.url]:
+            self.send_error(400)
+            return
         if not 0 < size <= limit:
-            # Drain only small rejected legacy expression bodies to avoid a TCP
-            # reset hiding the HTTP error on Windows. Never parse rejected bytes.
-            if self.path == _EXPRESSION_PATH and limit < size <= 2 * limit:
-                try:
-                    self.rfile.read(size)
-                except OSError:
-                    pass
             self.send_error(400)
             return
         try:
-            body = self.rfile.read(size)
+            body = self._read_post_body(size)
             if len(body) != size:
                 raise ValueError("incomplete request")
+            if lip_sync:
+                data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+                if type(data) is not dict:
+                    raise ValueError("invalid playback data")
+                if self.path == LIP_SYNC_DEMO_PATH:
+                    if data:
+                        raise ValueError("invalid demo request")
+                    track = self.server.mouth_tracks.demo()
+                    if track is None:
+                        self._json(409, {"error": "playback in progress"})
+                    else:
+                        self._json(200, {"track": track.to_dict() | {"elapsed_ms": 0}})
+                    return
+                elif data.keys() == {"playback_id", "started_at"}:
+                    playback_id, started_at = data["playback_id"], data["started_at"]
+                    if (not valid_playback_id(playback_id) or type(started_at) not in (int, float)
+                        or not 0 <= started_at <= perf_counter()):
+                        raise ValueError("invalid playback clear")
+                    self.server.mouth_tracks.clear(playback_id, started_at=started_at)
+                else:
+                    self.server.mouth_tracks.publish(MouthTrack.from_dict(data))
+                self._json(200, {"ok": True})
+                return
             if self.path == _PROFILE_PREVIEW:
                 preview = AvatarStudioState.parse(body)
                 self._json(200, preview.preview(self.server.packs))
@@ -389,9 +469,10 @@ class FaceSimulatorServer(ThreadingHTTPServer):
 
     request_handler = _FaceRequestHandler
 
-    def __init__(self, config: FaceSimulatorConfig) -> None:
+    def __init__(self, config: FaceSimulatorConfig, *, mouth_tracks: MouthTrackStore | None = None) -> None:
         self.config = config
         self.expression = config.expression
+        self.mouth_tracks = MouthTrackStore() if mouth_tracks is None else mouth_tracks
         self.packs = CharacterPackRegistry(config.packs_dir)
         self.store = AvatarStudioStore(self.packs, config.state_dir)
         self.style_lock = Lock()
@@ -473,7 +554,6 @@ __EXTRA_CSS__
 <div class="layout">
 __AVATAR_START__
 __FACE_SCREEN__
-__CANVAS_CONTROLS__
 __FACE_CONTROLS__
 __AVATAR_END__
 </div>
@@ -502,7 +582,7 @@ def render_face_script(
     )
     if not start:
         return canvas_script
-    return canvas_script + f"\n{script}\napply(initial);\n{start_poll}\nstartFaceRender();\n"
+    return canvas_script + f"\n{script}\napply(initial);\n{start_poll}\nstartLipSync();\nstartFaceRender();\n"
 
 
 def render_face_screen() -> str:
@@ -511,10 +591,19 @@ def render_face_screen() -> str:
     )
 
 
+def render_face_controls(*, lip_sync_demo: bool = False) -> str:
+    button = ('\n<button type="button" id="lip-sync-demo">Probar sincronización de boca</button>'
+              if lip_sync_demo else "")
+    status = '<output id="lip-sync-demo-status" role="status"></output>' if lip_sync_demo else ""
+    return (_web_asset("face-controls.html").rstrip()
+            .replace("__LIP_SYNC_DEMO_BUTTON__", button)
+            .replace("__LIP_SYNC_DEMO_STATUS__", status))
+
+
 def render_face_page(
     *, css: str = "", avatar_start: str = "", avatar_end: str = "",
     script: str = "", start_poll: str = "poll();", title: str = "Digital eyes",
-    canvas_controls: str = "", before_face: str = "",
+    before_face: str = "",
 ) -> bytes:
     """Compose the standalone canvas and controls using trusted fragments."""
     return (
@@ -524,8 +613,7 @@ def render_face_page(
         .replace("__EXTRA_CSS__", css)
         .replace("__AVATAR_START__", avatar_start)
         .replace("__FACE_SCREEN__", render_face_screen())
-        .replace("__CANVAS_CONTROLS__", canvas_controls)
-        .replace("__FACE_CONTROLS__", _web_asset("face-controls.html").rstrip())
+        .replace("__FACE_CONTROLS__", render_face_controls(lip_sync_demo=True))
         .replace("__AVATAR_END__", avatar_end)
         .replace("__FACE_JS__", render_face_script(
             script=script, start_poll=start_poll, before_face=before_face,

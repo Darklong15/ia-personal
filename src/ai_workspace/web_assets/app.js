@@ -2,6 +2,7 @@ const chatControls = ["chat-skill", "chat-voice", "chat-model", "chat-reset", "s
   "chat-workspace", "chat-provider", "workspace-fields", "repo-fields", "code-fields"];
 let chatBusy = false;
 let chatStreamController = null;
+let voiceContext = null, browserVoice = null;
 let micActive = false;
 let workspaceState = null;
 let lastSequence = null;
@@ -981,7 +982,7 @@ function syncControls() {
   $("chat-model").disabled ||= remote;
   $("model-form").querySelector("button").disabled = chatBusy || micActive || remote;
   $("mic").disabled = chatBusy;
-  $("chat-stop").hidden = chatStreamController === null;
+  $("chat-stop").hidden = chatStreamController === null && browserVoice === null;
   $("chat-stop").disabled = chatStreamController?.signal.aborted ?? false;
   $("mic").textContent = micActive ? "Detener y enviar" : "Micrófono PTT";
   $("mic").setAttribute("aria-pressed", String(micActive));
@@ -1306,11 +1307,111 @@ $("model-form").onsubmit = event => {
   }
 };
 $("chat-reset").onclick = () => chatAction(async () => {
+  stopBrowserVoice();
   await api("/api/chat/reset", {});
   resetPatchControls();
   $("messages").replaceChildren();
   clearAttachments();
 });
+
+const voicePlaybackEndpoint = lipSyncEndpoint + "/playback";
+
+function prepareBrowserAudio() {
+  if (!["piper", "v14"].includes($("chat-voice").value)) return null;
+  try {
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (!voiceContext || voiceContext.state === "closed") voiceContext = new AudioContext();
+    // Resume during the submit or PTT gesture. A blocked resume promise can stay pending.
+    if (voiceContext.state !== "running") void voiceContext.resume().catch(() => {});
+    return voiceContext;
+  } catch {
+    return null;
+  }
+}
+
+function releaseBrowserAudio(playbackId) {
+  if (typeof playbackId !== "string" || !/^[a-f0-9]{32}$/.test(playbackId)) return;
+  void fetch(voicePlaybackEndpoint, {
+    method: "POST", cache: "no-store", keepalive: true,
+    headers: {"Content-Type": "application/json"}, body: JSON.stringify({playback_id: playbackId})
+  }).catch(() => {});
+}
+
+function stopBrowserVoice(playback = browserVoice) {
+  if (!playback || browserVoice !== playback) return;
+  browserVoice = null;
+  clearTimeout(playback.timer);
+  playback.request.abort();
+  if (playback.source) {
+    playback.source.onended = null;
+    try { playback.source.stop(); } catch { /* The source may still be unscheduled. */ }
+    playback.source.disconnect();
+  }
+  stopAudioLipSync(playback.id);
+  releaseBrowserAudio(playback.id);
+  syncControls();
+}
+
+async function playBrowserVoice(data, audioCtx) {
+  if (!data || typeof data.playback_id !== "string" || !/^[a-f0-9]{32}$/.test(data.playback_id)) return;
+  stopBrowserVoice();
+  const playback = {id: data.playback_id, request: new AbortController(), source: null, timer: null};
+  browserVoice = playback;
+  syncControls();
+  const fail = () => {
+    if (browserVoice !== playback) return;
+    stopBrowserVoice(playback);
+    $("chat-status").textContent = "No se pudo reproducir la voz en el navegador.";
+  };
+  playback.timer = setTimeout(fail, 15000);
+  const signal = playback.request.signal;
+  try {
+    if (!audioCtx) throw new Error("Web Audio unavailable");
+    const response = await fetch(lipSyncEndpoint + "/wav?playback_id=" + playback.id, {
+      cache: "no-store", mode: "same-origin", signal
+    });
+    if (!response.ok || response.headers.get("Content-Type") !== "audio/wav") {
+      throw new Error("WAV unavailable");
+    }
+    const audio = await audioCtx.decodeAudioData(await response.arrayBuffer());
+    if (signal.aborted) return;
+    if (audioCtx.state !== "running") throw new Error("AudioContext suspended");
+    const source = playback.source = audioCtx.createBufferSource();
+    source.buffer = audio;
+    source.connect(audioCtx.destination);
+    const startTime = audioCtx.currentTime + .03;
+    startAudioLipSync(data, audioCtx, startTime, () => stopBrowserVoice(playback));
+    source.onended = () => stopBrowserVoice(playback);
+    source.start(startTime);
+
+    clearTimeout(playback.timer);
+    const startDeadline = performance.now() + 2000;
+    const announceStart = async () => {
+      if (signal.aborted) return;
+      const elapsed_ms = (audioCtx.currentTime - startTime) * 1000;
+      if (elapsed_ms < 0 && performance.now() < startDeadline) {
+        playback.timer = setTimeout(announceStart, 10);
+        return;
+      }
+      if (elapsed_ms < 0 || audioCtx.state !== "running") return fail();
+      playback.timer = setTimeout(fail, 5000);
+      try {
+        await api(voicePlaybackEndpoint, {playback_id: playback.id, elapsed_ms}, signal);
+        if (!signal.aborted) {
+          clearTimeout(playback.timer);
+          confirmAudioLipSync(playback.id);
+        }
+      } catch { fail(); }
+    };
+    playback.timer = setTimeout(announceStart, 30);
+  } catch { fail(); }
+}
+
+window.addEventListener("pagehide", () => {
+  chatStreamController?.abort();
+  stopBrowserVoice();
+});
+
 const activityLabels = Object.freeze({
   reading_context: "Leyendo contexto…", thinking: "Pensando…",
   streaming: "Escribiendo…", synthesizing_voice: "Preparando voz…",
@@ -1384,6 +1485,7 @@ async function streamChat(payload, signal, accept) {
       }
     }
   } finally {
+    if (signal.aborted) releaseBrowserAudio(final?.playback?.playback_id);
     try { await reader.cancel(); } catch { /* Disconnected or already closed. */ }
     reader.releaseLock();
   }
@@ -1391,12 +1493,15 @@ async function streamChat(payload, signal, accept) {
 
 $("chat-stop").onclick = () => {
   chatStreamController?.abort();
-  $("chat-stop").disabled = true;
+  stopBrowserVoice();
+  syncControls();
 };
 $("composer").onsubmit = event => {
   event.preventDefault();
   const text = $("prompt").value.trim();
   if (!text || micActive || chatBusy) return;
+  stopBrowserVoice();
+  const audioCtx = prepareBrowserAudio();
   chatAction(async () => {
     const payload = {text, route: activeRoute(), code_context: codeSelection()};
     const controller = new AbortController();
@@ -1427,7 +1532,10 @@ $("composer").onsubmit = event => {
           if (frame === null) frame = requestAnimationFrame(paint);
         }
       });
-      if (controller.signal.aborted) throw new DOMException("Detenido", "AbortError");
+      if (controller.signal.aborted) {
+        releaseBrowserAudio(turn.playback?.playback_id);
+        throw new DOMException("Detenido", "AbortError");
+      }
       const atEnd = nearMessagesEnd();
       article.classList.remove("streaming");
       article.replaceChildren(heading);
@@ -1441,6 +1549,7 @@ $("composer").onsubmit = event => {
         testDraft = false;
       }
       clearAttachments();
+      void playBrowserVoice(turn.playback, audioCtx);
     } catch (error) {
       if (error.httpRejected && !partial) {
         // The server rejected this turn before accepting it. Keep the draft
@@ -1483,10 +1592,12 @@ $("prompt").onkeydown = event => {
 };
 $("mic").onclick = () => chatAction(async () => {
   if (!micActive) {
+    stopBrowserVoice();
     await api("/api/mic/start", {route: activeRoute(), code_context: codeSelection()});
     micActive = true;
     return;
   }
+  const audioCtx = prepareBrowserAudio();
   try {
     const turn = await api("/api/mic/stop", {});
     if (turn.transcript) {
@@ -1495,6 +1606,7 @@ $("mic").onclick = () => chatAction(async () => {
     }
     if (turn.reply) {
       message("assistant", turn.reply);
+      void playBrowserVoice(turn.playback, audioCtx);
       if (turn.voice_warning) {
         $("chat-status").textContent = turn.voice_warning;
       }
@@ -1563,4 +1675,5 @@ chatAction(async () => {
 
 apply(initial);
 chatFacePoll();
+startLipSync();
 startFaceRender();

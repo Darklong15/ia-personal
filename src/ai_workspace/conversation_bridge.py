@@ -17,14 +17,17 @@ import socket
 import stat
 import sys
 from tempfile import NamedTemporaryFile
-from threading import Event, Thread
-from time import monotonic
+from threading import Event, Lock, Thread, Timer
+from time import monotonic, perf_counter
 from typing import Callable, Iterator, Mapping, Protocol
 from urllib.parse import urlparse
 from uuid import uuid4
 import wave
 
 from .context_summaries import SECRET_PATTERNS, sanitize_text
+from .lip_sync import (
+    BROWSER_WAV_TTL, LIP_SYNC_PATH, MouthEnvelope, MouthTrack, MouthTrackStore, wav_envelope,
+)
 from .local_llm_execution import LocalLlmConfig, LocalLlmExecutionError
 from .local_memory import LocalMemory, LocalMemoryError
 from .skill_registry import SKILL_NAME, SkillRegistry
@@ -302,6 +305,7 @@ class ConversationTurn:
     fallback_applied: bool
     face_connected: bool
     voice_played: bool
+    playback: dict[str, object] | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -311,6 +315,17 @@ class ConversationTurn:
             "face_connected": self.face_connected,
             "voice_played": self.voice_played,
         }
+
+
+@dataclass(slots=True)
+class _BrowserVoice:
+    audio: bytes | None
+    envelope: MouthEnvelope
+    emotion: str
+    fallback_applied: bool
+    deadline: float
+    timer: Timer
+    started: bool = False
 
 
 class ChatClient(Protocol):
@@ -518,6 +533,24 @@ class FaceExpressionClient:
         self.timeout_seconds = float(timeout_seconds)
         self._connection_factory = connection_factory
         self.face_connected = False
+
+    def relay_mouth_track(self, data: dict[str, object]) -> None:
+        """Best-effort relay to the optional standalone face process."""
+        host = _connection_host(self.host)
+        authority = f"[{host}]" if ":" in host else host
+        if self.port != 80:
+            authority += f":{self.port}"
+        connection = self._connection_factory(host, self.port, timeout=min(.15, self.timeout_seconds))
+        try:
+            connection.request(
+                "POST", LIP_SYNC_PATH, json.dumps(data, separators=(",", ":")).encode("ascii"),
+                headers={"Content-Type": "application/json", "Origin": f"http://{authority}"},
+            )
+            connection.getresponse().read(128)
+        except (HTTPException, OSError):
+            pass
+        finally:
+            connection.close()
 
     def send(self, contract: ExpressionStateContract) -> bool:
         if type(contract) is not ExpressionStateContract:
@@ -1097,6 +1130,11 @@ class LiveConversationBridge:
         self.voice_config = Path(voice_config)
         self.offline_voice = offline_voice
         self.audio_player = audio_player or _default_audio_player
+        self.mouth_tracks = MouthTrackStore()
+        self._playback_lock = Lock()
+        self._playback_id: str | None = None
+        self._playback_relay: tuple[FaceExpressionClient, float] | None = None
+        self._browser_voice: _BrowserVoice | None = None
         self.tts_engine_factory = tts_engine_factory
         self._tts_engines: dict[str, TtsEngine] = {}
         self.mic_recorder = (
@@ -1340,9 +1378,140 @@ class LiveConversationBridge:
         return resolution.emotion
 
     def reset(self) -> None:
+        self._begin_playback_turn()
         self.chat_client.reset()
         self.emotion_override = None
         self._emit("idle", "neutral", speaking=False)
+
+    def _clear_playback_locked(self, playback_id: str) -> None:
+        if self._browser_voice is not None:
+            self._browser_voice.timer.cancel()
+            self._browser_voice = None
+        self.mouth_tracks.clear(playback_id)
+        if self._playback_relay is not None:
+            client, started_at = self._playback_relay
+            client.relay_mouth_track({"playback_id": playback_id, "started_at": started_at})
+            self._playback_relay = None
+
+    def _begin_playback_turn(self) -> str:
+        with self._playback_lock:
+            if self._playback_id is not None:
+                self._clear_playback_locked(self._playback_id)
+            self._playback_id = uuid4().hex
+            return self._playback_id
+
+    def _browser_voice_timer(self, playback_id: str, deadline: float) -> Timer:
+        def expire() -> None:
+            with self._playback_lock:
+                voice = self._browser_voice
+                if self._playback_id == playback_id and voice is not None and voice.deadline == deadline:
+                    self._finish_browser_voice_locked(playback_id, voice)
+
+        timer = Timer(max(0, deadline - perf_counter()), expire)
+        timer.daemon = True
+        return timer
+
+    def _stage_browser_voice(
+        self, playback_id: str, audio: bytes, envelope: MouthEnvelope,
+        emotion: str, fallback: bool, cancel: Event | None,
+    ) -> dict[str, object] | None:
+        with self._playback_lock:
+            if self._playback_id != playback_id or (cancel is not None and cancel.is_set()):
+                return None
+            deadline = perf_counter() + BROWSER_WAV_TTL
+            timer = self._browser_voice_timer(playback_id, deadline)
+            timer.start()
+            self._browser_voice = _BrowserVoice(audio, envelope, emotion, fallback, deadline, timer)
+            return {"playback_id": playback_id, **envelope.to_dict()}
+
+    def _finish_browser_voice_locked(self, playback_id: str, voice: _BrowserVoice) -> None:
+        self._clear_playback_locked(playback_id)
+        if voice.started:
+            self._emit("idle", voice.emotion, speaking=False, fallback_applied=voice.fallback_applied)
+
+    def _pending_browser_voice_locked(self, playback_id: str) -> _BrowserVoice | None:
+        if self._playback_id != playback_id or self._browser_voice is None:
+            return None
+        voice = self._browser_voice
+        if perf_counter() >= voice.deadline:
+            self._finish_browser_voice_locked(playback_id, voice)
+            return None
+        return voice
+
+    def take_browser_wav(self, playback_id: str) -> bytes | None:
+        with self._playback_lock:
+            voice = self._pending_browser_voice_locked(playback_id)
+            if voice is None:
+                return None
+            audio, voice.audio = voice.audio, None
+            return audio
+
+    def start_browser_voice(self, playback_id: str, elapsed_ms: float) -> bool:
+        with self._playback_lock:
+            voice = self._pending_browser_voice_locked(playback_id)
+            if voice is None or voice.audio is not None or voice.started or elapsed_ms >= voice.envelope.duration_ms:
+                return False
+            # Translate from the reported Web Audio offset to the host's monotonic clock.
+            now = perf_counter()
+            track = MouthTrack(playback_id, now - elapsed_ms / 1000, voice.envelope)
+            deadline = track.started_at + voice.envelope.duration_ms / 1000
+            timer = self._browser_voice_timer(playback_id, deadline)
+            timer.start()
+            voice.timer.cancel()
+            voice.started = True
+            voice.deadline, voice.timer = deadline, timer
+            self.mouth_tracks.publish(track)
+            self._emit("speaking", voice.emotion, speaking=True, fallback_applied=voice.fallback_applied)
+            return True
+
+    def cancel_browser_voice(self, playback_id: str | None = None) -> None:
+        with self._playback_lock:
+            if (self._browser_voice is not None and self._playback_id is not None
+                and playback_id in (None, self._playback_id)):
+                self._finish_browser_voice_locked(self._playback_id, self._browser_voice)
+
+    def _play_voice(
+        self, playback_id: str, audio: bytes, envelope: MouthEnvelope | None,
+        cancel: Event | None,
+    ) -> bool:
+        done = Event()
+        try:
+            with self._playback_lock:
+                if self._playback_id != playback_id or (cancel is not None and cancel.is_set()):
+                    return False
+                if envelope is not None:
+                    track = MouthTrack(playback_id, perf_counter(), envelope)
+                    self.mouth_tracks.publish(track, cancel)
+                    if self.face_enabled and isinstance(self.face_client, FaceExpressionClient):
+                        self._playback_relay = self.face_client, track.started_at
+                        self.face_client.relay_mouth_track(track.to_dict())
+                relayed = self._playback_relay is not None
+
+            if cancel is not None and relayed:
+                def watch_cancel() -> None:
+                    while not done.is_set():
+                        if cancel.wait(.025):
+                            with self._playback_lock:
+                                if self._playback_id == playback_id:
+                                    self._clear_playback_locked(playback_id)
+                            return
+
+                Thread(target=watch_cancel, daemon=True).start()
+            if cancel is not None and cancel.is_set():
+                return False
+            self.audio_player(audio)
+            return True
+        except Exception:
+            return False  # Preserve the sanitized voice_played=False result.
+        finally:
+            done.set()
+            with self._playback_lock:
+                if self._playback_id == playback_id:
+                    self._clear_playback_locked(playback_id)
+
+    def _emit_for_turn(self, playback_id: str, state: str, emotion: str, **kwargs: bool) -> bool:
+        with self._playback_lock:
+            return self._playback_id == playback_id and self._emit(state, emotion, **kwargs)
 
     def _emit(
         self,
@@ -1448,18 +1617,20 @@ class LiveConversationBridge:
         before_transcription: Callable[[], bool] | None = None,
         code_context: str = "",
         output_func: Callable[[str], None] = print,
+        browser_audio: bool = False,
     ) -> ConversationTurn | None:
         """Capture and transcribe one explicitly requested voice turn in RAM."""
+        playback_id = self._begin_playback_turn()
         try:
             config = _load_voice_config(self.voice_config)
             settings = _ptt_settings(
                 config, self._stt_model_override, self._stt_device_override
             )
         except ConversationBridgeError:
-            self._emit("error", "concerned", speaking=False)
+            self._emit_for_turn(playback_id, "error", "concerned", speaking=False)
             raise
 
-        listening_connected = self._emit("listening", "curious", speaking=False)
+        listening_connected = self._emit_for_turn(playback_id, "listening", "curious", speaking=False)
         try:
             audio = self.mic_recorder.record(
                 max_audio_bytes=config.max_audio_bytes,
@@ -1469,19 +1640,19 @@ class LiveConversationBridge:
             )
             has_audio = _has_mic_audio(audio, config)
         except KeyboardInterrupt:
-            self._emit("idle", "neutral", speaking=False)
+            self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
             raise
         except Exception:
-            self._emit("error", "concerned", speaking=False)
+            self._emit_for_turn(playback_id, "error", "concerned", speaking=False)
             raise ConversationBridgeError("mic_unavailable", MIC_UNAVAILABLE) from None
 
         if (cancel is not None and cancel.is_set()) or (
             before_transcription is not None and not before_transcription()
         ):
-            self._emit("idle", "neutral", speaking=False)
+            self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
             return None
         if not has_audio:
-            self._emit("idle", "neutral", speaking=False)
+            self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
             output_func("No se capturó audio.")
             return None
 
@@ -1500,18 +1671,20 @@ class LiveConversationBridge:
                 audio, language=config.language
             ).strip()
         except Exception:
-            self._emit("error", "concerned", speaking=False)
+            self._emit_for_turn(playback_id, "error", "concerned", speaking=False)
             raise ConversationBridgeError(
                 "stt_unavailable",
                 "No se pudo transcribir el audio. Revisa el modelo local y el extra [voice].",
             ) from None
         if not transcript:
-            self._emit("idle", "neutral", speaking=False)
+            self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
             output_func("No se detectó voz en la grabación.")
             return None
 
         output_func(f"Tú (mic)> {transcript}")
-        result = self.process_turn(transcript, code_context=code_context)
+        result = self.process_turn(transcript, code_context=code_context, cancel=cancel,
+                                   browser_audio=browser_audio,
+                                   _playback_id=playback_id)
         return replace(
             result, face_connected=listening_connected and result.face_connected
         )
@@ -1522,7 +1695,11 @@ class LiveConversationBridge:
         on_activity: Callable[[str], None] | None = None,
         on_reply: Callable[[str], None] | None = None,
         cancel: Event | None = None,
+        browser_audio: bool = False,
+        _playback_id: str | None = None,
     ) -> ConversationTurn:
+        playback_id = _playback_id or self._begin_playback_turn()
+
         def check_cancel() -> None:
             if cancel is not None and cancel.is_set():
                 raise ConversationBridgeError("chat_cancelled", "chat cancelled")
@@ -1531,7 +1708,7 @@ class LiveConversationBridge:
             check_cancel()
             if on_activity is not None:
                 on_activity(phase)
-        thinking_connected = self._emit("thinking", "thinking", speaking=False)
+        thinking_connected = self._emit_for_turn(playback_id, "thinking", "thinking", speaking=False)
         try:
             activity("reading_context")
             provider = self.active_provider
@@ -1567,9 +1744,9 @@ class LiveConversationBridge:
                 on_reply(parsed.reply)
         except Exception as error:
             if cancel is not None and cancel.is_set():
-                self._emit("idle", "neutral", speaking=False)
+                self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
                 raise ConversationBridgeError("chat_cancelled", "chat cancelled") from None
-            self._emit("error", "concerned", speaking=False)
+            self._emit_for_turn(playback_id, "error", "concerned", speaking=False)
             if isinstance(error, ConversationBridgeError):
                 raise
             raise ConversationBridgeError(
@@ -1580,30 +1757,31 @@ class LiveConversationBridge:
         fallback = parsed.fallback_applied and self.emotion_override is None
         speaking_connected = True
         voice_played = False
+        playback = None
         try:
             if self.voice_mode != "off":
                 activity("synthesizing_voice")
             audio = self._synthesize_voice(parsed.reply, emotion)
+            envelope = wav_envelope(audio) if audio is not None else None
             check_cancel()
-            if self.voice_mode == "off" or audio is not None:
-                speaking_connected = self._emit(
-                    "speaking",
-                    emotion,
-                    speaking=True,
-                    fallback_applied=fallback,
+            if self.voice_mode == "off" or (audio is not None and not browser_audio):
+                speaking_connected = self._emit_for_turn(
+                    playback_id, "speaking", emotion, speaking=True, fallback_applied=fallback,
                 )
             if audio is not None:
-                try:
-                    self.audio_player(audio)
-                    voice_played = True
-                except Exception:
-                    pass  # Preserve the sanitized voice_played=False result.
+                if browser_audio:
+                    if envelope is not None:
+                        playback = self._stage_browser_voice(playback_id, audio, envelope, emotion, fallback, cancel)
+                else:
+                    voice_played = self._play_voice(playback_id, audio, envelope, cancel)
+                check_cancel()
+        except Exception:
+            if playback is not None:
+                self.cancel_browser_voice(playback_id)
+            raise
         finally:
-            idle_connected = self._emit(
-                "idle",
-                emotion,
-                speaking=False,
-                fallback_applied=fallback,
+            idle_connected = self._emit_for_turn(
+                playback_id, "idle", emotion, speaking=False, fallback_applied=fallback,
             )
         return ConversationTurn(
             emotion=emotion,
@@ -1613,6 +1791,7 @@ class LiveConversationBridge:
                 thinking_connected and speaking_connected and idle_connected
             ),
             voice_played=voice_played,
+            playback=playback,
         )
 
 
