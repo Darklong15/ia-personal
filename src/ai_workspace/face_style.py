@@ -419,11 +419,23 @@ class CharacterPack:
         return self.sprites.get(emotion, self.sprites["neutral"])
 
 
+def _default_packs_dir() -> Path:
+    # Source/editable installs share the project root with CLI configuration.
+    # A wheel has no associated checkout: keep its local working-directory default.
+    module = Path(__file__).resolve()
+    root = module.parents[2]
+    if module.parent.parent.name == "src" and (root / "pyproject.toml").is_file():
+        return root / DEFAULT_PACKS_DIR
+    return DEFAULT_PACKS_DIR
+
+
 class CharacterPackRegistry:
     """Discover packs under a local root. Invalid packs are unavailable."""
 
-    def __init__(self, packs_dir: Path | str = DEFAULT_PACKS_DIR) -> None:
-        self.packs_dir = Path(packs_dir)
+    def __init__(self, packs_dir: Path | str | None = None) -> None:
+        # Omission and an explicit relative override are deliberately distinct.
+        # Anchor the chosen directory once, not on each HTTP request.
+        self.packs_dir = Path(_default_packs_dir() if packs_dir is None else packs_dir).absolute()
 
     def _directory(self, pack_id: str) -> Path:
         root = self.packs_dir.resolve()

@@ -16,7 +16,6 @@ from types import MappingProxyType
 from urllib.parse import unquote
 
 from .face_style import (
-    DEFAULT_PACKS_DIR,
     EYE_SHAPES,
     EYEWEAR_STYLES,
     FACE_STYLE_PRESETS,
@@ -102,7 +101,7 @@ class FaceSimulatorConfig:
     port: int = DEFAULT_FACE_PORT
     expression: ExpressionStateContract = _DEFAULT_EXPRESSION
     style: FaceStyleConfig = FACE_STYLE_PRESETS["cyber_cyan"]
-    packs_dir: Path | str = DEFAULT_PACKS_DIR
+    packs_dir: Path | str | None = None
 
     def __post_init__(self) -> None:
         if type(self.host) is not str or self.host not in ("127.0.0.1", "::1"):
@@ -113,7 +112,7 @@ class FaceSimulatorConfig:
             raise FaceSimulatorError("initial expression is invalid")
         if type(self.style) is not FaceStyleConfig:
             raise FaceSimulatorError("initial style is invalid")
-        if not isinstance(self.packs_dir, (str, Path)):
+        if self.packs_dir is not None and not isinstance(self.packs_dir, (str, Path)):
             raise FaceSimulatorError("packs directory is invalid")
 
     @property
