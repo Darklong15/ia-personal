@@ -16,6 +16,11 @@
 <p>PAD objetivo (P / A / D): <output id="pad-vector"></output></p></section>
 <section aria-labelledby="style-title">
 <h2 id="style-title">Avatar Studio</h2>
+<div class="studio-toolbar">
+<button id="style-undo" type="button" disabled>Deshacer</button>
+<button id="style-redo" type="button" disabled>Rehacer</button>
+<button id="open-companion" type="button">Abrir Companion Dock</button>
+</div>
 <div class="buttons" id="presets" role="group" aria-label="Presets"></div>
 <div class="style-grid">
 <label class="wide">Rendimiento <select id="performance_profile" aria-describedby="profile-note">
@@ -46,12 +51,28 @@
 <p id="pack-render-status" class="studio-note" role="status" hidden></p>
 <div id="style-sliders"></div>
 <p id="pack-note" hidden></p>
+<details class="studio-profiles">
+<summary>Perfiles guardados</summary>
+<label>Perfil <select id="named-profiles" disabled></select></label>
+<label>Nombre <input id="named-name" type="text" maxlength="40" autocomplete="off"></label>
+<div class="studio-toolbar">
+<button id="named-save" type="button">Guardar</button>
+<button id="named-apply" type="button" disabled>Aplicar</button>
+<button id="named-delete" type="button" disabled>Eliminar</button>
+</div>
+</details>
 <div class="actions"><button id="reset-pack-style" type="button">Restaurar valores del pack</button>
 <button id="refresh-style" type="button">Actualizar packs</button>
 <button id="export-profile" type="button">Exportar perfil</button>
 <button id="import-profile" type="button">Importar perfil</button>
 <input id="profile-file" type="file" accept=".json,application/json" hidden>
 <span id="style-status" role="status"></span></div>
+<div id="import-preview" class="import-review" hidden>
+<strong>Revisar importación</strong>
+<p id="import-summary"></p><p id="import-present"></p><p id="import-warnings" role="status"></p>
+<div class="studio-toolbar"><button id="confirm-import" type="button">Confirmar importación</button>
+<button id="cancel-import" type="button">Cancelar</button></div>
+</div>
 <p id="avatar-profile-status" class="studio-note" role="status"></p>
 </section>
 </aside>

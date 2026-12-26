@@ -506,3 +506,33 @@ class AvatarStudioStoreTests(unittest.TestCase):
             with self.assertRaises(FaceStyleError):
                 store.save(AvatarStudioState(FaceStyleConfig()))
             self.assertEqual("private", external.read_text(encoding="utf-8"))
+
+    def test_named_profiles_legacy_bounds_and_persistence(self):
+        from ai_workspace.face_style import AvatarStudioState, AvatarStudioStore, PROCEDURAL_PROFILE_KEY
+
+        with TemporaryDirectory() as folder:
+            store = AvatarStudioStore(CharacterPackRegistry(Path(folder) / "packs"))
+            state = AvatarStudioState(FaceStyleConfig(eye_scale=1.2))
+            legacy = state.to_dict()
+            del legacy["named_profiles"]
+            state = AvatarStudioState.parse(json.dumps(legacy).encode())
+            for index in range(20):
+                state.named_action("save", f"Perfil {index}", PROCEDURAL_PROFILE_KEY)
+            with self.assertRaises(FaceStyleError):
+                state.named_action("save", "Extra", PROCEDURAL_PROFILE_KEY)
+            for name in ("", " ", "a/b", "../bad", "a\n", "x" * 41, " a"):
+                with self.subTest(name=name), self.assertRaises(FaceStyleError):
+                    state.named_action("save", name, PROCEDURAL_PROFILE_KEY)
+            state.style = replace(state.style, eye_scale=1)
+            state.named_action("apply", "Perfil 0", PROCEDURAL_PROFILE_KEY)
+            self.assertEqual(1.2, state.style.eye_scale)
+            state.named_action("delete", "Perfil 1", PROCEDURAL_PROFILE_KEY)
+            store.save(state)
+            self.assertEqual(state.to_dict(), store.load(FaceStyleConfig()).to_dict())
+            invalid = state.to_dict() | {"named_profiles": {"../bad": {"a": {}}}}
+            with self.assertRaises(FaceStyleError):
+                AvatarStudioState.parse(json.dumps(invalid).encode())
+            for values in ({"path": "bad"}, {"eye_scale": 99}):
+                invalid = state.to_dict() | {"named_profiles": {"robot": {"a": values}}}
+                with self.assertRaises(FaceStyleError):
+                    AvatarStudioState.parse(json.dumps(invalid).encode())

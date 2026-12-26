@@ -186,6 +186,60 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
         self.assertEqual(400, self.request("POST", endpoint, invalid, headers=origin)[0])
         self.assertEqual(profile, json.loads(self.request("GET", "/api/style/profile/export")[2]))
 
+    def test_companion_and_preview_shared_routes(self):
+        status, headers, html = self.request("GET", "/companion")
+        self.assertEqual(200, status)
+        self.assertEqual("no-store", headers["Cache-Control"])
+        self.assertEqual("nosniff", headers["X-Content-Type-Options"])
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn(b"innerHTML", html)
+        script = self.request("GET", "/assets/companion.js")[2]
+        self.assertIn(b"dockPollExpression", script)
+        self.assertIn(b"dockPollStyle", script)
+        self.assertNotIn(b"innerHTML", script)
+        state = self.api("GET", "/api/style")
+        profile = self.api("GET", "/api/style/profile/export")
+        profile["active_style"]["glow"] = 0.9
+        profile["named_profiles"]["missing"] = {"Test": {"glow": 0.4}}
+        route = "/api/style/profile/preview"
+        origin = {"Origin": self.server.url}
+        self.assertEqual(400, self.request("POST", route, profile)[0])
+        status, _, data = self.request("POST", route, profile, headers=origin)
+        self.assertEqual(200, status)
+        self.assertEqual(["missing"], json.loads(data)["missing_packs"])
+        self.assertEqual(state["style"], self.api("GET", "/api/style")["style"])
+        self.assertFalse(self.server.store.path.exists())
+        self.assertEqual(200, self.request("POST", "/api/style/profile/save",
+            {"pack_id": "__procedural__", "name": "Prueba"}, headers=origin)[0])
+        self.assertEqual(["Prueba"], self.api("GET", "/api/style")["named_profiles"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_style_history_harness(self):
+        script = self.request("GET", "/assets/canvas.js")[2].decode("utf-8")
+        history = script[script.index("class StyleHistory"):script.index("let committedStyle")]
+        harness = history + """
+const assert = require("node:assert/strict");
+for (let i=0; i<40; i++) styleHistory.record({glow:i});
+assert.equal(styleHistory.entries.length, 30);
+assert.equal(styleHistory.index, 29);
+styleHistory.record({glow:39});
+assert.equal(styleHistory.entries.length, 30);
+assert.equal(styleHistory.peek(-1).glow, 38);
+styleHistory.accept(-1);
+assert.equal(styleHistory.peek(1).glow, 39);
+styleHistory.accept(1);
+styleHistory.accept(-1);
+styleHistory.record({glow:42});
+assert.equal(styleHistory.peek(1), undefined);
+assert.equal(styleHistory.entries.at(-1).glow, 42);
+"""
+        result = subprocess.run(["node", "-"], input=harness.encode(), capture_output=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+        dock = self.root / "companion.js"
+        dock.write_bytes(self.request("GET", "/assets/companion.js")[2])
+        result = subprocess.run(["node", "--check", str(dock)], capture_output=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+
     def test_strict_asset_allowlist_and_security_headers(self):
         for name, content_type in (
             ("app.js", "text/javascript; charset=utf-8"),
@@ -1981,17 +2035,18 @@ globalThis.fetch = async (route, options) => {
   if (route === "/api/style") {
     if (options.method === "POST") {
       const change = JSON.parse(options.body);
-      if (change.render_mode === "pack") {
+      if (change.render_mode === "pack" && Object.keys(change).length === 2) {
         assert.deepEqual(change, {render_mode:"pack", pack_id: fixtures.selected.style.pack_id});
         selectedOnServer = true;
       } else {
         assert(selectedOnServer);
-        assert.deepEqual(change, {
-          eye_scale:1, eye_spacing:1, glow:0, pack_tint_enabled:false,
-          eyewear:"none", headwear:"none", accessory_color:"#F8FAFC",
-          background_color:"#000000", show_blush:false, show_mouth:true
-        });
-        fixtures.selected.style = {...fixtures.selected.style, ...change};
+        if (change.reset_pack_style === true) {
+          fixtures.selected.style = {...fixtures.selected.style, eye_scale:1, eye_spacing:1,
+            glow:0, pack_tint_enabled:false, eyewear:"none", headwear:"none",
+            accessory_color:"#F8FAFC", background_color:"#000000", show_blush:false, show_mouth:true};
+        } else {
+          fixtures.selected.style = {...fixtures.selected.style, ...change};
+        }
       }
     }
     return {ok:true, json:async () => selectedOnServer ? fixtures.selected : fixtures.initial};
@@ -2033,11 +2088,25 @@ globalThis.fetch = async (route, options) => {
   for (const id of ["studio-emotion", "studio-intensity", "studio-speaking", "studio-live"]) {
     assert(!nodes.has(id), id);
   }
+  updateStyle({glow:0.9});
+  await styleWrites;
   $("reset-pack-style").onclick();
   await styleWrites;
   assert.equal(style.pack_id, fixtures.selected.style.pack_id);
   assert.equal(style.pack_tint_enabled, false);
   assert.equal(style.eye_scale, 1);
+  const historyLength = styleHistory.entries.length;
+  const prior = styleHistory.peek(-1);
+  assert(prior);
+  $("style-undo").onclick();
+  await styleWrites;
+  assert.deepEqual(style, prior);
+  assert.equal(styleHistory.entries.length, historyLength);
+  $("style-redo").onclick();
+  await styleWrites;
+  assert.equal(style.eye_scale, 1);
+  assert.equal(styleHistory.entries.length, historyLength);
+
   style.show_mouth = true;
   currentVariants = {neutral:1};
   assert(drawPack(100, 1, [0,0], 16, 0));

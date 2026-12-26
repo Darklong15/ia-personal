@@ -42,6 +42,7 @@ from .face_simulator import (
     FaceSimulatorError,
     FaceSimulatorServer,
     _FaceRequestHandler,
+    _STYLE_POSTS,
     _unique_fields,
     _web_asset,
     render_face_script,
@@ -820,7 +821,7 @@ class _WebChatHandler(_FaceRequestHandler):
                 return
             self._run(self._stream_post)
             return
-        if self.path in {"/api/style", "/api/expression", "/api/style/profile/import"}:
+        if self.path in {"/api/expression", *_STYLE_POSTS}:
             super().do_POST()
             return
         if self.path in {"/api/code-patches/" + action for action in ("propose", "apply", "cancel", "undo")}:
