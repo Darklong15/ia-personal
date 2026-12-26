@@ -1,5 +1,6 @@
 "use strict";
 const endpoint = "/api/expression";
+const lipSyncEndpoint = "/api/lip-sync";
 const catalogs = __CATALOGS__;
 const initial = __INITIAL__;
 const padCatalog = __PAD_CATALOG__;
@@ -63,6 +64,130 @@ const visualGlow = () => profile() === "desktop" ? style.glow : 0;
 const pointer = {x: 0, y: 0, targetX: 0, targetY: 0};
 let nextFrame = null, frameRate = 0, frameRequest = null, previousDraw = null;
 let fpsStart = null, fpsFrames = 0, fpsSmoothed = null;
+let lipTrack = null, lipRest = false, lipPolling = false;
+let audioLipTrack = null, retiredAudioId = null;
+let lipRequest = null, lipTimer = null;
+let lipPreviewId = null, lipPreviewActive = false;
+const mouthVisible = () => style.show_mouth || lipPreviewActive;
+
+function lipSamples(data, previous = null) {
+  if (!data || typeof data.playback_id !== "string" || !/^[a-f0-9]{32}$/.test(data.playback_id) ||
+      !Number.isInteger(data.duration_ms) || data.duration_ms <= 0 || data.duration_ms > 120000 ||
+      data.frame_ms !== 25) {
+    throw new Error("Invalid mouth track");
+  }
+  const amplitudes = data.amplitudes ?? previous?.amplitudes;
+  if (amplitudes !== previous?.amplitudes || !previous) {
+    if (!Array.isArray(amplitudes) || amplitudes.length !== Math.ceil(data.duration_ms / data.frame_ms) ||
+        amplitudes.some(value => !Number.isFinite(value) || value < 0 || value > 1)) {
+      throw new Error("Invalid mouth amplitudes");
+    }
+  } else if (previous.duration_ms !== data.duration_ms) {
+    throw new Error("Invalid mouth duration");
+  }
+  return amplitudes;
+}
+
+function acceptLipTrack(data, requestedAt, receivedAt, preview = false) {
+  if (data === null) {
+    lipTrack = null;
+    return;
+  }
+  if (!Number.isFinite(data?.elapsed_ms) || data.elapsed_ms < 0 || data.elapsed_ms > data.duration_ms) {
+    throw new Error("Invalid mouth offset");
+  }
+  const previous = lipTrack?.playback_id === data.playback_id ? lipTrack : null;
+  const amplitudes = lipSamples(data, previous);
+  const anchor = (requestedAt + receivedAt) / 2 - data.elapsed_ms;
+  lipTrack = {...data, amplitudes, anchor, cursor: previous?.cursor ?? 0};
+  if (preview) lipPreviewId = data.playback_id;
+  if (data.playback_id !== lipPreviewId) lipRest = true;
+}
+
+function startAudioLipSync(data, audioCtx, startTime, onRetired) {
+  const amplitudes = lipSamples(data);
+  audioLipTrack = {...data, amplitudes, audioCtx, startTime, onRetired, confirmed: false};
+  lipRest = true;
+}
+
+function confirmAudioLipSync(playbackId) {
+  if (audioLipTrack?.playback_id === playbackId) audioLipTrack.confirmed = true;
+}
+
+function stopAudioLipSync(playbackId) {
+  if (audioLipTrack?.playback_id !== playbackId) return;
+  audioLipTrack = null;
+  retiredAudioId = playbackId;
+  if (lipTrack?.playback_id === playbackId) lipTrack = null;
+  stopLipRequest();
+  pollLipSync();
+}
+
+function mouthOpening(now) {
+  if (audioLipTrack) {
+    const {audioCtx, startTime, duration_ms, frame_ms, amplitudes} = audioLipTrack;
+    const elapsed = (audioCtx.currentTime - startTime) * 1000;
+    return reducedMotion.matches || elapsed < 0 || elapsed >= duration_ms
+      ? 0 : amplitudes[Math.floor(elapsed / frame_ms)];
+  }
+  if (!lipTrack) return lipRest ? 0 : null;
+  lipTrack.cursor = Math.max(lipTrack.cursor, now - lipTrack.anchor);
+  if (lipTrack.cursor >= lipTrack.duration_ms) {
+    return lipTrack.playback_id === lipPreviewId && !lipRest ? null : 0;
+  }
+  if (reducedMotion.matches) return 0;
+  return lipTrack.amplitudes[Math.floor(lipTrack.cursor / lipTrack.frame_ms)];
+}
+
+async function pollLipSync() {
+  if (!lipPolling || lipRequest || document.visibilityState === "hidden") return;
+  clearTimeout(lipTimer);
+  const request = new AbortController();
+  lipRequest = request;
+  const timeout = setTimeout(() => request.abort(), 500);
+  const query = lipTrack ? "?playback_id=" + lipTrack.playback_id : "";
+  const confirmedAudio = audioLipTrack?.confirmed ? audioLipTrack : null;
+  const requestedAt = performance.now();
+  try {
+    const response = await fetch(lipSyncEndpoint + query, {cache: "no-store", signal: request.signal});
+    if (!response.ok) throw new Error("Mouth track unavailable");
+    const {track} = await response.json();
+    if (lipRequest === request) {
+      acceptLipTrack(track?.playback_id === retiredAudioId ? null : track, requestedAt, performance.now());
+      if (confirmedAudio && audioLipTrack === confirmedAudio && track?.playback_id !== confirmedAudio.playback_id) {
+        confirmedAudio.onRetired();
+      }
+    }
+  } catch {
+    if (lipRequest === request) lipTrack = null;
+  } finally {
+    clearTimeout(timeout);
+    if (lipRequest === request) {
+      lipRequest = null;
+      lipTimer = setTimeout(pollLipSync, 100);
+    }
+  }
+}
+
+function startLipSync() {
+  lipPolling = true;
+  pollLipSync();
+}
+
+function stopLipRequest() {
+  clearTimeout(lipTimer);
+  lipRequest?.abort();
+  lipRequest = null;
+}
+
+function showLipPreview(active) {
+  if (lipPreviewActive === active) return;
+  lipPreviewActive = active;
+  reflectExpression();
+  $("lip-sync-demo-status").textContent = !active ? "Vista previa finalizada."
+    : reducedMotion.matches ? "Vista previa en reposo con movimiento reducido."
+    : "Vista previa de pulsos y silencios.";
+}
 
 function resetFpsMonitor() {
   fpsStart = fpsSmoothed = null;
@@ -178,9 +303,16 @@ function apply(data) {
   if (contract && data.emotion !== contract.emotion) emotionSince = now;
   if (contract && lowerShades(data) !== lowerShades(contract)) shadesSince = now;
   contract = data;
+  if (!data.speaking && data.operational_state !== "speaking") lipRest = false;
   if (dockMode) { $("dock-state").textContent = data.operational_state; return; }
-  $("contract").textContent = json;
-  $("pad-vector").textContent = next.pad.map(value => value.toFixed(2)).join(" / ");
+  reflectExpression();
+}
+
+function reflectExpression() {
+  const data = lipPreviewActive
+    ? {...contract, operational_state: "speaking", speaking: true} : contract;
+  $("contract").textContent = JSON.stringify(data, null, 2);
+  $("pad-vector").textContent = target.pad.map(value => value.toFixed(2)).join(" / ");
   for (const [field, values] of Object.entries(catalogs)) {
     for (const value of values) {
       $(field + "-" + value).setAttribute("aria-pressed", String(data[field] === value));
@@ -200,10 +332,13 @@ document.addEventListener("visibilitychange", () => {
   resetFpsMonitor();
   resetPointer();
   if (document.visibilityState === "hidden") {
+    stopLipRequest();
+    lipTrack = null;
     if (frameRequest !== null) cancelAnimationFrame(frameRequest);
     frameRequest = null;
   } else {
     blinkAt = performance.now() + 2100;
+    pollLipSync();
     startFaceRender();
   }
 });
@@ -276,6 +411,30 @@ for (const field of ["intensity", "transition_ms"]) {
 }
 $("speaking").onchange = event => update({speaking: event.target.checked});
 $("fallback").onclick = () => update({emotion: "invalid-emotion"});
+const lipDemo = $("lip-sync-demo");
+if (lipDemo) lipDemo.onclick = async () => {
+  lipDemo.disabled = true;
+  const requestedAt = performance.now();
+  try {
+    const response = await fetch(lipSyncEndpoint + "/demo", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: "{}",
+    });
+    if (response.status === 409) {
+      if (!lipPreviewActive) $("lip-sync-demo-status").textContent = "Hay una reproducción activa.";
+      return;
+    }
+    if (!response.ok) throw new Error("Mouth demo unavailable");
+    const {track} = await response.json();
+    if (!track) throw new Error("Mouth demo unavailable");
+    stopLipRequest();
+    acceptLipTrack(track, requestedAt, performance.now(), true);
+    pollLipSync();
+  } catch {
+    $("lip-sync-demo-status").textContent = "No se pudo iniciar la vista previa.";
+  } finally {
+    lipDemo.disabled = false;
+  }
+};
 $("zoom").onclick = event => {
   event.currentTarget.setAttribute("aria-pressed", String(canvas.classList.toggle("zoom")));
 };
@@ -710,19 +869,20 @@ function loadedSprite(url) {
   return image.complete && image.naturalWidth && image.naturalHeight ? image : null;
 }
 
-function drawFlatPack(t) {
+function drawFlatPack(t, opening = null) {
   const {sprites, speaking_sprites: speakingSprites} = packManifest;
   const emotion = contract.emotion;
   const resting = loadedSprite(sprites[emotion]) || loadedSprite(sprites.neutral);
-  const mouth = contract.speaking
-    ? loadedSprite(speakingSprites[emotion])
+  const mouth = (opening === null ? contract.speaking : opening >= .08)
+    ? loadedSprite(speakingSprites[emotion]) ||
+      (opening !== null ? loadedSprite(speakingSprites.neutral) : null)
     : null;
-  const image = mouth && (!resting || reducedMotion.matches || profile() === "lite"
+  const image = mouth && (opening !== null || !resting || reducedMotion.matches || profile() === "lite"
     || Math.sin(t * 23) > 0) ? mouth : resting;
   if (!image) return false;
   const scale = Math.min(224 / image.naturalWidth, 224 / image.naturalHeight);
   const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
-  const bounce = !reducedMotion.matches && contract.speaking && !mouth
+  const bounce = opening === null && !reducedMotion.matches && contract.speaking && !mouth
     && profile() !== "lite" ? Math.abs(Math.sin(t * 14)) * 4 : 0;
   ctx.drawImage(image, (240 - w) / 2, (240 - h) / 2 - bounce, w, h);
   return true;
@@ -730,7 +890,8 @@ function drawFlatPack(t) {
 
 // All v2 artwork is registered to the same transparent 240 × 240 artboard.
 // Offscreen surfaces are created lazily and reused, never allocated per frame.
-let variantSurface, blendSurface, irisSurface;
+let variantSurface, blendSurface, irisSurface, mouthSurface;
+const mouthBounds = new WeakMap();
 function surface() {
   const element = document.createElement("canvas");
   element.width = element.height = 240;
@@ -865,30 +1026,74 @@ function variantLayers(override) {
   return {...layers, ...ready};
 }
 
-function drawLayerMouth(context, image, t, speaking) {
-  if (!image) return;
-  if (speaking) {
-    const opening = reducedMotion.matches || profile() === "lite"
-      ? 1 : .86 + .14 * Math.abs(Math.sin(t * 14));
-    context.save();
-    context.translate(120, 192);
-    context.scale(1, opening);
-    context.translate(-120, -192);
-    layerImage(context, image);
-    context.restore();
-  } else layerImage(context, image);
+function visibleMouthBounds(image) {
+  if (!image) return null;
+  if (mouthBounds.has(image)) return mouthBounds.get(image);
+  let bounds = null;
+  try {
+    mouthSurface ||= surface();
+    mouthSurface.clearRect(0, 0, 240, 240);
+    layerImage(mouthSurface, image);
+    const {data} = mouthSurface.getImageData(0, 0, 240, 240);
+    let left = 240, right = -1, top = 240, bottom = -1;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] < 32) continue;
+      const pixel = (i - 3) / 4;
+      const x = pixel % 240, y = Math.floor(pixel / 240);
+      left = Math.min(left, x);
+      right = Math.max(right, x);
+      top = Math.min(top, y);
+      bottom = y;
+    }
+    if (right - left >= 7 && bottom > top) bounds = {height: bottom - top + 1, centerY: (top + bottom) / 2};
+  } catch { /* An unreadable layer uses the procedural mouth. */ }
+  mouthBounds.set(image, bounds);
+  return bounds;
 }
 
-function drawLayerVariant(context, override, motion, t) {
+function drawLayerMouth(context, assets, t, amplitude) {
+  if (!mouthVisible()) return;
+  const image = assets.speaking_mouth;
+  let scale, centerY;
+  if (amplitude === null) {
+    if (!contract.speaking || !image) {
+      layerImage(context, assets.mouth);
+      return;
+    }
+    scale = reducedMotion.matches || profile() === "lite" ? 1 : .86 + .14 * Math.abs(Math.sin(t * 14));
+    centerY = 192;
+  } else {
+    if (!amplitude) {
+      if (assets.mouth) layerImage(context, assets.mouth);
+      else drawProceduralMouth(context, t, 0, 0);
+      return;
+    }
+    const bounds = image !== assets.mouth && visibleMouthBounds(image);
+    if (!bounds) {
+      drawProceduralMouth(context, t, 0, amplitude);
+      return;
+    }
+    // Normalize against visible artwork rather than the transparent artboard.
+    const peakHeight = Math.max(20, Math.min(36, 1.4 * bounds.height));
+    scale = mix(3, peakHeight, amplitude) / bounds.height;
+    centerY = bounds.centerY;
+  }
+  context.save();
+  context.translate(0, centerY);
+  context.scale(1, scale);
+  context.translate(0, -centerY);
+  layerImage(context, image);
+  context.restore();
+}
+
+function drawLayerVariant(context, override, motion, t, amplitude) {
   const layers = variantLayers(override);
   const assets = Object.fromEntries(Object.entries(layers)
     .map(([name, url]) => [name, loadedSprite(url)]));
   const primary = layers.base ? assets.base : assets.sclera;
   if (!primary) return false;
-  const speaking = Boolean(contract.speaking && layers.speaking_mouth);
   const drawSemanticLayers = () => {
-    drawLayerMouth(context, speaking ? assets.speaking_mouth
-      : style.show_mouth ? assets.mouth : null, t, speaking);
+    drawLayerMouth(context, assets, t, amplitude);
     // Semantic signals are not decorative effects and survive every profile.
     const alert = contract.operational_state === "error" || contract.emotion === "alert";
     context.save();
@@ -900,7 +1105,7 @@ function drawLayerVariant(context, override, motion, t) {
     context.restore();
   };
   const independent = style.pack_tint_enabled || style.eye_spacing !== 1
-    || (!style.show_mouth && !speaking && Boolean(layers.mouth));
+    || (!mouthVisible() && Boolean(layers.mouth || layers.speaking_mouth));
   if (profile() === "lite" && assets.lite_sprite && !independent) {
     layerImage(context, assets.lite_sprite);
     drawSemanticLayers();
@@ -986,7 +1191,7 @@ function overrideProgress(emotion, override, now) {
   return ease((now - packManifest.readySince.get(emotion)) / 160);
 }
 
-function drawLayeredPack(now, t, blink, dt, inactive, state) {
+function drawLayeredPack(now, t, blink, dt, inactive, state, opening) {
   const base = packManifest.layers;
   if (!loadedSprite(base.base || base.sclera) || (base.sclera && !loadedSprite(base.sclera))) {
     const required = [base.base || base.sclera, base.sclera].filter(Boolean);
@@ -1011,7 +1216,7 @@ function drawLayeredPack(now, t, blink, dt, inactive, state) {
     if (weight > .001) { variants.push([override, weight]); baseWeight -= weight; }
   }
   if (baseWeight > .001) variants.unshift([null, baseWeight]);
-  if (variants.length === 1) return drawLayerVariant(ctx, variants[0][0], motion, t);
+  if (variants.length === 1) return drawLayerVariant(ctx, variants[0][0], motion, t, opening);
   if (!variantSurface) variantSurface = surface();
   if (!blendSurface) blendSurface = surface();
   blendSurface.clearRect(0, 0, 240, 240);
@@ -1020,7 +1225,7 @@ function drawLayeredPack(now, t, blink, dt, inactive, state) {
   blendSurface.globalCompositeOperation = "lighter";
   for (const [override, weight] of variants) {
     variantSurface.clearRect(0, 0, 240, 240);
-    if (!drawLayerVariant(variantSurface, override, motion, t)) continue;
+    if (!drawLayerVariant(variantSurface, override, motion, t, opening)) continue;
     blendSurface.globalAlpha = weight;
     blendSurface.drawImage(variantSurface.canvas, 0, 0);
   }
@@ -1029,10 +1234,10 @@ function drawLayeredPack(now, t, blink, dt, inactive, state) {
   return true;
 }
 
-function drawPack(now, t, blink, dt, inactive, state) {
+function drawPack(now, t, blink, dt, inactive, state, opening = null) {
   if (!packManifest) return false;
   if (packManifest.render_mode !== "layered") {
-    const ready = drawFlatPack(t);
+    const ready = drawFlatPack(t, opening);
     packNotice(ready ? "" : "Sprite no disponible. Se muestran ojos procedurales.");
     return ready;
   }
@@ -1040,7 +1245,7 @@ function drawPack(now, t, blink, dt, inactive, state) {
   ctx.translate(120, 120);
   ctx.scale(style.eye_scale, style.eye_scale);
   ctx.translate(-120, -120);
-  const ready = drawLayeredPack(now, t, blink, dt, inactive, state);
+  const ready = drawLayeredPack(now, t, blink, dt, inactive, state, opening);
   if (ready) {
     const spacing = 39 + packSpacing();
     drawDetails(t, 0, spacing, false, true);
@@ -1087,11 +1292,11 @@ function roundedEye(w, h, radius, top, bottom) {
 
 const fullTurn = 2 * Math.PI;
 
-function ellipse(x, y, rx, ry, color) {
-  ctx.beginPath();
-  ctx.ellipse(x, y, rx, ry, 0, 0, fullTurn);
-  ctx.fillStyle = color;
-  ctx.fill();
+function ellipse(x, y, rx, ry, color, context = ctx) {
+  context.beginPath();
+  context.ellipse(x, y, rx, ry, 0, 0, fullTurn);
+  context.fillStyle = color;
+  context.fill();
 }
 
 function star(x, y, radius, color, points = 4) {
@@ -1464,7 +1669,7 @@ function rebound(age) {
   return age < 1 ? Math.exp(-6 * age) * Math.cos(20 * age) : 0;
 }
 
-function drawDetails(t, rhythm, spacing, mouth = true, pack = false) {
+function drawDetails(t, rhythm, spacing, mouth = true, pack = false, amplitude = null) {
   if (style.show_blush && (pack || profile() === "desktop")) {
     ctx.save();
     ctx.lineCap = "round";
@@ -1482,35 +1687,40 @@ function drawDetails(t, rhythm, spacing, mouth = true, pack = false) {
     }
     ctx.restore();
   }
-  if (!mouth || !style.show_mouth) return;
+  if (mouth && mouthVisible()) drawProceduralMouth(ctx, t, rhythm, amplitude);
+}
+
+function drawProceduralMouth(context, t, rhythm, amplitude) {
   const color = style.right_color;
-  ctx.lineWidth = 3.5;
-  ctx.lineCap = "round";
-  if (rhythm > .05) {
-    const opening = 2 + rhythm * (2 + 6 * Math.abs(Math.sin(t * 14) * Math.cos(t * 4)));
-    ellipse(120, 192, 11, opening, color);
-    ellipse(120, 192, 8, opening * .57, "#221423");
+  context.save();
+  context.lineWidth = 3.5;
+  context.lineCap = "round";
+  if (amplitude === null ? rhythm > .05 : amplitude > 0) {
+    const opening = amplitude === null
+      ? 2 + rhythm * (2 + 6 * Math.abs(Math.sin(t * 14) * Math.cos(t * 4)))
+      : 2 + 10 * amplitude;
+    ellipse(120, 192, 11, opening, color, context);
+    ellipse(120, 192, 8, opening * .57, "#221423", context);
   } else {
-    const surprise = emotionWeight("surprised") + emotionWeight("alert");
+    const surprise = amplitude === null ? emotionWeight("surprised") + emotionWeight("alert") : 0;
     if (surprise > .002) {
-      ctx.save();
-      ctx.globalAlpha *= surprise;
-      ctx.beginPath();
-      ctx.ellipse(120, 192, 5, 4 + surprise * 4, 0, 0, fullTurn);
-      ctx.strokeStyle = color;
-      ctx.stroke();
-      ctx.restore();
+      context.save();
+      context.globalAlpha *= surprise;
+      context.beginPath();
+      context.ellipse(120, 192, 5, 4 + surprise * 4, 0, 0, fullTurn);
+      context.strokeStyle = color;
+      context.stroke();
+      context.restore();
     }
-    ctx.save();
-    ctx.globalAlpha *= 1 - surprise;
+    context.globalAlpha *= 1 - surprise;
     const curve = currentPad[0] * 16;
-    ctx.beginPath();
-    ctx.moveTo(109, 191);
-    ctx.quadraticCurveTo(120, 191 + curve, 131, 191);
-    ctx.strokeStyle = color;
-    ctx.stroke();
-    ctx.restore();
+    context.beginPath();
+    context.moveTo(109, 191);
+    context.quadraticCurveTo(120, 191 + curve, 131, 191);
+    context.strokeStyle = color;
+    context.stroke();
   }
+  context.restore();
 }
 
 function drawEyewear(now, t, spacing, bob, shine) {
@@ -1795,9 +2005,10 @@ const cues = {
     const x = 89 + 46 * ((t % 1.3) / 1.3);
     stroke([[x,165],[x + 16,165]]);
   },
-  speaking: t => {
+  speaking: (t, amplitude = null) => {
     for (let i = 0; i < 5; i++) {
-      const h = 2 + 6 * Math.abs(Math.sin(t * 11 + i * .8));
+      const h = amplitude === null ? 2 + 6 * Math.abs(Math.sin(t * 11 + i * .8))
+        : amplitude * (3 + 2 * Math.min(i, 4 - i));
       const x = 104 + i * 8;
       stroke([[x,165 - h],[x,165 + h]]);
     }
@@ -1868,8 +2079,12 @@ __BEFORE_FACE__
   currentPad = pad;
   currentEmotions = Object.fromEntries(emotionNames.map((name, i) => [name, emotions[i]]));
   currentVariants = Object.fromEntries(emotionNames.map((name, i) => [name, variants[i]]));
-  const state = Object.fromEntries(states.map((name, i) => [name, weights[i]]));
   const t = reducedMotion.matches ? 0 : now / 1000;
+  const opening = mouthOpening(now);
+  showLipPreview(Boolean(lipTrack && lipTrack.playback_id === lipPreviewId
+    && lipTrack.cursor < lipTrack.duration_ms));
+  const state = Object.fromEntries(states.map((name, i) =>
+    [name, lipPreviewActive ? Number(name === "speaking") : weights[i]]));
   if (now > blinkAt + 180) blinkAt = now + 2400 + Math.random() * 2700;
   const blinkFor = offset => reducedMotion.matches ? 0
     : ease((now - blinkAt - offset) / 65) * (1 - ease((now - blinkAt - offset - 65) / 115));
@@ -1888,7 +2103,7 @@ __BEFORE_FACE__
   ctx.globalAlpha = 1;
   ctx.fillStyle = profile() === "lite" ? "#000000" : style.background_color;
   ctx.fillRect(0, 0, 240, 240);
-  if (style.render_mode === "pack" && drawPack(now, t, blink, dt, inactive, state)) return;
+  if (style.render_mode === "pack" && drawPack(now, t, blink, dt, inactive, state, opening)) return;
   drawPadBackground(inactive);
   const manga = style.shape === "manga_hero" || style.shape === "anime_shonen";
   if (profile() === "desktop" && (manga || style.shape === "comic_eyes" || style.shape === "chibi_meme")) {
@@ -1917,7 +2132,8 @@ __BEFORE_FACE__
       r * style.eye_scale * style.corner_radius / .6, top * open, bottom * open, color, i, open, gaze, t);
   }
   ctx.globalAlpha = faceOpacity * (1 - inactive);
-  drawDetails(t, rhythm, spacing);
+  const mouthRhythm = contract.speaking || contract.operational_state === "speaking" ? rhythm : 0;
+  drawDetails(t, mouthRhythm, spacing, true, false, opening);
   const shine = Math.max(state.thinking,
     emotionWeight("thinking") + emotionWeight("focused"));
   drawEyewear(now, t, spacing, bob, shine);
@@ -1927,10 +2143,12 @@ __BEFORE_FACE__
   ctx.globalAlpha = .26 * state.offline;
   stroke([[105,110],[135,110]]);
   for (const [name, draw] of Object.entries(cues)) {
-    const opacity = name === "speaking" ? rhythm * (1 - inactive) : state[name];
+    if (name === "speaking" && mouthVisible()) continue;
+    const opacity = name === "speaking"
+      ? (opening === null ? rhythm : Number(opening > 0)) * (1 - inactive) : state[name];
     if (opacity > 0) {
       ctx.globalAlpha = opacity;
-      draw(t);
+      draw(t, opening);
     }
   }
 }
@@ -1963,5 +2181,6 @@ if (dockMode) {
   apply(initial);
   dockPollStyle();
   dockPollExpression();
+  startLipSync();
   startFaceRender();
 }

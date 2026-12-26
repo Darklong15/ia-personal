@@ -1,5 +1,6 @@
 from base64 import b64decode
 from contextlib import redirect_stdout
+from html.parser import HTMLParser
 from http.client import HTTPConnection
 from io import StringIO
 import json
@@ -180,6 +181,53 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         for label in (*EMOTION_CATALOG, *OPERATIONAL_STATES):
             with self.subTest(label=label):
                 self.assertIn(f'"{label}"', html)
+
+    def test_lip_sync_demo_shares_the_expression_actions_row(self) -> None:
+        class LayoutParser(HTMLParser):
+            def __init__(self):
+                super().__init__()
+                self.stack = []
+                self.columns = []
+                self.parents = {}
+
+            def handle_starttag(self, tag, attributes):
+                attrs = dict(attributes)
+                if self.stack and self.stack[-1][1].get("class") == "layout":
+                    self.columns.append(tag)
+                if "id" in attrs:
+                    self.parents[attrs["id"]] = tuple(self.stack)
+                if tag not in {"meta", "link", "input"}:
+                    self.stack.append((tag, attrs))
+
+            def handle_endtag(self, tag):
+                if self.stack and self.stack[-1][0] == tag:
+                    self.stack.pop()
+
+        parser = LayoutParser()
+        parser.feed(self.request("GET", "/")[2].decode("utf-8"))
+        self.assertEqual(parser.columns, ["figure", "aside"])
+        row = parser.parents["lip-sync-demo"]
+        self.assertEqual(row[-1], ("div", {"class": "actions"}))
+        self.assertTrue(any(tag == "aside" for tag, _ in row))
+        self.assertIs(row[-1], parser.parents["fallback"][-1])
+        self.assertIs(row[-1], parser.parents["speaking"][-2])
+
+    def test_demo_has_strong_pulses_and_keeps_server_expression_intact(self) -> None:
+        self.post({"operational_state": "listening", "emotion": "curious"})
+        before = self.server.expression
+        headers = {"Content-Type": "application/json", "Origin": self.server.url}
+        status, _, raw = self.request("POST", "/api/lip-sync/demo", "{}", headers)
+        self.assertEqual(status, 200)
+        track = json.loads(raw)["track"]
+        self.assertEqual(track["duration_ms"], 2500)
+        self.assertEqual(track["elapsed_ms"], 0)
+        self.assertEqual(track["amplitudes"][6:20], [1.] * 14)
+        self.assertEqual(track["amplitudes"][20:35], [0.] * 15)
+        self.assertEqual(track["amplitudes"][42:55], [.95] * 13)
+        self.assertEqual(self.request("POST", "/api/lip-sync/demo", "{}", headers)[0], 409)
+        with patch("ai_workspace.lip_sync.perf_counter", return_value=track["started_at"] + 2.501):
+            self.assertIsNone(json.loads(self.request("GET", "/api/lip-sync")[2])["track"])
+        self.assertEqual(self.server.expression, before)
 
     @unittest.skipUnless(which("node"), "Node.js unavailable")
     def test_generated_canvas_script_passes_node_check(self) -> None:
@@ -514,6 +562,181 @@ assert($("fps-monitor").textContent.includes("1/24"));
 media.matches = true; resetFpsMonitor();
 for (let i = 0; i <= 15; i++) measureFps(i * 1000 / 15);
 assert($("fps-monitor").textContent.includes("15/15 FPS"));
+
+// The track follows monotonic time at each render rate, including after a long pause.
+media.matches = false;
+const playback = {playback_id: "a".repeat(32), duration_ms: 125, frame_ms: 25,
+  elapsed_ms: 0, amplitudes: [.25, .8, 0, .4, 0]};
+acceptLipTrack(playback, 2000, 2000);
+assert.equal(mouthOpening(2005), .25);
+assert.equal(mouthOpening(2030), .8);
+assert.equal(mouthOpening(2060), 0);
+const {amplitudes, ...timing} = playback;
+acceptLipTrack({...timing, elapsed_ms: 51}, 2070, 2070);
+assert.equal(mouthOpening(2070), 0); // Delayed response cannot rewind playback.
+assert.equal(mouthOpening(2095), .4);
+assert.equal(mouthOpening(2300), 0);
+acceptLipTrack({...playback, playback_id: "b".repeat(32), amplitudes: [0, .9, 0, .1, 0]},
+  2310, 2310);
+assert.equal(mouthOpening(2310), 0);
+assert.equal(mouthOpening(2340), .9);
+media.matches = true;
+assert.equal(mouthOpening(2340), 0);
+media.matches = false;
+assert.equal(mouthOpening(2390), .1);
+acceptLipTrack(null, 2390, 2390);
+assert.equal(mouthOpening(2390), 0);
+
+style.show_mouth = true;
+operations = [];
+drawDetails(0, 1, 39, true, false, .75);
+assert(operations.some(op => op[1] === "ellipse" && op[2] === 120 && op[5] === 9.5));
+operations = [];
+drawDetails(0, 1, 39, true, false, 0);
+assert(!operations.some(op => op[1] === "ellipse"));
+assert(operations.some(op => op[1] === "quadraticCurveTo"));
+base.naturalWidth = 240;
+currentVariants = {};
+// Match Anime Violet's shallow, full-artboard speaking asset.
+let mouthReads = 0;
+const probe = new Uint8ClampedArray(240 * 240 * 4);
+for (let y = 188; y < 194; y++) {
+  for (let x = 105; x < 135; x++) probe[(y * 240 + x) * 4 + 3] = 255;
+}
+mouthSurface = mockContext("mouth-probe");
+mouthSurface.getImageData = () => { mouthReads++; return {data: probe}; };
+for (const performanceProfile of ["desktop", "embedded", "lite"]) {
+  style.performance_profile = performanceProfile;
+  for (const [amplitude, height] of [[.5, 11.5], [1, 20]]) {
+    operations = [];
+    assert(drawPack(2410, 0, [0, 0], 16, 0, undefined, amplitude));
+    assert(drawNames().includes(url("speaking_mouth")));
+    assert(operations.some(op => op[0] === "main" && op[1] === "scale"
+      && op[2] === 1 && Math.abs(op[3] * 6 - height) < 1e-9));
+  }
+}
+assert.equal(mouthReads, 1);
+operations = [];
+assert(drawPack(2420, 0, [0, 0], 16, 0, undefined, 0));
+assert(drawNames().includes(url("mouth")) && !drawNames().includes(url("speaking_mouth")));
+const proceduralMouth = () => operations.filter(op => op[1] === "ellipse"
+  && op[2] === 120 && op[3] === 192);
+for (const key of ["empty", "dot", "absent"]) {
+  packManifest.layers.speaking_mouth = key === "absent" ? undefined : url(key);
+  probe.fill(0);
+  if (key === "dot") probe[(192 * 240 + 120) * 4 + 3] = 255;
+  operations = [];
+  assert(drawPack(2430, 0, [0, 0], 16, 0, undefined, 1));
+  assert.equal(proceduralMouth()[0][5], 12);
+  assert(!operations.some(op => op[0] !== "mouth-probe" && op[1] === "drawImage"
+    && [url(key), url("mouth")].includes(op[2])));
+  operations = [];
+  assert(drawPack(2440, 0, [0, 0], 16, 0, undefined, 0));
+  assert.equal(proceduralMouth().length, 0);
+  assert(drawNames().includes(url("mouth")));
+}
+packManifest.layers.speaking_mouth = url("speaking_mouth");
+style.show_mouth = false;
+operations = [];
+assert(drawPack(2450, 0, [0, 0], 16, 0, undefined, .5));
+assert(!drawNames().includes(url("mouth")) && !drawNames().includes(url("speaking_mouth")));
+assert.equal(proceduralMouth().length, 0);
+
+packManifest = {prefix, images: new Map(), sprites: {neutral: url("rest")},
+  speaking_sprites: {neutral: url("speaking")}};
+operations = [];
+assert(drawFlatPack(0, .5));
+assert(drawFlatPack(0, 0));
+assert.deepEqual(drawNames(), [url("speaking"), url("rest")]);
+
+style = {...style, render_mode: "eyes", performance_profile: "desktop", shape: "rounded"};
+apply({...initial, operational_state: "speaking", speaking: true});
+acceptLipTrack({...playback, elapsed_ms: 25}, 3000, 3000);
+const frame = now => { nextFrame = null; operations = []; render(now); };
+const speakingBars = () => operations.filter((op, i) => op[1] === "moveTo"
+  && [104, 112, 120, 128, 136].includes(op[2])
+  && operations[i + 1]?.[1] === "lineTo" && operations[i + 1][2] === op[2]
+  && Math.abs(op[3] + operations[i + 1][3] - 330) < 1e-6);
+style.show_mouth = true;
+frame(3005);
+assert.equal(proceduralMouth()[0][5], 10);
+assert.equal(speakingBars().length, 0);
+style.show_mouth = false;
+frame(3010);
+assert.equal(proceduralMouth().length, 0);
+assert.equal(speakingBars().length, 5);
+frame(3030);
+assert.equal(speakingBars().length, 0);
+
+// Browser playback follows AudioContext even when RAF jumps or audio pauses.
+const audioCtx = {currentTime: 9.99};
+startAudioLipSync(playback, audioCtx, 10, () => assert.fail("Unexpected retirement"));
+assert.equal(mouthOpening(9000), 0);
+audioCtx.currentTime = 10.031;
+assert.equal(mouthOpening(12000), .8);
+assert.equal(mouthOpening(50000), .8);
+acceptLipTrack({...playback, elapsed_ms: 70}, 50000, 50000);
+assert.equal(mouthOpening(51000), .8);
+stopLipRequest();
+lipTrack = null;
+assert.equal(mouthOpening(52000), .8);
+reducedMotion.matches = true;
+assert.equal(mouthOpening(52000), 0);
+reducedMotion.matches = false;
+audioCtx.currentTime = 10.051;
+assert.equal(mouthOpening(53000), 0);
+audioCtx.currentTime = 10.076;
+assert.equal(mouthOpening(54000), .4);
+audioCtx.currentTime = 10.126;
+assert.equal(mouthOpening(54000), 0);
+stopAudioLipSync(playback.playback_id);
+acceptLipTrack({...playback, elapsed_ms: 25}, 55000, 55000);
+assert.equal(mouthOpening(55001), .8);
+
+// Returning from a hidden tab drops cached samples and fetches a fresh offset.
+(async () => {
+  const prior = {...initial, operational_state: "listening"};
+  apply(prior);
+  globalThis.fetch = async (route, options) => {
+    assert.equal(route, "/api/lip-sync/demo");
+    assert.equal(options.method, "POST");
+    return {ok: true, json: async () => ({track: {...playback, playback_id: "d".repeat(32),
+      duration_ms: 2500, amplitudes: [...Array(10).fill(1), ...Array(90).fill(0)]}})};
+  };
+  await $("lip-sync-demo").onclick();
+  const demoStart = lipTrack.anchor;
+  frame(demoStart + 100);
+  assert.equal($("speaking").checked, true);
+  assert.equal(JSON.parse($("contract").textContent).operational_state, "speaking");
+  assert.equal(proceduralMouth()[0][5], 12);
+  assert.equal(speakingBars().length, 0);
+  assert.equal(style.show_mouth, false);
+  assert.equal(contract, prior);
+  frame(demoStart + 400);
+  assert.equal(proceduralMouth().length, 0);
+  assert.equal($("speaking").checked, true);
+  frame(demoStart + 2501);
+  assert.deepEqual(JSON.parse($("contract").textContent), prior);
+  assert.equal($("speaking").checked, false);
+
+  let requests = 0;
+  globalThis.fetch = async route => {
+    assert.equal(route, "/api/lip-sync");
+    requests++;
+    return {ok: true, json: async () => ({track: {...playback, playback_id: "e".repeat(32), elapsed_ms: 66}})};
+  };
+  lipPolling = true;
+  document.visibilityState = "hidden";
+  listeners.visibilitychange();
+  assert.equal(lipTrack, null);
+  document.visibilityState = "visible";
+  listeners.visibilitychange();
+  await new Promise(setImmediate);
+  clearTimeout(lipTimer);
+  assert.equal(requests, 1);
+  assert.equal(lipTrack.playback_id, "e".repeat(32));
+  assert.equal(mouthOpening(performance.now()), 0);
+})().catch(error => { console.error(error); process.exitCode = 1; });
 """
         checked = subprocess.run(
             ["node", "-"], input=harness.encode("utf-8"), capture_output=True, timeout=10,

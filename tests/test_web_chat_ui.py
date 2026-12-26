@@ -613,14 +613,18 @@ assert.equal(palette.open, false);
     def test_stream_voice_phase_and_remote_policy(self):
         bridge = self.server.session.bridge
         bridge.set_voice_mode("piper")
-        with patch.object(bridge, "_synthesize_voice", return_value=b"audio") as synth, \
+        audio = _pcm_wav()
+        with patch.object(bridge, "_synthesize_voice", return_value=audio) as synth, \
                 patch.object(bridge, "audio_player") as player:
             events = self.chat_stream({"text": "consulta"})
+            wav_url = "/api/lip-sync/wav?playback_id=" + events[-1]["playback"]["playback_id"]
+            self.assertEqual(self.request("GET", wav_url)[2], audio)
         phases = [event["phase"] for event in events if event["type"] == "activity"]
         self.assertEqual(phases, ["reading_context", "thinking", "streaming", "synthesizing_voice", "done"])
-        self.assertTrue(events[-1]["voice_played"])
+        self.assertFalse(events[-1]["voice_played"])
+        self.assertIsNone(events[-1]["voice_warning"])
         synth.assert_called_once()
-        player.assert_called_once_with(b"audio")
+        player.assert_not_called()
         bridge.set_voice_mode("off")
         self.api("POST", "/api/workspaces", {
             "name": "private-stream", "tone": "work", "privacy_level": "private-context",
@@ -632,6 +636,115 @@ assert.equal(palette.open, false);
         }}, status=409)
         for executor in self.executors.values():
             executor.assert_not_called()
+
+    def test_stream_disconnect_during_synthesis_discards_browser_voice(self):
+        session = self.server.session
+        bridge = session.bridge
+        bridge.set_voice_mode("piper")
+        entered, release = Event(), Event()
+
+        def synthesize(*_):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return _pcm_wav()
+
+        with patch.object(bridge, "_synthesize_voice", side_effect=synthesize), \
+                patch.object(bridge, "audio_player") as player:
+            connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+            try:
+                connection.request("POST", "/api/chat/stream", json.dumps({"text": "consulta"}),
+                                   {"Content-Type": "application/json", "Origin": self.server.url})
+                with connection.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue(entered.wait(2))
+                    cancel, released = session._active_stream
+                self.assertTrue(cancel.wait(2))
+            finally:
+                connection.close()
+                release.set()
+            self.assertTrue(released.wait(2))
+            self.assertIsNone(bridge._browser_voice)
+            self.assertIsNone(bridge.mouth_tracks.snapshot()["track"])
+        player.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_browser_voice_schedules_audio_and_canvas_together_and_releases_on_cancel(self):
+        app = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        voice = app[app.index("const voicePlaybackEndpoint"):app.index("const activityLabels")]
+        harness = """
+const assert = require("node:assert/strict");
+const lipSyncEndpoint = "/api/lip-sync", id = "a".repeat(32);
+let voiceContext = null, browserVoice = null, chatStreamController = null;
+const status = {}, scheduled = new Map(), events = [];
+let sequence = 0;
+const setTimeout = (callback, delay) => { scheduled.set(++sequence, callback); return sequence; };
+const clearTimeout = key => scheduled.delete(key);
+const syncControls = () => {};
+const $ = name => name === "chat-voice" ? {value: "piper"} : status;
+const source = {
+  connect(destination) { assert.equal(destination, context.destination); },
+  start(time) { events.push(["source", time]); },
+  stop() { events.push(["stop"]); },
+  disconnect() {}
+};
+const buffer = new ArrayBuffer(64);
+const context = {
+  state: "suspended", currentTime: 12, destination: {},
+  async resume() { this.state = "running"; },
+  async decodeAudioData(bytes) { assert.equal(bytes, buffer); return {duration: 1}; },
+  createBufferSource() { return source; }
+};
+const window = {AudioContext: function() { return context; }, addEventListener() {}};
+const startAudioLipSync = (track, clock, time) => {
+  assert.equal(track.playback_id, id);
+  assert.equal(clock, context);
+  events.push(["canvas", time]);
+};
+const stopAudioLipSync = playbackId => events.push(["rest", playbackId]);
+const confirmAudioLipSync = playbackId => events.push(["confirmed", playbackId]);
+const api = async (path, data) => events.push(["started", path, data]);
+const fetch = async (path, options) => {
+  if (options.method === "POST") {
+    assert.equal(options.keepalive, true);
+    events.push(["released", path, JSON.parse(options.body).playback_id]);
+    return {};
+  }
+  assert.equal(path, "/api/lip-sync/wav?playback_id=" + id);
+  assert.equal(options.mode, "same-origin");
+  return {ok: true, headers: new Headers({"Content-Type": "audio/wav"}), arrayBuffer: async () => buffer};
+};
+""" + voice + """
+(async () => {
+  const audio = prepareBrowserAudio();
+  assert.equal(audio, context);
+  assert.equal(audio.state, "running");
+  await playBrowserVoice({playback_id: id}, audio);
+  assert.deepEqual(events, [["canvas", 12.03], ["source", 12.03]]);
+  context.currentTime = 12.047;
+  const [key, announce] = scheduled.entries().next().value;
+  scheduled.delete(key);
+  await announce();
+  const [, path, data] = events[2];
+  assert.equal(path, "/api/lip-sync/playback");
+  assert.equal(data.playback_id, id);
+  assert(Math.abs(data.elapsed_ms - 17) < 1e-5);
+  assert.deepEqual(events[3], ["confirmed", id]);
+  stopBrowserVoice();
+  assert.deepEqual(events.slice(4), [["stop"], ["rest", id], ["released", path, id]]);
+  assert.equal(browserVoice, null);
+  assert.equal(scheduled.size, 0);
+
+  context.state = "suspended";
+  events.length = 0;
+  await playBrowserVoice({playback_id: id}, context);
+  assert.deepEqual(events, [["rest", id], ["released", path, id]]);
+  assert.match(status.textContent, /No se pudo reproducir/);
+  assert.equal(browserVoice, null);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
 
     @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
     def test_stream_reader_never_replays_an_interrupted_turn(self):
@@ -691,6 +804,7 @@ $("prompt").value = "conservar borrador";
 const message = () => { const node = element("article"); bubbles.push(node); return node; };
 const activeRoute = () => ({}), codeSelection = () => null;
 const nearMessagesEnd = () => true, scrollMessages = () => {}, syncControls = () => {};
+const prepareBrowserAudio = () => null, stopBrowserVoice = () => {};
 const chatAction = async action => {
   try { await action(); } catch(error) { $("chat-status").textContent = error.message; }
 };
@@ -1227,6 +1341,19 @@ global.fetch = async () => {
         self.mic.record.side_effect = OSError(str(self.root))
         self.api("POST", "/api/mic/start", {}, status=503)
         self.assertEqual(self.api("GET", "/api/expression")["operational_state"], "error")
+
+    def test_mic_reply_exposes_wav_for_browser_playback(self):
+        bridge = self.server.session.bridge
+        bridge.set_voice_mode("piper")
+        audio = _pcm_wav()
+        with patch.object(bridge, "_synthesize_voice", return_value=audio), \
+                patch.object(bridge, "audio_player") as player:
+            self.api("POST", "/api/mic/start", {})
+            turn = self.api("POST", "/api/mic/stop", {})
+            self.assertEqual(turn["transcript"], "Mensaje del micrófono")
+            wav_url = "/api/lip-sync/wav?playback_id=" + turn["playback"]["playback_id"]
+            self.assertEqual(self.request("GET", wav_url)[2], audio)
+        player.assert_not_called()
 
 
 class _OllamaHandler(BaseHTTPRequestHandler):
