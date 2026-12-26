@@ -286,7 +286,7 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         self._json(200, self._style_payload(style))
 
     def _style_payload(self, style: FaceStyleConfig) -> dict[str, object]:
-        packs = self.server.packs.list_packs()
+        packs, diagnostics = self.server.packs.studio_snapshot()
         if style.render_mode == "pack" and all(pack.pack_id != style.pack_id for pack in packs):
             style = replace(style, render_mode="eyes", pack_id=None)
         return {
@@ -297,6 +297,7 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             "headwear_styles": HEADWEAR_STYLES,
             "performance_profiles": PERFORMANCE_PROFILES,
             "packs": [pack.to_dict() for pack in packs],
+            "packs_diagnostics": diagnostics,
         }
 
     def _serve_pack(self, path: str) -> None:

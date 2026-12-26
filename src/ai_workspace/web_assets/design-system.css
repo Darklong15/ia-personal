@@ -300,3 +300,9 @@ kbd { border: 1px solid var(--edge); border-radius: 5px; padding: 2px 4px; }
 }
 #appearance-controls #profile-note { color: var(--muted); margin: 0; }
 #appearance-controls #performance_profile { max-width: 100%; }
+
+#appearance-controls .pack-gallery { display: grid; grid-template-columns: repeat(auto-fill,minmax(105px,1fr)); gap: 8px; }
+#appearance-controls .pack-card { display: grid; gap: 4px; text-align: center; overflow-wrap: anywhere; }
+#appearance-controls .pack-preview { position: relative; display: block; aspect-ratio: 1; background: #000; border-radius: 5px; overflow: hidden; }
+#appearance-controls .pack-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+#appearance-controls .studio-note { color: var(--warning); font-size: .85rem; }

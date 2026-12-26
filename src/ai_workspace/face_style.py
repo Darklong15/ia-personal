@@ -95,6 +95,7 @@ class FaceStyleConfig:
     show_blush: bool = False
     show_mouth: bool = False
     performance_profile: str = "desktop"
+    pack_tint_enabled: bool = False
 
     def __post_init__(self) -> None:
         for field, choices in (
@@ -115,7 +116,7 @@ class FaceStyleConfig:
             value = getattr(self, field)
             if type(value) is not str or not _COLOR.fullmatch(value):
                 raise FaceStyleError(f"{field} must use #RRGGBB")
-        for field in ("show_blush", "show_mouth"):
+        for field in ("show_blush", "show_mouth", "pack_tint_enabled"):
             if type(getattr(self, field)) is not bool:
                 raise FaceStyleError(f"{field} must be a boolean")
         for field, (minimum, maximum) in STYLE_RANGES.items():
@@ -498,7 +499,7 @@ class CharacterPackRegistry:
             return ()
         return tuple(pack for pack_id in entries if (pack := self.load(pack_id)) is not None)
 
-    def validate(self) -> dict[str, object]:
+    def validate(self, *, _loaded: list[CharacterPack] | None = None) -> dict[str, object]:
         """Inspect every candidate pack without writing files or revealing OS paths."""
         packs: list[dict[str, object]] = []
         issues: list[dict[str, object]] = []
@@ -543,6 +544,8 @@ class CharacterPackRegistry:
             except (OSError, RuntimeError):
                 issue(pack_id, "pack_unreadable", "Pack file or directory is unreadable")
                 continue
+            if _loaded is not None:
+                _loaded.append(pack)
             packs.append({
                 "pack_id": pack.pack_id, "schema_version": pack.schema_version,
                 "render_mode": pack.render_mode, "layer_count": len(pack.layers),
@@ -571,6 +574,20 @@ class CharacterPackRegistry:
                         warn("duplicate_mouth_asset", "Resting and speaking mouth use the same asset",
                              **details)
         return {"valid": not issues, "packs": packs, "issues": issues, "warnings": warnings}
+
+    def studio_snapshot(self) -> tuple[list[CharacterPack], dict[str, object]]:
+        """One strict scan; expose only fixed codes and aggregate counts."""
+        loaded: list[CharacterPack] = []
+        report = self.validate(_loaded=loaded)
+        codes = [issue["code"] for issue in report["issues"]]
+        status = next((code for code in codes if code.startswith("packs_directory_")), "ready")
+        invalid = sum(not code.startswith("packs_directory_") for code in codes)
+        return loaded, {
+            "directory_status": status,
+            "valid_count": len(loaded),
+            "invalid_count": invalid,
+            "codes": sorted(set(codes)),
+        }
 
     def effective_style(self, style: FaceStyleConfig) -> FaceStyleConfig:
         if style.render_mode == "pack" and self.load(style.pack_id) is None:

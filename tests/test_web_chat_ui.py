@@ -320,6 +320,22 @@ nextTimer(); assert.deepEqual(displayed, work);
         js = self.request("GET", "/assets/app.js")[2]
         css = self.request("GET", "/assets/design-system.css")[2]
         self.assertIn(b'$("appearance-controls").append($("style-title").closest("section"))', js)
+        face_css = self.request("GET", "/assets/face.css")[2]
+        canvas_js = self.request("GET", "/assets/canvas.js")[2]
+        for removed in (b"studio-preview", b"studio-emotion", b"studio-intensity",
+                        b"studio-speaking", b"studio-live", b"previewStudio",
+                        b"endStudioPreview", "Probar expresión".encode(),
+                        b"Volver al estado real"):
+            for content in (html, css, face_css, js, canvas_js):
+                self.assertNotIn(removed, content)
+        for control in ("reset-pack-style", "refresh-style", "pack-gallery", "pack_tint_enabled"):
+            self.assertIn(control, ids)
+            self.assertIn("workspace-companion", ids[control][2])
+        self.assertIn(b"Restaurar valores del pack", html)
+        self.assertIn(b"Actualizar packs", html)
+        self.assertRegex(html, rb'<div class="actions"><button id="reset-pack-style"[^>]*>[^<]+</button>\s*<button id="refresh-style"')
+        self.assertIn(b'class="wide pack-tint-toggle"', html)
+        self.assertRegex(face_css, rb"\.style-grid label\.pack-tint-toggle\s*\{\s*justify-content:\s*flex-start;")
         for control in ("presets", "shape", "left_color", "eyewear", "headwear", "pack_id",
                         "performance_profile", "profile-note"):
             self.assertIn(control, ids)
@@ -1848,10 +1864,17 @@ class DefaultCharacterPackHttpTests(_HttpClient, unittest.TestCase):
                         self.assertIn("img-src 'self'", headers["Content-Security-Policy"])
                         self.assertIn(b'id="pack_id"', html)
                         self.assertIn(b'id="refresh-style"', html)
+                        for control in (b"pack-gallery", b"packs-diagnostics", b"pack_tint_enabled",
+                                        b"reset-pack-style", b"refresh-style"):
+                            self.assertIn(b'id="' + control + b'"', html)
+                        self.assertNotIn(b"studio-preview", html)
+                        self.assertNotIn("Probar expresión".encode(), html)
                         initial_style = self.api("GET", "/api/style")
                         self.assertEqual(list(names), [
                             pack["pack_id"] for pack in initial_style["packs"]
                         ])
+                        self.assertEqual(len(names), initial_style["packs_diagnostics"]["valid_count"])
+                        self.assertNotIn(str(project), json.dumps(initial_style["packs_diagnostics"]))
                         for name in names:
                             status, _, body = self.request("POST", "/api/style", {
                                 "render_mode": "pack", "pack_id": name,
@@ -1931,10 +1954,19 @@ globalThis.Image = class {
 globalThis.fetch = async (route, options) => {
   if (route === "/api/style") {
     if (options.method === "POST") {
-      assert.deepEqual(JSON.parse(options.body), {
-        render_mode:"pack", pack_id: fixtures.selected.style.pack_id
-      });
-      selectedOnServer = true;
+      const change = JSON.parse(options.body);
+      if (change.render_mode === "pack") {
+        assert.deepEqual(change, {render_mode:"pack", pack_id: fixtures.selected.style.pack_id});
+        selectedOnServer = true;
+      } else {
+        assert(selectedOnServer);
+        assert.deepEqual(change, {
+          eye_scale:1, eye_spacing:1, glow:0, pack_tint_enabled:false,
+          eyewear:"none", headwear:"none", accessory_color:"#F8FAFC",
+          background_color:"#000000", show_blush:false, show_mouth:true
+        });
+        fixtures.selected.style = {...fixtures.selected.style, ...change};
+      }
     }
     return {ok:true, json:async () => selectedOnServer ? fixtures.selected : fixtures.initial};
   }
@@ -1962,6 +1994,25 @@ globalThis.fetch = async (route, options) => {
   assert.equal($("pack_id").disabled, false);
   assert.equal($("pack_id").value, fixtures.selected.style.pack_id);
   apply(initial);
+  assert.equal(packCards.size, fixtures.initial.packs.length);
+  // Direct expression updates from the live event stream must reach the avatar.
+  const live = {...initial, emotion:"happy", intensity:.6, speaking:true};
+  apply(live);
+  assert.equal(contract.emotion, "happy");
+  assert.equal(contract.intensity, .6);
+  assert.equal($("speaking").checked, true);
+  assert.equal(JSON.parse($("contract").textContent).emotion, "happy");
+  apply(initial);
+  assert.deepEqual(contract, initial);
+  for (const id of ["studio-emotion", "studio-intensity", "studio-speaking", "studio-live"]) {
+    assert(!nodes.has(id), id);
+  }
+  $("reset-pack-style").onclick();
+  await styleWrites;
+  assert.equal(style.pack_id, fixtures.selected.style.pack_id);
+  assert.equal(style.pack_tint_enabled, false);
+  assert.equal(style.eye_scale, 1);
+  style.show_mouth = true;
   currentVariants = {neutral:1};
   assert(drawPack(100, 1, [0,0], 16, 0));
   for (const name of ["sclera","iris_left","iris_right","highlights","eyelids","brows",
