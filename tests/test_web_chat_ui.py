@@ -161,6 +161,31 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
         self.assertEqual(re.findall(rb'<link rel="stylesheet" href="([^"]+)">', html),
                          [b"/assets/face.css", b"/assets/design-system.css"])
 
+    def test_avatar_profile_shared_with_simulator_and_secure_import(self):
+        from ai_workspace.face_simulator import FaceSimulatorServer
+
+        status, _, raw = self.request("GET", "/api/style/profile/export")
+        self.assertEqual(200, status)
+        profile = json.loads(raw)
+        profile["active_style"]["show_fps"] = True
+        profile["active_style"]["eye_spacing"] = 1.2
+        profile["pack_overrides"]["not_installed"] = {"glow": 0.3}
+        endpoint = "/api/style/profile/import"
+        origin = {"Origin": self.server.url}
+        self.assertEqual(400, self.request("POST", endpoint, profile)[0])
+        self.assertEqual(400, self.request("POST", endpoint, profile, headers={"Origin": "null"})[0])
+        status, _, raw = self.request("POST", endpoint, profile, headers=origin)
+        self.assertEqual(200, status)
+        result = json.loads(raw)
+        self.assertEqual(["not_installed"], result["warnings"])
+        self.assertNotIn(str(self.root), raw.decode())
+        with FaceSimulatorServer(self.server.config) as simulator:
+            self.assertTrue(simulator.style.show_fps)
+            self.assertEqual(1.2, simulator.style.eye_spacing)
+        invalid = profile | {"pack_overrides": {"bad/path": {}}}
+        self.assertEqual(400, self.request("POST", endpoint, invalid, headers=origin)[0])
+        self.assertEqual(profile, json.loads(self.request("GET", "/api/style/profile/export")[2]))
+
     def test_strict_asset_allowlist_and_security_headers(self):
         for name, content_type in (
             ("app.js", "text/javascript; charset=utf-8"),
@@ -419,6 +444,7 @@ const document = {querySelectorAll: () => navs, activeElement: null,
 const window = {matchMedia: () => ({matches: false, addEventListener() {}})};
 const localStorage = {getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value)};
 let workspaceState = null;
+const style = {show_fps: false};
 const requestTrokoView = view => views.push(view);
 const memoryAction = () => {};
 $("workspace-mode").options = [{value: "development", textContent: "Desarrollo"}];

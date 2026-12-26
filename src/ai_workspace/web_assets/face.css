@@ -45,3 +45,7 @@ select { color: inherit; background: #1a272d; border: 1px solid #43606b;
 .pack-preview { position: relative; display: block; aspect-ratio: 1; background: #000; border-radius: 5px; overflow: hidden; }
 .pack-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .studio-note { color: #ffb295; }
+
+#fps-monitor { margin: 6px 0; font-size: .8rem; color: #b9ccd3; font-variant-numeric: tabular-nums; }
+#fps-monitor:not([hidden]) { display: block; }
+#avatar-profile-status:empty { display: none; }

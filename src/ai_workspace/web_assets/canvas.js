@@ -61,6 +61,32 @@ const profile = () => Object.hasOwn(profileRates, style.performance_profile)
 const visualGlow = () => profile() === "desktop" ? style.glow : 0;
 const pointer = {x: 0, y: 0, targetX: 0, targetY: 0};
 let nextFrame = null, frameRate = 0, frameRequest = null, previousDraw = null;
+let fpsStart = null, fpsFrames = 0, fpsSmoothed = null;
+
+function resetFpsMonitor() {
+  fpsStart = fpsSmoothed = null;
+  fpsFrames = 0;
+}
+
+function measureFps(now) {
+  if (!style.show_fps) return;
+  if (fpsStart === null || now - fpsStart > 2000) {
+    fpsStart = now;
+    fpsFrames = 0;
+    fpsSmoothed = null;
+    return;
+  }
+  fpsFrames++;
+  const elapsed = now - fpsStart;
+  if (elapsed < 500) return;
+  const actual = 1000 * fpsFrames / elapsed;
+  fpsSmoothed = fpsSmoothed === null ? actual : .65 * fpsSmoothed + .35 * actual;
+  const target = reducedMotion.matches ? 15 : profileRates[profile()];
+  $("fps-monitor").textContent = Math.round(fpsSmoothed) + "/" + target +
+    " FPS · " + profile() + " · caché: " + (packManifest?.tints?.size || 0) + "/24";
+  fpsStart = now;
+  fpsFrames = 0;
+}
 
 function frameDue(now) {
   if (document.visibilityState === "hidden") return false;
@@ -169,6 +195,7 @@ canvas.addEventListener("pointermove", updatePointer);
 canvas.addEventListener("pointerleave", resetPointer);
 document.addEventListener("visibilitychange", () => {
   nextFrame = previousDraw = null;
+  resetFpsMonitor();
   resetPointer();
   if (document.visibilityState === "hidden") {
     if (frameRequest !== null) cancelAnimationFrame(frameRequest);
@@ -258,7 +285,7 @@ const styleLabels = {
 const styleFields = [
   "shape", "eyewear", "headwear", "left_color", "right_color", "alert_color",
   "background_color", "accessory_color", "show_blush", "show_mouth", "performance_profile",
-  "pack_tint_enabled", ...Object.keys(styleSliders)
+  "pack_tint_enabled", "show_fps", ...Object.keys(styleSliders)
 ];
 let styleWrites = Promise.resolve();
 
@@ -349,7 +376,13 @@ function showPackDiagnostics(diagnostics) {
 function applyStyle(data, refreshPack) {
   const previousId = style.render_mode === "pack" ? style.pack_id : null;
   const previousProfile = profile();
+  const previousMonitor = style.show_fps;
   style = data.style;
+  if (previousMonitor !== style.show_fps || previousProfile !== profile()) {
+    resetFpsMonitor();
+    $("fps-monitor").hidden = !style.show_fps;
+    $("fps-monitor").textContent = style.show_fps ? "Midiendo FPS…" : "";
+  }
   if (previousProfile !== profile()) {
     nextFrame = previousDraw = null;
     resetPointer();
@@ -448,11 +481,52 @@ $("render_mode").onchange = event => updateStyle(event.target.value === "pack" ?
   render_mode: "pack", pack_id: $("pack_id").value || availablePacks[0].pack_id
 } : {render_mode: "eyes"});
 $("refresh-style").onclick = () => updateStyle();
-$("reset-pack-style").onclick = () => updateStyle({
-  eye_scale: 1, eye_spacing: 1, glow: 0, pack_tint_enabled: false,
-  eyewear: "none", headwear: "none", accessory_color: "#F8FAFC",
-  background_color: "#000000", show_blush: false, show_mouth: true
+$("reset-pack-style").onclick = () => updateStyle({reset_pack_style: true});
+const profileLimit = 128 * 1024;
+function profileAction(action) {
+  styleWrites = styleWrites.then(async () => {
+    const status = $("avatar-profile-status");
+    status.textContent = "";
+    try {
+      await action(status);
+    } catch {
+      status.textContent = "No se pudo procesar el perfil. Comprueba el archivo y los permisos.";
+    }
+  });
+}
+$("export-profile").onclick = () => profileAction(async status => {
+  const response = await fetch(styleEndpoint + "/profile/export", {cache: "no-store"});
+  if (!response.ok) throw new Error("Profile export failed");
+  const blob = await response.blob();
+  if (blob.size > profileLimit) throw new Error("Profile size");
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "avatar-studio-profile.json";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  status.textContent = "Perfil exportado.";
 });
+$("import-profile").onclick = () => $("profile-file").click();
+$("profile-file").onchange = event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  profileAction(async status => {
+    if (!file.size || file.size > profileLimit) throw new Error("Profile size");
+    const response = await fetch(styleEndpoint + "/profile/import", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: await file.text()
+    });
+    if (!response.ok) throw new Error("Profile import failed");
+    const data = await response.json();
+    applyStyle(data, true);
+    status.textContent = data.warnings?.length
+      ? "Perfil importado. Packs no instalados: " + data.warnings.join(", ")
+      : "Perfil importado.";
+  });
+};
 updateStyle();
 
 async function loadPack(id, generation) {
@@ -1651,6 +1725,7 @@ function render(now) {
   const dt = previousDraw === null ? 0 : Math.min(100, now - previousDraw);
   previousDraw = now;
 __BEFORE_FACE__
+  if (style.show_fps) measureFps(now);
   const {eyes, weights, rhythm, pad, emotions, variants} = sample(now);
   currentPad = pad;
   currentEmotions = Object.fromEntries(emotionNames.map((name, i) => [name, emotions[i]]));

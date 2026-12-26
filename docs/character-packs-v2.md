@@ -158,3 +158,43 @@ shared geometry, tint, glow, background and accessories, not the pack itself.
 The standalone simulator retains its own expression controls. In chat-ui,
 the avatar follows the live expression state. Reduced motion disables
 time-based animation.
+
+
+## Avatar Studio Pro (D4.1)
+
+Both interfaces automatically load and save the same local state:
+`.ai-workspace/face/avatar-studio-state.json`. It sits beside the packs
+directory, anchored by the same project-root resolution. An explicit
+`--packs-dir` uses its parent; `--avatar-state-dir` explicitly isolates the state
+directory (use a temporary directory for testing). Startup CLI style options
+serve as the fallback when no valid saved state exists. No state file is
+written until a style change or profile import succeeds.
+
+The state and portable JSON profile have schema version `"1.0"`:
+
+- `active_style`: complete validated FaceStyleConfig, including `show_fps`.
+- `pack_overrides`: map of pack IDs to validated customization fields.
+  Geometry, colors, tint, accessories, blush, mouth and performance settings
+  are saved independently; the monitor is a shared studio preference.
+
+Changes are committed atomically on control change (sliders preview locally
+while dragging). Pack selection restores its own overrides; an uncustomized
+pack starts from neutral defaults. Restore writes neutral overrides for the
+active pack. A corrupt or missing state falls back safely to the startup
+style. Simultaneous independent processes use atomic last-writer-wins saves;
+each new mutation reloads the latest saved state.
+
+Export/import use `GET /api/style/profile/export` and
+`POST /api/style/profile/import` (same-origin JSON POST, maximum 128 KiB).
+The exported profile contains no system paths or assets. Invalid profiles,
+unknown fields, duplicate keys and out-of-range values are rejected without
+replacing state. Missing local packs are reported by ID; the active view
+falls back to eyes, retaining available overrides for later selection.
+The active style takes precedence over its own override entry on import.
+
+Enable **Mostrar monitor FPS** to display observed smoothed drawing FPS,
+effective target (60/30/15, capped at 15 with reduced motion), active
+performance profile and current recolor LRU occupancy (maximum 24).
+Metrics update at most twice per second, are suspended for hidden tabs and
+do not run when disabled. They are browser measurements, not a hardware
+benchmark or certification for ESP32-S3.

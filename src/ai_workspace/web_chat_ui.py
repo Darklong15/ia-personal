@@ -45,6 +45,7 @@ from .face_simulator import (
     _unique_fields,
     _web_asset,
     render_face_script,
+    render_face_screen,
 )
 from .face_style import FaceStyleConfig
 from .file_organizer import FileOrganizerError, audit_directory, format_audit_report, plan_organization
@@ -819,7 +820,7 @@ class _WebChatHandler(_FaceRequestHandler):
                 return
             self._run(self._stream_post)
             return
-        if self.path in {"/api/style", "/api/expression"}:
+        if self.path in {"/api/style", "/api/expression", "/api/style/profile/import"}:
             super().do_POST()
             return
         if self.path in {"/api/code-patches/" + action for action in ("propose", "apply", "cancel", "undo")}:
@@ -1145,7 +1146,7 @@ class WebChatServer(FaceSimulatorServer):
 _TROKO_LABELS = ("Rostro", "Pomodoro", "Hoy", "Hábitos", "Recordatorios")
 _HTML = (
     _web_asset("index.html")
-    .replace("__FACE_SCREEN__", _web_asset("face-screen.html").rstrip())
+    .replace("__FACE_SCREEN__", render_face_screen())
     .replace("__FACE_CONTROLS__", _web_asset("face-controls.html").rstrip())
     .replace("__TROKO_OPTIONS__", "".join(
         f'<option value="{view}">{label}</option>' for view, label in zip(VIEWS, _TROKO_LABELS)
