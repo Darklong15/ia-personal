@@ -73,8 +73,7 @@ flowchart TD
 
 ## 3. Matriz de Trazabilidad Viva
 
-Estado integrado en `develob` hasta el PR #61 y alcance de la preparación de
-`v0.4.0`.
+Estado integrado en `develob` hasta el PR #90 y alcance del corte `v0.6.0`.
 
 | Fase | Bloque | Qué resuelve | Estado | Verificación exigida |
 | :--- | :--- | :--- | :--- | :--- |
@@ -91,7 +90,13 @@ Estado integrado en `develob` hasta el PR #61 y alcance de la preparación de
 | Fase 4 · PC | Catálogo de skills y organizador (PR #45–#46, endurecimiento en #49) | Siete Agent Skills portables y orden reversible de archivos con cuarentena SHA-256. | **Implementado** | `skills validate` y pruebas de vista previa, confirmación y reversión |
 | Fase 4 · PC | Preparación de `v0.3.0` | Versionado y documentación de las capacidades integradas hasta el PR #49. | **Implementado** | Suite, política de repositorio, siete skills y cuatro proveedores del registro 1.1 |
 | Fase 4B · PC | Experiencia local (`v0.4.0`, PR #53–#61) | Workspaces en caliente, enrutamiento gobernado, vistas Troko 240×240, Organizador Adaptativo y Brief/Rescue en CLI y `chat-ui`. | **Completado** | Suite de regresión, política de repositorio, siete skills y cuatro proveedores del registro 1.1 |
-| Siguiente hito | Character Engine v2 (`v0.5.0`) | Evolución del motor de personaje y rediseño de la interfaz. | **Planificado** | Validación de la experiencia en PC |
+| Fase 5 · PC | AI Workspace y Modo Programador (`v0.5.0`) | Interfaz modular, inicio de escritorio, contexto Git, pruebas y parches gobernados. | **Completado** | Pruebas de contexto, confirmación y reversión |
+| `v0.6.0` · PC | Chat en streaming y voz local (PRs #77, #87 y #90) | Streaming de Ollama, diagnóstico V14, preservación del final de voz y recuperación de respuestas JSON incompletas. | **Completado** | Pruebas de streaming, cancelación, configuración y pipeline de voz |
+| `v0.6.0` · PC | Character Engine v2 (PRs #78–#80 y #88) | Composición por capas y perfiles, contrato de capas 1.0 (D4.3a) y compatibilidad con packs v1.0. | **Completado** | `face-packs validate` y pruebas de composición y compatibilidad |
+| `v0.6.0` · PC | Avatar Studio (PRs #82–#84 y #89) | Galería, personalización persistente, perfiles JSON, Companion Dock y editor visual de capas v2 (D4.3b). | **Completado** | Pruebas de persistencia, perfiles y edición de capas |
+| `v0.6.0` · PC | D5 (PR #86) | Lip-sync WAV/`AudioContext` (D5.1) y respiración, parpadeo y mirada contextual con movimiento reducido (D5.2). | **Completado** | Pruebas de temporización, animación y perfiles |
+| Siguientes pasos | Voz local y Brief | Pulido menor de la experiencia de voz y de Brief. | **Planificado** | Validación local de los flujos de voz y Brief |
+| Siguientes pasos | ESP32-S3 | Previsualización y exportación de fotogramas RGB565 de 240×240. | **Planificado** | Verificación del formato de píxeles y de la vista previa |
 | Fases posteriores | Hardware y distribución | Prototipo físico ESP32-S3 con pantalla y Push-to-Talk, seguido de empaquetado y distribución. | **Planificado** | Validación del prototipo y pruebas de instalación |
 
 ---
