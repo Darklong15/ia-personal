@@ -27,6 +27,7 @@ from ai_workspace.voice_pipeline import (
     PiperTtsEngine,
     Qwen3TtsEngine,
     QwenTtsError,
+    V14_PROFILE,
     V2VoiceAuditRecorder,
     VoiceConfig,
     VoiceConfigurationError,
@@ -363,6 +364,58 @@ class Qwen3TtsEngineTests(unittest.TestCase):
 
         self.assertIsInstance(engine, Qwen3TtsEngine)
         self.assertEqual(b"RIFF", engine.synthesize("mensaje")[:4])
+
+    def test_v14_pcm_tail_preserves_audio_and_tops_up_existing_silence(self) -> None:
+        rate = 24_000
+        minimum_tail = 3_600
+        speech = [-1.0, -0.25, 0.0, 0.25, 1.0]
+        for existing_tail in (0, 1_200, 4_800):
+            with self.subTest(existing_tail=existing_tail):
+                model = SimpleNamespace(
+                    generate_voice_design=lambda **_: (speech + [0.0] * existing_tail, rate),
+                )
+                original = Qwen3TtsEngine(model).synthesize("Productividad.")
+                audio = Qwen3TtsEngine(model, profile=V14_PROFILE).synthesize("Productividad.")
+                if existing_tail >= minimum_tail:
+                    self.assertEqual(audio, original)
+                with wave.open(BytesIO(original), "rb") as wav_file:
+                    original_pcm = wav_file.readframes(wav_file.getnframes())
+                with wave.open(BytesIO(audio), "rb") as wav_file:
+                    self.assertEqual(wav_file.getframerate(), rate)
+                    self.assertEqual(wav_file.getnframes(), len(speech) + max(minimum_tail, existing_tail))
+                    self.assertEqual(wav_file.readframes(len(speech) + existing_tail), original_pcm)
+                    self.assertEqual(wav_file.readframes(minimum_tail), bytes(2 * max(0, minimum_tail - existing_tail)))
+
+    @unittest.skipUnless(NUMPY_AVAILABLE, "numpy is not installed")
+    def test_v14_dsp_preserves_final_syllable_and_appends_pcm_silence(self) -> None:
+        config = VoiceConfig.from_file(VOICE_CONFIG).dsp
+        rate = 24_000
+        body = [0.60 * math.sin(math.tau * 440 * index / rate) for index in range(rate)]
+        syllable = [0.035 * math.sin(math.tau * 180 * index / rate) for index in range(2_880)]
+        silence_frames = rate // 4
+        for existing_tail in (0, rate // 3):
+            with self.subTest(existing_tail=existing_tail):
+                samples = body + syllable + [0.0] * existing_tail
+                model = SimpleNamespace(generate_voice_design=lambda **_: (samples, rate))
+                source = Qwen3TtsEngine(model).synthesize("Productividad.")
+                audio = Qwen3TtsEngine(model, profile=V14_PROFILE, dsp=config).synthesize("Productividad.")
+                self.assertEqual(audio, process_v14_dsp(source, config))
+                with wave.open(BytesIO(source), "rb") as wav_file:
+                    original_body = wav_file.readframes(len(body))
+                    original_tail = wav_file.readframes(len(syllable))
+                with wave.open(BytesIO(audio), "rb") as wav_file:
+                    self.assertEqual(wav_file.getnframes(), len(samples) + silence_frames)
+                    self.assertNotEqual(wav_file.readframes(len(body)), original_body)
+                    processed_tail = wav_file.readframes(len(syllable))
+                    self.assertEqual(wav_file.readframes(existing_tail + silence_frames),
+                                     bytes(2 * (existing_tail + silence_frames)))
+
+                # Check energy in every 20 ms window, including the last one.
+                for offset in range(0, len(original_tail), 960):
+                    original = struct.unpack("<480h", original_tail[offset:offset + 960])
+                    processed = struct.unpack("<480h", processed_tail[offset:offset + 960])
+                    self.assertGreaterEqual(sum(sample ** 2 for sample in processed),
+                                            0.99 * sum(sample ** 2 for sample in original))
 
     def test_public_style_override_keeps_voice_design_compatible(self) -> None:
         fake_model = self.FakeModel()

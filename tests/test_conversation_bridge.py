@@ -599,6 +599,32 @@ class ConversationBridgeTests(unittest.TestCase):
         self.assertEqual(fallback.emotion, "neutral")
         self.assertTrue(fallback.fallback_applied)
 
+    def test_incomplete_json_sends_only_clean_reply_to_chat_and_v14(self) -> None:
+        engine = Mock(synthesize=Mock(return_value=_pcm_wav()))
+        answer = "[1] Conviene mantener la productividad"
+        visible = Mock()
+        evaluations = (
+            ('{"emotion":"neutral","reply":"' + answer + '"]', "neutral", answer, answer + "."),
+            ('{"reply":"¿Todo listo?","emotion":"neutral"]', "neutral", "¿Todo listo?", "¿Todo listo?"),
+            ('{"emotion":"happy","reply":"Hola amigo, ¿qué onda?', "happy", "Hola amigo, ¿qué onda?", "Hola amigo, ¿qué onda?"),
+            ('```json\n{"emotion":"happy","reply":"Dijo: \\"hola\\".\n```', "happy", 'Dijo: "hola".', 'Dijo: "hola".'),
+        )
+        for raw, emotion, reply, spoken in evaluations:
+            with self.subTest(raw=raw):
+                engine.reset_mock()
+                visible.reset_mock()
+                bridge = LiveConversationBridge(
+                    _FakeChat(raw), voice_mode="v14", tts_engine_factory=lambda _: engine,
+                    audio_player=Mock(), face_enabled=False,
+                )
+
+                turn = bridge.process_turn("Habla", on_reply=visible)
+
+                self.assertEqual((turn.emotion, turn.reply), (emotion, reply))
+                self.assertFalse(turn.fallback_applied)
+                visible.assert_called_once_with(reply)
+                engine.synthesize.assert_called_once_with(spoken, emotion=emotion)
+
     def test_parse_pseudo_json_recovers_svg_and_sanitizes_contacts(self) -> None:
         svg = '<svg viewBox="0 0 240 240" width="240"><title>Ejemplo</title></svg>'
         for raw in (
@@ -798,7 +824,7 @@ class ConversationBridgeTests(unittest.TestCase):
                     factory.assert_called_once_with(mode)
                 if "synthesize" in expected:
                     kwargs = {"emotion": "happy"} if mode == "v14" else {}
-                    engine.synthesize.assert_called_once_with("Hola", **kwargs)
+                    engine.synthesize.assert_called_once_with("Hola." if mode == "v14" else "Hola", **kwargs)
                 else:
                     engine.synthesize.assert_not_called()
                 if "play" in expected:

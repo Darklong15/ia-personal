@@ -561,6 +561,8 @@ assert.equal(palette.open, false);
             (["Hola ", "desde ", "el asistente."], "Hola desde el asistente.", "neutral"),
             (['{"emotion":"happy","rep', 'ly":"Hola ', 'desde ', 'el asistente."}'],
              "Hola desde el asistente.", "happy"),
+            (['{"emotion":"neutral","reply":"Conviene ', 'mantener ', 'la productividad"]'],
+             "Conviene mantener la productividad", "neutral"),
             (['{"reply":"Hola ', 'mundo \\u00', 'e9 ", "emotion":"happy"}'],
              "Hola mundo é", "happy"),
         ):
@@ -680,7 +682,7 @@ assert.equal(palette.open, false);
         player.assert_not_called()
 
     @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
-    def test_browser_voice_schedules_audio_and_canvas_together_and_releases_on_cancel(self):
+    def test_browser_voice_finishes_after_lip_sync_retires_and_releases_on_cancel(self):
         app = self.request("GET", "/assets/app.js")[2].decode("utf-8")
         voice = app[app.index("const voicePlaybackEndpoint"):app.index("const activityLabels")]
         harness = """
@@ -688,16 +690,19 @@ const assert = require("node:assert/strict");
 const lipSyncEndpoint = "/api/lip-sync", id = "a".repeat(32);
 let voiceContext = null, browserVoice = null, chatStreamController = null;
 const status = {}, scheduled = new Map(), events = [];
-let sequence = 0;
+let sequence = 0, retireLipTrack;
 const setTimeout = (callback, delay) => { scheduled.set(++sequence, callback); return sequence; };
 const clearTimeout = key => scheduled.delete(key);
 const syncControls = () => {};
 const $ = name => name === "chat-voice" ? {value: "piper"} : status;
 const source = {
   connect(destination) { assert.equal(destination, context.destination); },
-  start(time) { events.push(["source", time]); },
+  start(time, ...options) {
+    assert.deepEqual(options, []);
+    events.push(["source", time]);
+  },
   stop() { events.push(["stop"]); },
-  disconnect() {}
+  disconnect() { events.push(["disconnect"]); }
 };
 const buffer = new ArrayBuffer(64);
 const context = {
@@ -707,9 +712,10 @@ const context = {
   createBufferSource() { return source; }
 };
 const window = {AudioContext: function() { return context; }, addEventListener() {}};
-const startAudioLipSync = (track, clock, time) => {
+const startAudioLipSync = (track, clock, time, onRetired) => {
   assert.equal(track.playback_id, id);
   assert.equal(clock, context);
+  retireLipTrack = onRetired;
   events.push(["canvas", time]);
 };
 const stopAudioLipSync = playbackId => events.push(["rest", playbackId]);
@@ -741,8 +747,23 @@ const fetch = async (path, options) => {
   assert.equal(data.playback_id, id);
   assert(Math.abs(data.elapsed_ms - 17) < 1e-5);
   assert.deepEqual(events[3], ["confirmed", id]);
+
+  // The avatar track can retire while there are still samples in the source.
+  context.currentTime = 12.83;
+  retireLipTrack();
+  assert.deepEqual(events.slice(4), [["rest", id]]);
+  assert.equal(browserVoice.source, source);
+  context.currentTime = 13.03;
+  source.onended();
+  assert.deepEqual(events.slice(5), [["disconnect"], ["rest", id], ["released", path, id]]);
+  assert.equal(browserVoice, null);
+  assert.equal(scheduled.size, 0);
+
+  events.length = 0;
+  await playBrowserVoice({playback_id: id}, context);
   stopBrowserVoice();
-  assert.deepEqual(events.slice(4), [["stop"], ["rest", id], ["released", path, id]]);
+  assert.deepEqual(events.slice(2), [["stop"], ["disconnect"], ["rest", id], ["released", path, id]]);
+  assert.equal(source.onended, null);
   assert.equal(browserVoice, null);
   assert.equal(scheduled.size, 0);
 

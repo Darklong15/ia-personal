@@ -925,10 +925,10 @@ def _escape_json_controls(value: str) -> str:
 
 
 _JSON_STRING = r'"(?:[^"\\]|\\.)*"'
+_EMOTION_PREFIX = rf'\{{\s*"emotion"\s*:\s*(?P<emotion>{_JSON_STRING})\s*,'
 _REPLY_ENVELOPES = (
     re.compile(
-        rf'\{{\s*"emotion"\s*:\s*(?P<emotion>{_JSON_STRING})\s*,'
-        r'\s*"reply"\s*:\s*"(?P<reply>.*)"\s*\}\s*(?:\x60{3})?\s*',
+        _EMOTION_PREFIX + r'\s*"reply"\s*:\s*"(?P<reply>.*)"\s*\}\s*(?:\x60{3})?\s*',
         re.DOTALL,
     ),
     re.compile(
@@ -938,10 +938,33 @@ _REPLY_ENVELOPES = (
     ),
 )
 _REPLY_ESCAPE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|["\\]')
+_UNCLOSED_REPLY_ENVELOPE = re.compile(
+    _EMOTION_PREFIX
+    + r'\s*"reply"\s*:\s*"(?P<reply>(?:[^"\\]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*?)'
+    r'"?',
+)
 
 
-def _recover_quoted_reply(value: str) -> dict[str, object] | None:
-    """Recover a two-field envelope whose reply contains literal quotes."""
+def _recover_reply_envelope(value: str) -> dict[str, object] | None:
+    """Recover a missing or mistaken closing delimiter, or literal reply quotes."""
+    repaired, count = re.subn(r'(?<=")\s*\]\s*(?:\x60{3})?\s*\Z', "}", value)
+    if count:
+        try:
+            return json.loads(repaired, strict=False)
+        except (json.JSONDecodeError, RecursionError):
+            pass
+
+    before_fence, newline, last_line = value.rpartition("\n")
+    unclosed = before_fence if newline and last_line.strip() == "```" else value
+    if (match := _UNCLOSED_REPLY_ENVELOPE.fullmatch(unclosed.rstrip())) is not None:
+        try:
+            return {
+                "emotion": json.loads(match["emotion"]),
+                "reply": json.loads('"' + match["reply"] + '"', strict=False),
+            }
+        except json.JSONDecodeError:
+            return None
+
     for envelope in _REPLY_ENVELOPES:
         match = envelope.fullmatch(value)
         if match is not None:
@@ -971,7 +994,7 @@ def _json_candidates(value: str) -> Iterator[dict[str, object]]:
         try:
             decoded, end = decoder.raw_decode(value, index)
         except json.JSONDecodeError:
-            if index == 0 and (recovered := _recover_quoted_reply(original)) is not None:
+            if index == 0 and (recovered := _recover_reply_envelope(original)) is not None:
                 yield recovered
                 return
             end = index + 1
@@ -1589,6 +1612,9 @@ class LiveConversationBridge:
                 engine = self._new_tts_engine(self.voice_mode)
                 self._tts_engines[self.voice_mode] = engine
             if self.voice_mode == "v14":
+                text = text.rstrip()
+                if text and not re.search(r"[.!?…。！？][\"'”’»)\]}_*]*$", text):
+                    text = text.rstrip(" ,;:") + "."
                 audio = engine.synthesize(text, emotion=emotion)
             else:
                 audio = engine.synthesize(text)

@@ -11,6 +11,7 @@ import os
 from pathlib import Path, PureWindowsPath
 import re
 import stat
+from struct import iter_unpack
 import sys
 import tomllib
 from typing import Callable, Protocol
@@ -632,6 +633,8 @@ class Qwen3TtsEngine:
             audio = _float_samples_to_pcm16_wav(samples, sample_rate)
             if self.dsp is not None and self.dsp.enabled:
                 audio = process_v14_dsp(audio, self.dsp)
+            elif self.profile == V14_PROFILE:
+                audio = _ensure_v14_pcm_tail(audio)
             return audio
         except VoicePipelineError:
             raise
@@ -1046,17 +1049,38 @@ def _float_samples_to_pcm16_wav(samples: object, sample_rate: int) -> bytes:
     except (OverflowError, TypeError, ValueError):
         raise VoicePipelineError("Qwen3-TTS returned invalid audio") from None
 
+    return _mono_pcm16_wav(pcm, sample_rate)
+
+
+def _mono_pcm16_wav(pcm: bytes | bytearray, sample_rate: int) -> bytes:
     output = BytesIO()
     with wave.open(output, "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(bytes(pcm))
+        wav_file.setparams((1, 2, sample_rate, 0, "NONE", ""))
+        wav_file.writeframes(pcm)
     return output.getvalue()
 
 
+def _ensure_v14_pcm_tail(audio: bytes) -> bytes:
+    """Top up to 150 ms of quiet PCM for V14 playback with DSP disabled."""
+    with wave.open(BytesIO(audio), "rb") as wav_file:
+        rate = wav_file.getframerate()
+        frames = wav_file.getnframes()
+        minimum_tail = round(rate * .15)
+        wav_file.setpos(max(0, frames - minimum_tail))
+        tail = wav_file.readframes(minimum_tail)
+        quiet_frames = 0
+        # Count quiet source samples below approximately -60 dBFS.
+        for (sample,) in iter_unpack("<h", tail):
+            quiet_frames = quiet_frames + 1 if abs(sample) <= 32 else 0
+        if quiet_frames == minimum_tail:
+            return audio
+        wav_file.rewind()
+        pcm = wav_file.readframes(frames)
+    return _mono_pcm16_wav(pcm + bytes(2 * (minimum_tail - quiet_frames)), rate)
+
+
 def process_v14_dsp(audio_bytes: bytes, config: VoiceDspConfig) -> bytes:
-    """Apply the fixed V14 DSP v1.0.0 chain entirely in memory."""
+    """Apply V14 DSP in memory, preserving the ending and appending PCM silence."""
     if not isinstance(audio_bytes, bytes) or not audio_bytes:
         raise VoicePipelineError("DSP input must be a non-empty PCM16 WAV")
     try:
@@ -1086,9 +1110,9 @@ def process_v14_dsp(audio_bytes: bytes, config: VoiceDspConfig) -> bytes:
             "numpy is unavailable; install a voice extra"
         ) from error
 
-    samples = np.frombuffer(raw_samples, dtype="<i2").astype(np.float64)
-    samples = samples.reshape(-1, channels).mean(axis=1) / 32768.0
-    samples -= float(samples.mean())
+    source = np.frombuffer(raw_samples, dtype="<i2").reshape(-1, channels).mean(axis=1)
+    source /= 32768.0
+    samples = source - float(source.mean())
     padding = max(1, round(sample_rate * config.reflective_padding_ms / 1000.0))
     padded = np.pad(samples, (padding, padding), mode="reflect")
 
@@ -1132,14 +1156,27 @@ def process_v14_dsp(audio_bytes: bytes, config: VoiceDspConfig) -> bytes:
     if peak > ceiling:
         processed *= ceiling / peak
 
+    # The compressor can still be releasing as the last, quieter syllable plays.
+    # Blend back to the source before that syllable, including when Qwen already
+    # returned trailing silence. Keep the ceiling on both sides of the blend.
+    active = np.flatnonzero(np.abs(source) > 32 / 32768.0)
+    voice_end = int(active[-1]) + 1 if active.size else frame_count
+    protected_frames = max(1, round(sample_rate * config.release_ms / 1000.0))
+    protected_start = max(0, voice_end - protected_frames)
+    blend_frames = min(protected_start, round(sample_rate * config.attack_ms / 1000.0))
+    blend_start = protected_start - blend_frames
+    source_tail = source[blend_start:]
+    tail_peak = float(np.max(np.abs(source_tail)))
+    if tail_peak > ceiling:
+        source_tail = source_tail * (ceiling / tail_peak)
+    weights = np.linspace(0.0, 1.0, blend_frames, endpoint=False)
+    processed[blend_start:protected_start] *= 1.0 - weights
+    processed[blend_start:protected_start] += source_tail[:blend_frames] * weights
+    processed[protected_start:] = source_tail[blend_frames:]
+
     pcm = np.rint(np.clip(processed, -1.0, 1.0) * 32767.0).astype("<i2")
-    output = BytesIO()
-    with wave.open(output, "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(pcm.tobytes())
-    return output.getvalue()
+    silence = bytes(2 * round(sample_rate * 0.25))
+    return _mono_pcm16_wav(pcm.tobytes() + silence, sample_rate)
 
 
 def _decode_wav_to_16k_mono_float32(audio_bytes: bytes):
