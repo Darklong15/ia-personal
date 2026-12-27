@@ -125,9 +125,9 @@ python -m ai_workspace.cli chat-ui --host 127.0.0.1 --port 8766 --voice off
   consérvalas también fuera de Git y revísalas desde el panel de memoria o
   con `/memory` en `chat-live`. Usa `/forget` para retirar notas en terminal.
 - Coloca los Character Packs 2D de confianza en `.ai-workspace/face/packs/`
-  o señala un directorio local con `--packs-dir`. Mantén los packs fuera de
-  Git y revisa su procedencia antes de cargarlos. La instalación local de
-  referencia para este corte tiene cinco packs v2: `anime_violet_v2`,
+  o señala un directorio local con `--packs-dir`. Mantén tus packs privados
+  fuera de Git y revisa su procedencia antes de cargarlos. Un checkout sin
+  packs locales usa cinco packs v2 de `examples/character-packs/`: `anime_violet_v2`,
   `chibi_spark_v2`, `cosmic_star_v2`, `cyber_hud_v2` y `shonen_v2_demo`.
   Ejecuta `python -m ai_workspace.cli face-packs validate` para comprobar el
   inventario y los manifiestos de tu instalación. Avatar Studio permite

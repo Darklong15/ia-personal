@@ -3,9 +3,10 @@
 Character Packs are local, offline artwork. Put a folder with a lowercase
 slug and a UTF-8 `pack.json` in `.ai-workspace/face/packs/` (or the local
 directory selected by `--packs-dir`). In a source checkout (including an
-editable install), the default is relative to the IA Personal project root,
-not the directory from which you launch the CLI. For a standalone wheel
-installation without a checkout, it is relative to the current directory.
+editable install), the registry looks for local packs under the project root.
+If that directory is absent, it uses the five reference packs under
+`examples/character-packs/`. A standalone wheel uses the local directory
+relative to the current directory.
 An explicit `--packs-dir` always uses the supplied directory (relative to
 the launch directory if not absolute); a missing or invalid directory does
 not silently fall back to another location. All three commands use the same
@@ -140,9 +141,10 @@ candidate with a code and, when available, the validated relative filename),
 and non-blocking `warnings` for flat emotion sprites, missing lite/resting
 mouth sprites and duplicate mouth assets. Invalid directory names are not
 echoed. No absolute paths or raw exceptions are reported. Exit code 0 means
-valid (warnings allowed); 2 means validation failed, including a missing or
-unreadable root. PNG file existence, extension and size are checked rather
-than decoding entire images. The command never edits or repairs a pack.
+valid (warnings allowed). Exit code 1 means the selected directory is missing.
+Exit code 2 means the directory is unreadable or validation found errors.
+PNG validation checks file existence, extension and size. The command never
+edits or repairs a pack.
 
 Only listed relative PNG/SVG assets within the pack are served. The manifest
 is limited to 16 KiB, each asset to 512 KiB, and all distinct referenced assets
@@ -175,8 +177,8 @@ the avatar follows the live expression state.
 ## Avatar Studio Pro (D4.1)
 
 Both interfaces automatically load and save the same local state:
-`.ai-workspace/face/avatar-studio-state.json`. It sits beside the packs
-directory, anchored by the same project-root resolution. An explicit
+`.ai-workspace/face/avatar-studio-state.json`. Its location also applies when
+the interfaces use the reference packs. An explicit
 `--packs-dir` uses its parent; `--avatar-state-dir` explicitly isolates the state
 directory (use a temporary directory for testing). Startup CLI style options
 serve as the fallback when no valid saved state exists. No state file is

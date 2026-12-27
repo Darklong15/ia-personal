@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+  <defs>
+    <linearGradient id="avSc" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#c3b4db"/>
+      <stop offset="35%" stop-color="#f6f2fc"/>
+      <stop offset="100%" stop-color="#ffffff"/>
+    </linearGradient>
+  </defs>
+  <path d="M 20 116 Q 60 96 104 120 Q 92 142 58 142 Q 32 140 20 116 Z" fill="url(#avSc)"/>
+  <path d="M 220 116 Q 180 96 136 120 Q 148 142 182 142 Q 208 140 220 116 Z" fill="url(#avSc)"/>
+</svg>

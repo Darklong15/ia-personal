@@ -146,7 +146,7 @@ class CharacterPackTests(unittest.TestCase):
     def setUp(self) -> None:
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(folder.name).resolve(strict=True)
         self.pack_dir = self.root / "packs" / "robot_01"
         self.pack_dir.mkdir(parents=True)
         self.registry = CharacterPackRegistry(self.pack_dir.parent)
@@ -535,13 +535,14 @@ class CharacterPackTests(unittest.TestCase):
         with patch("ai_workspace.face_style.MAX_PACK_BYTES", MAX_SPRITE_BYTES):
             self.assertIsNone(self.registry.load("robot_01"))
         self.assertGreaterEqual(MAX_PACK_BYTES, MAX_SPRITE_BYTES)
-        try:
-            (self.pack_dir / "outside.png").symlink_to(outside)
-        except (OSError, NotImplementedError):
-            return  # The deterministic resolved-path test above still ran.
-        self.data["layers"]["iris_left"] = "outside.png"
-        self.write_manifest()
-        self.assertIsNone(self.registry.load("robot_01"))
+        with self.subTest("filesystem symlink"):
+            try:
+                (self.pack_dir / "outside.png").symlink_to(outside)
+            except (OSError, NotImplementedError):
+                self.skipTest("filesystem symlinks unavailable")
+            self.data["layers"]["iris_left"] = "outside.png"
+            self.write_manifest()
+            self.assertIsNone(self.registry.load("robot_01"))
 
     def test_svg_external_and_active_content_is_not_served(self):
         self.install_layered()

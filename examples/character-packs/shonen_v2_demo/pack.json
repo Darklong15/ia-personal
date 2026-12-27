@@ -1,0 +1,38 @@
+{
+  "schema_version": "2.0",
+  "name": "Shonen V2",
+  "layers": {
+    "sclera": "sclera.svg",
+    "iris_left": "iris-left.svg",
+    "iris_right": "iris-right.svg",
+    "highlights": "highlights.svg",
+    "eyelids": "eyelids.svg",
+    "brows": "brows.svg",
+    "mouth": "mouth.svg",
+    "speaking_mouth": "speaking-mouth.svg",
+    "status_indicator": "status.svg",
+    "effects": "effects.svg",
+    "lite_sprite": "lite.svg"
+  },
+  "emotion_overrides": {
+    "happy": {
+      "layers": { "eyelids": "happy-eyelids.svg", "brows": "happy-brows.svg", "mouth": "happy-mouth.svg" },
+      "lite_sprite": "lite-happy.svg"
+    },
+    "surprised": {
+      "layers": { "sclera": "surprised-sclera.svg", "eyelids": "surprised-eyelids.svg", "brows": "surprised-brows.svg", "mouth": "surprised-mouth.svg" },
+      "lite_sprite": "lite-surprised.svg"
+    },
+    "wink": {
+      "layers": { "sclera": "wink-sclera.svg", "eyelids": "wink-eyelids.svg", "brows": "happy-brows.svg" }
+    },
+    "sleepy": {
+      "layers": { "eyelids": "sleepy-eyelids.svg", "brows": "sleepy-brows.svg" }
+    },
+    "alert": {
+      "layers": { "status_indicator": "alert-status.svg" },
+      "lite_sprite": "lite-alert.svg"
+    }
+  },
+  "motion": { "max_iris_shift_px": 10, "max_brow_shift_px": 8, "max_brow_tilt_deg": 15 }
+}

@@ -23,6 +23,7 @@ from typing import TextIO
 import unicodedata
 from uuid import uuid4
 
+from .local_paths import UnsafePathError, canonical_unredirected_path, is_link as _is_link
 from .local_llm_execution import (
     LocalLlmConfig, LocalLlmExecutionError, LocalLlmHttpRequest,
     LocalLlmTransport, LocalLlmTransportError, LoopbackHttpTransport,
@@ -272,17 +273,7 @@ def _lstat(path: Path) -> os.stat_result | None:
         return None
 
 
-def _is_link(info: os.stat_result) -> bool:
-    return stat.S_ISLNK(info.st_mode) or bool(
-        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
-    )
-
-
-def _safe_path(path: str | Path, *, private: bool = False) -> Path:
-    raw = Path(path)
-    if ".." in raw.parts:
-        raise FileOrganizerError(f"Ruta con salto '..': {str(raw)!r}")
-    absolute = raw.absolute()
+def _check_path_spelling(absolute: Path, *, private: bool) -> None:
     protected = _PROTECTED - {".ai-workspace"} if private else _PROTECTED
     for segment in absolute.parts[1:]:
         if segment.casefold().rstrip(" .") in protected:
@@ -299,13 +290,17 @@ def _safe_path(path: str | Path, *, private: bool = False) -> Path:
     ):
         raise FileOrganizerError(f"Ruta crítica del sistema: {str(absolute)!r}")
 
-    for component in (*reversed(absolute.parents), absolute):
-        info = _lstat(component)
-        if info is not None and _is_link(info):
-            raise FileOrganizerError(f"Enlace o punto de reanálisis: {str(component)!r}")
-    resolved = absolute.resolve()
-    if resolved != absolute:
-        raise FileOrganizerError(f"La ruta cambia al resolverse: {str(absolute)!r}")
+def _safe_path(path: str | Path, *, private: bool = False) -> Path:
+    raw = Path(path)
+    if ".." in raw.parts:
+        raise FileOrganizerError(f"Ruta con salto '..': {str(raw)!r}")
+    absolute = raw.absolute()
+    _check_path_spelling(absolute, private=private)
+    try:
+        resolved = canonical_unredirected_path(raw, allow_missing=True)
+    except UnsafePathError as error:
+        raise FileOrganizerError(f"Ruta insegura: {str(absolute)!r}") from error
+    _check_path_spelling(resolved, private=private)
     return resolved
 
 

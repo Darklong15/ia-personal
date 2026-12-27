@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240">
+  <defs>
+    <radialGradient id="coSc" cx="50%" cy="50%" r="60%">
+      <stop offset="0%" stop-color="#1f1a52"/>
+      <stop offset="100%" stop-color="#0b0824"/>
+    </radialGradient>
+  </defs>
+  <path d="M 16 118 Q 58 92 106 122 Q 90 148 54 146 Q 28 144 16 118 Z" fill="url(#coSc)"/>
+  <path d="M 224 118 Q 182 92 134 122 Q 150 148 186 146 Q 212 144 224 118 Z" fill="url(#coSc)"/>
+</svg>

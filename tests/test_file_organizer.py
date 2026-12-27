@@ -511,13 +511,14 @@ class FileOrganizerTests(unittest.TestCase):
         for flag in ("--apply", "--interactive", "--undo"):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 main(["organize", "--audit", flag, "--source", str(self.source)])
-        link = self.root / "link"
-        try:
-            link.symlink_to(self.source, target_is_directory=True)
-        except (OSError, NotImplementedError):
-            return
-        with self.assertRaises(FileOrganizerError):
-            audit_directory(link)
+        with self.subTest("filesystem symlink"):
+            link = self.root / "link"
+            try:
+                link.symlink_to(self.source, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("directory symlinks unavailable")
+            with self.assertRaises(FileOrganizerError):
+                audit_directory(link)
 
     def test_workspace_only_moves_direct_files_and_stack_markers(self):
         for marker, stack in (("pyproject.toml", "python"), ("composer.json", "php"),

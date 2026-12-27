@@ -45,7 +45,7 @@ class CodeContextTests(unittest.TestCase):
     def init_git(self):
         if not shutil.which("git"):
             self.skipTest("Git unavailable")
-        self.git("init", "-q", "-b", "feature/context-fixture")
+        self.git("init", "-q", "--template=", "-b", "feature/context-fixture")
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
 

@@ -1,0 +1,35 @@
+{
+  "schema_version": "2.0",
+  "name": "Chibi Spark V2",
+  "layers": {
+    "sclera": "sclera.svg",
+    "iris_left": "iris-left.svg",
+    "iris_right": "iris-right.svg",
+    "highlights": "highlights.svg",
+    "eyelids": "eyelids.svg",
+    "brows": "brows.svg",
+    "mouth": "mouth.svg",
+    "speaking_mouth": "speaking-mouth.svg",
+    "status_indicator": "status.svg",
+    "effects": "effects.svg",
+    "lite_sprite": "lite.svg"
+  },
+  "emotion_overrides": {
+    "happy": {
+      "layers": { "eyelids": "happy-eyelids.svg", "brows": "happy-brows.svg", "mouth": "happy-mouth.svg", "effects": "happy-effects.svg" },
+      "lite_sprite": "lite-happy.svg"
+    },
+    "excited": {
+      "layers": { "highlights": "excited-highlights.svg", "mouth": "happy-mouth.svg", "effects": "happy-effects.svg" },
+      "lite_sprite": "lite-happy.svg"
+    },
+    "surprised": {
+      "layers": { "brows": "surprised-brows.svg", "mouth": "surprised-mouth.svg" },
+      "lite_sprite": "lite-surprised.svg"
+    },
+    "sleepy": {
+      "layers": { "eyelids": "sleepy-eyelids.svg", "brows": "sleepy-brows.svg" }
+    }
+  },
+  "motion": { "max_iris_shift_px": 9, "max_brow_shift_px": 8, "max_brow_tilt_deg": 12 }
+}
