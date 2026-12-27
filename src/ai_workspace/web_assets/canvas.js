@@ -57,9 +57,11 @@ const emotionWeight = name => currentEmotions[name] || 0;
 const pupilScale = () => 1 + .15 * currentPad[1] - .08 * currentPad[2];
 let emotionSince = -Infinity, shadesSince = -Infinity;
 const lowerShades = data => data.emotion === "wink" || data.operational_state === "completed";
-const profileRates = Object.freeze({desktop: 60, embedded: 30, lite: 15});
-const profile = () => Object.hasOwn(profileRates, style.performance_profile)
+const layerPolicy = __LAYER_RENDER_POLICY__;
+const profile = () => Object.hasOwn(layerPolicy.profiles, style.performance_profile)
   ? style.performance_profile : "desktop";
+const layerBudget = () => layerPolicy.profiles[profile()];
+const targetFrameRate = () => reducedMotion.matches ? layerPolicy.profiles.lite.fps : layerBudget().fps;
 const visualGlow = () => profile() === "desktop" ? style.glow : 0;
 const pointer = {x: 0, y: 0, targetX: 0, targetY: 0};
 let nextFrame = null, frameRate = 0, frameRequest = null, previousDraw = null;
@@ -205,7 +207,7 @@ function measureFps(now) {
   if (elapsed < 500) return;
   const actual = 1000 * fpsFrames / elapsed;
   fpsSmoothed = fpsSmoothed === null ? actual : .65 * fpsSmoothed + .35 * actual;
-  const target = reducedMotion.matches ? 15 : profileRates[profile()];
+  const target = targetFrameRate();
   $("fps-monitor").textContent = Math.round(fpsSmoothed) + "/" + target +
     " FPS · " + profile() + " · caché: " + (packManifest?.tints?.size || 0) + "/24";
   fpsStart = now;
@@ -214,7 +216,7 @@ function measureFps(now) {
 
 function frameDue(now) {
   if (document.visibilityState === "hidden") return false;
-  const rate = reducedMotion.matches ? 15 : profileRates[profile()];
+  const rate = targetFrameRate();
   const interval = 1000 / rate;
   if (frameRate !== rate || nextFrame === null) {
     frameRate = rate;
@@ -915,7 +917,9 @@ async function loadPack(id, generation) {
     if (!response.ok) throw new Error("Pack unavailable");
     const manifest = await response.json();
     if (generation !== packGeneration) return;
+    if (manifest.layer_contract?.version !== layerPolicy.version) throw new Error("Unsupported layer contract");
     packManifest = {...manifest, prefix: "/api/packs/" + encodeURIComponent(id) + "/sprites/",
+      layerByRole: new Map(manifest.layer_contract.layers.map(layer => [layer.role, layer])),
       images: new Map(), readySince: new Map(), tints: new Map()};
     // Preload the base and every declared override once per active pack.
     for (const map of [manifest.sprites, manifest.speaking_sprites, manifest.layers,
@@ -953,6 +957,9 @@ function loadedSprite(url) {
 }
 
 function drawFlatPack(t, opening = null) {
+  const layer = packManifest.layerByRole.get("sprite");
+  if (!layer) return false;
+  if (!layer.base.visible) return true;
   const {sprites, speaking_sprites: speakingSprites} = packManifest;
   const emotion = contract.emotion;
   const resting = loadedSprite(sprites[emotion]) || loadedSprite(sprites.neutral);
@@ -967,7 +974,8 @@ function drawFlatPack(t, opening = null) {
   const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
   const bounce = opening === null && !reducedMotion.matches && contract.speaking && !mouth
     && profile() !== "lite" ? Math.abs(Math.sin(t * 14)) * 4 : 0;
-  ctx.drawImage(image, (240 - w) / 2, (240 - h) / 2 - bounce, w, h);
+  transformLayer(ctx, layer, () => ctx.drawImage(image, (240 - w) / 2, (240 - h) / 2, w, h),
+    {dy: -bounce});
   return true;
 }
 
@@ -1077,22 +1085,44 @@ function clipHalf(context, side) {
   context.clip();
 }
 
-function moveLayer(context, image, x, y, dx, dy, scale = 1, angle = 0) {
-  if (!image) return;
+const layerPixels = point => point.map(value => value * layerPolicy.artboard);
+
+function transformLayer(context, layer, draw, offset = {}) {
+  if (!layer) { draw(); return; }
+  const {base} = layer;
+  const [px, py] = layerPixels(base.pivot);
+  const [ax, ay] = layerPixels(base.anchor);
+  const {dx = 0, dy = 0, scaleX = 1, scaleY = 1, angle = 0} = offset;
+  const [motionX, motionY] = (layer.auto_pivot && offset.pivot) || [px, py];
+  const cx = ax + (motionX - px) * base.scale;
+  const cy = ay + (motionY - py) * base.scale;
+  const posed = dx || dy || angle || scaleX !== 1 || scaleY !== 1;
+  const edited = ax !== px || ay !== py || base.scale !== 1;
+  if (!posed && !edited) { draw(); return; }
   context.save();
-  context.translate(x + dx, y + dy);
-  context.rotate(angle);
-  context.scale(scale, scale);
-  context.translate(-x, -y);
-  layerImage(context, image);
+  if (posed) {
+    context.translate(cx + dx, cy + dy);
+    if (angle) context.rotate(angle);
+    if (scaleX !== 1 || scaleY !== 1) context.scale(scaleX, scaleY);
+    context.translate(-cx, -cy);
+  }
+  if (edited) {
+    context.translate(ax, ay);
+    if (base.scale !== 1) context.scale(base.scale, base.scale);
+    context.translate(-px, -py);
+  }
+  draw();
   context.restore();
 }
 
+const visibleLayer = role => packManifest.layerByRole.get(role)?.base.visible;
+
 function variantLayers(override) {
-  const layers = {...packManifest.layers};
+  const layers = Object.fromEntries(Object.entries(packManifest.layers)
+    .filter(([role]) => visibleLayer(role)));
   if (!override) return layers;
   const ready = Object.fromEntries(Object.entries(override)
-    .filter(([name, url]) => name !== "sprite" && loadedSprite(url)));
+    .filter(([role, url]) => role !== "sprite" && visibleLayer(role) && loadedSprite(url)));
   if (ready.iris) {
     delete layers.iris_left;
     delete layers.iris_right;
@@ -1131,141 +1161,146 @@ function visibleMouthBounds(image) {
   return bounds;
 }
 
-function drawLayerMouth(context, assets, t, amplitude) {
-  if (!mouthVisible()) return;
-  const image = assets.speaking_mouth;
-  let scale, centerY;
+function layerMouth(assets, t, amplitude) {
+  if (!mouthVisible()) return null;
+  const resting = {role: "mouth", image: assets.mouth};
+  const speaking = {role: "speaking_mouth", image: assets.speaking_mouth};
   if (amplitude === null) {
-    if (!contract.speaking || !image) {
-      layerImage(context, assets.mouth);
-      return;
-    }
-    scale = reducedMotion.matches || profile() === "lite" ? 1 : .86 + .14 * Math.abs(Math.sin(t * 14));
-    centerY = 192;
-  } else {
-    if (!amplitude) {
-      if (assets.mouth) layerImage(context, assets.mouth);
-      else drawProceduralMouth(context, t, 0, 0);
-      return;
-    }
-    const bounds = image !== assets.mouth && visibleMouthBounds(image);
-    if (!bounds) {
-      drawProceduralMouth(context, t, 0, amplitude);
-      return;
-    }
-    // Normalize against visible artwork rather than the transparent artboard.
-    const peakHeight = Math.max(20, Math.min(36, 1.4 * bounds.height));
-    scale = mix(3, peakHeight, amplitude) / bounds.height;
-    centerY = bounds.centerY;
+    if (!contract.speaking || !speaking.image) return resting.image ? resting : null;
+    const scaleY = reducedMotion.matches || profile() === "lite"
+      ? 1 : .86 + .14 * Math.abs(Math.sin(t * 14));
+    return {...speaking, offset: {scaleY}};
   }
-  context.save();
-  context.translate(0, centerY);
-  context.scale(1, scale);
-  context.translate(0, -centerY);
-  layerImage(context, image);
-  context.restore();
+  const selected = amplitude ? speaking : resting;
+  if (visibleLayer(selected.role) === false) return resting.image ? resting : null;
+  if (!amplitude && resting.image) return resting;
+  const bounds = amplitude && speaking.image !== resting.image && visibleMouthBounds(speaking.image);
+  if (!bounds) return {role: selected.role, procedural: true};
+  // The authored pivot wins; legacy art uses its measured vertical center.
+  const peakHeight = Math.max(20, Math.min(36, 1.4 * bounds.height));
+  return {...speaking, offset: {
+    scaleY: mix(3, peakHeight, amplitude) / bounds.height,
+    pivot: [120, bounds.centerY],
+  }};
 }
 
-function drawLayerVariant(context, override, motion, t, amplitude) {
-  const layers = variantLayers(override);
-  const assets = Object.fromEntries(Object.entries(layers)
-    .map(([name, url]) => [name, loadedSprite(url)]));
-  const primary = layers.base ? assets.base : assets.sclera;
-  if (!primary) return false;
-  const drawSemanticLayers = () => {
-    drawLayerMouth(context, assets, t, amplitude);
-    // Semantic signals are not decorative effects and survive every profile.
-    const alert = contract.operational_state === "error" || contract.emotion === "alert";
-    context.save();
-    if (alert && profile() === "desktop") {
-      context.shadowColor = style.alert_color;
-      context.shadowBlur = 8 * visualGlow();
-    }
-    layerImage(context, alert ? tintedLayer(assets.status_indicator, style.alert_color) : assets.status_indicator);
-    context.restore();
-  };
-  const independent = style.pack_tint_enabled || style.eye_spacing !== 1
-    || (!mouthVisible() && Boolean(layers.mouth || layers.speaking_mouth));
-  if (profile() === "lite" && assets.lite_sprite && !independent) {
-    layerImage(context, assets.lite_sprite);
-    drawSemanticLayers();
-    return true;
-  }
-  // Without a lite sprite use essential layers, never a heavy full override.
-  const flat = profile() !== "lite" && !independent && override && loadedSprite(override.sprite);
-  if (flat) {
-    layerImage(context, flat);
-    drawSemanticLayers();
-    return true;
-  }
-  context.save();
-  shiftEyeLayers(context, motion.bob);
-  if (!irisSurface) irisSurface = surface();
+function drawEyeLayer(context, layer, image, mask, motion, assets, frozen) {
+  const {role} = layer;
+  const iris = role === "iris" || role === "iris_left" || role === "iris_right";
+  const masked = iris || role === "highlights";
+  const brow = role === "brows";
   for (let side = 0; side < 2; side++) {
+    const irisRole = side === 0 ? "iris_left" : "iris_right";
+    if (iris && (role === "iris" ? assets[irisRole] : role !== irisRole)) continue;
     const x = side === 0 ? 60 : 180;
+    const color = side === 0 ? style.left_color : style.right_color;
+    const source = iris ? tintedLayer(image, color) : image;
     context.save();
+    if (!frozen) shiftEyeLayers(context, motion.bob);
     clipHalf(context, side);
     context.translate((side === 0 ? -1 : 1) * packSpacing(), 0);
     clipHalf(context, side);
-    // The full ocular group closes around the eye line, including the
-    // sclera, iris and illustrated eyelids. Each half blinks independently.
-    context.translate(x, motion.centerY);
-    context.rotate(motion.lidAngles[side]);
-    context.scale(1, motion.open[side]);
-    context.translate(-x, -120);
-    layerImage(context, assets.base);
-    layerImage(context, assets.sclera);
-    const irises = tintedLayer(assets[side === 0 ? "iris_left" : "iris_right"] || assets.iris,
-      side === 0 ? style.left_color : style.right_color);
-    if (irises || (profile() !== "lite" && assets.highlights)) {
-      // Mask moving artwork by the transparent sclera (or base silhouette).
+    if (!brow) {
+      // One shared eye-line transform keeps the silhouette, moving art and mask aligned.
+      context.translate(x, motion.centerY);
+      context.rotate(motion.lidAngles[side]);
+      context.scale(1, motion.open[side]);
+      context.translate(-x, -120);
+    }
+    let offset;
+    if (masked) {
+      offset = {dx: motion.dx, dy: motion.dy, scaleX: motion.scale, scaleY: motion.scale, pivot: [x, 120]};
+    } else if (brow && !frozen) {
+      offset = {dy: motion.browOffsets[side], angle: motion.browAngles[side], pivot: [x, 78]};
+    }
+    const draw = target => transformLayer(target, layer, () => layerImage(target, source), offset);
+    if (masked && mask) {
+      irisSurface ||= surface();
       irisSurface.clearRect(0, 0, 240, 240);
       irisSurface.save();
+      // Clip the source half before gaze, including when using a combined iris.
       clipHalf(irisSurface, side);
-      moveLayer(irisSurface, irises, x, 120, motion.dx, motion.dy, motion.scale);
-      if (profile() !== "lite") {
-        moveLayer(irisSurface, assets.highlights, x, 120, motion.dx, motion.dy, motion.scale);
-      }
+      draw(irisSurface);
       irisSurface.globalCompositeOperation = "destination-in";
-      layerImage(irisSurface, assets.sclera || primary);
+      transformLayer(irisSurface, mask.layer, () => layerImage(irisSurface, mask.image));
       irisSurface.restore();
       if (profile() === "desktop") {
         context.shadowColor = emotionWeight("happy") + emotionWeight("empathetic") > .15
-          ? "#FFD6A0" : side === 0 ? style.left_color : style.right_color;
+          ? "#FFD6A0" : color;
         context.shadowBlur = 7 * visualGlow();
       }
       context.drawImage(irisSurface.canvas, 0, 0);
-      context.shadowBlur = 0;
+    } else {
+      draw(context);
     }
-    layerImage(context, assets.eyelids);
-    layerImage(context, assets.eyelid_upper);
-    layerImage(context, assets.eyelid_lower);
     context.restore();
   }
-  for (let side = 0; side < 2; side++) {
-    const x = side === 0 ? 60 : 180;
-    context.save();
-    clipHalf(context, side);
-    context.translate((side === 0 ? -1 : 1) * packSpacing(), 0);
-    clipHalf(context, side);
-    moveLayer(context, assets.brows, x, 78, 0, motion.browOffsets[side], 1,
-      motion.browAngles[side]);
-    context.restore();
-  }
-  context.restore();
-  if (profile() === "desktop") layerImage(context, assets.effects);
-  drawSemanticLayers();
-  return true;
 }
 
+function drawLayerVariant(context, override, motion, t, amplitude) {
+  const budget = layerBudget();
+  const layers = variantLayers(override);
+  const assets = Object.fromEntries(Object.entries(layers)
+    .filter(([role]) => !budget.omitted.includes(role))
+    .map(([role, url]) => [role, loadedSprite(url)]));
+  // The shared iris only fills the sides that have no loaded split iris.
+  if (assets.iris_left && assets.iris_right) delete assets.iris;
+  const independent = style.pack_tint_enabled || style.eye_spacing !== 1
+    || (!mouthVisible() && Boolean(layers.mouth || layers.speaking_mouth));
+  if (!independent && !budget.omitted.includes("sprite") && visibleLayer("sprite")) {
+    assets.sprite = loadedSprite(override?.sprite);
+  }
+  const precomposed = !independent && (assets.lite_sprite ? "lite_sprite" : assets.sprite && "sprite");
+  const mouth = layerMouth(assets, t, amplitude);
+  const plan = packManifest.layer_contract.layers.filter(({role}) => {
+    if (role === "mouth" || role === "speaking_mouth") return role === mouth?.role;
+    if (precomposed) return role === precomposed || (role === "status_indicator" && assets[role]);
+    return role !== "lite_sprite" && assets[role];
+  });
+  // A missing mouth role can still use the procedural WAV fallback.
+  if (mouth && !packManifest.layerByRole.has(mouth.role)) {
+    const zIndex = layerPolicy.order.indexOf(mouth.role);
+    const next = plan.findIndex(layer => layer.base.z_index > zIndex
+      || (layer.base.z_index === zIndex && layerPolicy.order.indexOf(layer.role) > zIndex));
+    plan.splice(next < 0 ? plan.length : next, 0, {role: mouth.role});
+  }
+  const animated = plan.filter(({role}) => layerPolicy.animated_roles.includes(role)
+    && !budget.frozen.includes(role)).length;
+  if (plan.length > budget.max_active || animated > budget.max_animated) return false;
+
+  const maskRole = assets.sclera ? "sclera" : "base";
+  const mask = assets[maskRole] && {layer: packManifest.layerByRole.get(maskRole), image: assets[maskRole]};
+  const drawMouth = layer => transformLayer(context, layer.base ? layer : null, () => {
+    if (mouth.procedural) drawProceduralMouth(context, t, 0, amplitude);
+    else layerImage(context, mouth.image);
+  }, mouth.offset);
+  for (const layer of plan) {
+    const {role} = layer;
+    if (role === mouth?.role) {
+      drawMouth(layer);
+    } else if (layerPolicy.blink_roles.includes(role) || role === "brows") {
+      drawEyeLayer(context, layer, assets[role], mask, motion, assets, budget.frozen.includes(role));
+    } else {
+      context.save();
+      const alert = role === "status_indicator"
+        && (contract.operational_state === "error" || contract.emotion === "alert");
+      if (alert && profile() === "desktop") {
+        context.shadowColor = style.alert_color;
+        context.shadowBlur = 8 * visualGlow();
+      }
+      const image = alert ? tintedLayer(assets[role], style.alert_color) : assets[role];
+      transformLayer(context, layer, () => layerImage(context, image));
+      context.restore();
+    }
+  }
+  return true;
+}
 function overrideProgress(emotion, override, now) {
   // Wait for preloaded assets to settle (including failures), then blend in.
   // Assets invisible in this profile must not delay a visible expression.
-  const visible = Object.entries(override).filter(([name]) => {
-    if (profile() === "lite") return !["sprite", "effects", "highlights"].includes(name);
-    return name !== "lite_sprite" && (profile() === "desktop" || name !== "effects");
-  });
-  if (!visible.every(([, url]) => {
+  const omitted = layerBudget().omitted;
+  const visible = Object.entries(override).filter(([role]) => visibleLayer(role) && !omitted.includes(role));
+  if (!visible.length || !visible.every(([, url]) => {
     loadedSprite(url);
     return packManifest.images.get(url)?.complete;
   })) return 0;
@@ -1276,8 +1311,8 @@ function overrideProgress(emotion, override, now) {
 
 function drawLayeredPack(now, t, behavior, inactive, state, opening) {
   const base = packManifest.layers;
-  if (!loadedSprite(base.base || base.sclera) || (base.sclera && !loadedSprite(base.sclera))) {
-    const required = [base.base || base.sclera, base.sclera].filter(Boolean);
+  const required = ["base", "sclera"].filter(visibleLayer).map(role => base[role]).filter(Boolean);
+  if (required.some(url => !loadedSprite(url))) {
     const failed = required.some(url => {
       const image = packManifest.images.get(url);
       return image?.complete && !image.naturalWidth;
@@ -1290,7 +1325,7 @@ function drawLayeredPack(now, t, behavior, inactive, state, opening) {
   packNotice(failed ? "Una o más capas no cargaron; se usan las capas disponibles." : "");
   const motion = layerMotion(behavior, inactive, state);
   const overrides = packManifest.emotion_overrides || {};
-  const variants = [];
+  let variants = [];
   let baseWeight = 1;
   for (const [emotion, override] of Object.entries(overrides)) {
     const emotionWeight = currentVariants[emotion] || 0;
@@ -1299,6 +1334,8 @@ function drawLayeredPack(now, t, behavior, inactive, state, opening) {
     if (weight > .001) { variants.push([override, weight]); baseWeight -= weight; }
   }
   if (baseWeight > .001) variants.unshift([null, baseWeight]);
+  variants = variants.sort((a, b) => b[1] - a[1]).slice(0, layerBudget().max_compositions);
+  if (!variants.length) return drawLayerVariant(ctx, null, motion, t, opening);
   if (variants.length === 1) return drawLayerVariant(ctx, variants[0][0], motion, t, opening);
   if (!variantSurface) variantSurface = surface();
   if (!blendSurface) blendSurface = surface();
@@ -1306,15 +1343,18 @@ function drawLayeredPack(now, t, behavior, inactive, state, opening) {
   blendSurface.save();
   // Premultiplied additive mixing avoids darkening opaque artwork mid-fade.
   blendSurface.globalCompositeOperation = "lighter";
+  const totalWeight = variants.reduce((sum, [, weight]) => sum + weight, 0);
+  let rendered = false;
   for (const [override, weight] of variants) {
     variantSurface.clearRect(0, 0, 240, 240);
     if (!drawLayerVariant(variantSurface, override, motion, t, opening)) continue;
-    blendSurface.globalAlpha = weight;
+    rendered = true;
+    blendSurface.globalAlpha = weight / totalWeight;
     blendSurface.drawImage(variantSurface.canvas, 0, 0);
   }
   blendSurface.restore();
-  ctx.drawImage(blendSurface.canvas, 0, 0);
-  return true;
+  if (rendered) ctx.drawImage(blendSurface.canvas, 0, 0);
+  return rendered;
 }
 
 function drawPack(now, t, behavior, inactive, state, opening = null) {

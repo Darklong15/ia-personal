@@ -33,11 +33,53 @@ EYEWEAR_STYLES = ("none", "glasses_round", "glasses_rect", "sunglasses", "monocl
 HEADWEAR_STYLES = ("none", "headphones", "cap", "bow", "cat_ears", "crown")
 RENDER_MODES = ("eyes", "pack")
 PERFORMANCE_PROFILES = ("desktop", "embedded", "lite")
-LAYER_NAMES = frozenset({
-    "base", "sclera", "iris", "iris_left", "iris_right", "eyelids",
-    "eyelid_upper", "eyelid_lower", "brows", "highlights", "effects",
-    "mouth", "speaking_mouth", "status_indicator", "lite_sprite",
+LAYER_CONTRACT_VERSION = "1.0"
+LAYER_ARTBOARD = 240
+LAYER_ORDER = (
+    "sprite", "lite_sprite", "base", "sclera", "iris", "iris_left", "iris_right",
+    "highlights", "eyelids", "eyelid_upper", "eyelid_lower", "brows", "effects",
+    "mouth", "speaking_mouth", "status_indicator",
+)
+LAYER_NAMES = frozenset(LAYER_ORDER) - {"sprite"}
+MAX_LAYER_SLOTS = 16
+_LAYER_RANK = {role: index for index, role in enumerate(LAYER_ORDER)}
+_LAYER_Z_RANGE = (-100, 100)
+_LAYER_SCALE_RANGE = (0.25, 4.0)
+_LAYER_PIVOTS = {
+    "iris_left": (0.25, 0.5), "iris_right": (0.75, 0.5), "brows": (0.5, 0.325),
+    "mouth": (0.5, 0.8), "speaking_mouth": (0.5, 0.8),
+}
+_BLINK_ROLES = frozenset({
+    "base", "sclera", "iris", "iris_left", "iris_right", "highlights",
+    "eyelids", "eyelid_upper", "eyelid_lower",
 })
+_ANIMATED_ROLES = _BLINK_ROLES | {"brows", "mouth", "speaking_mouth"}
+
+
+@dataclass(frozen=True, slots=True)
+class LayerBudget:
+    fps: int
+    max_active: int
+    max_animated: int
+    max_compositions: int
+    omitted: tuple[str, ...]
+    frozen: tuple[str, ...]
+
+
+LAYER_BUDGETS = MappingProxyType({
+    "desktop": LayerBudget(60, 11, 9, 2, ("lite_sprite",), ()),
+    "embedded": LayerBudget(30, 10, 8, 2, ("lite_sprite", "effects"), ("brows",)),
+    "lite": LayerBudget(15, 9, 7, 1, ("sprite", "effects", "highlights"), ("brows",)),
+})
+
+
+def layer_render_policy() -> dict[str, object]:
+    """The shared browser policy is serialized from the validator's limits."""
+    return {
+        "version": LAYER_CONTRACT_VERSION, "artboard": LAYER_ARTBOARD, "order": LAYER_ORDER,
+        "profiles": {name: asdict(budget) for name, budget in LAYER_BUDGETS.items()},
+        "blink_roles": sorted(_BLINK_ROLES), "animated_roles": sorted(_ANIMATED_ROLES),
+    }
 MOTION_LIMITS = MappingProxyType({
     "max_iris_shift_px": (14, 8),
     "max_brow_shift_px": (12, 6),
@@ -285,6 +327,119 @@ def _overrides(data: object) -> Mapping[str, Mapping[str, str]]:
     return MappingProxyType(overrides)
 
 
+@dataclass(frozen=True, slots=True)
+class LayerBase:
+    anchor: tuple[float, float]
+    pivot: tuple[float, float]
+    scale: float
+    visible: bool
+    z_index: int
+
+
+@dataclass(frozen=True, slots=True)
+class PackLayer:
+    layer_id: str
+    role: str
+    base: LayerBase
+    auto_pivot: bool
+
+
+def _layer_error(code: str, message: str) -> _PackValidationError:
+    return _PackValidationError(code, message, "pack.json")
+
+
+def _layer_point(value: object) -> tuple[float, float]:
+    if type(value) not in (list, tuple) or len(value) != 2 or any(
+        type(coordinate) not in (int, float) or not 0 <= coordinate <= 1
+        for coordinate in value
+    ):
+        raise _layer_error("invalid_layer_geometry", "Layer anchor and pivot must be points in [0, 1]")
+    return float(value[0]), float(value[1])
+
+
+def _normalize_layers(data: object, roles: set[str]) -> tuple[PackLayer, ...]:
+    if type(data) is not dict or data.keys() != {"version", "layers"}:
+        raise _layer_error("invalid_layer_contract", "Expected layer contract version and layers")
+    if data["version"] != LAYER_CONTRACT_VERSION or type(data["layers"]) is not list:
+        raise _layer_error("invalid_layer_contract", "Unsupported layer contract version or layer list")
+    if len(data["layers"]) > MAX_LAYER_SLOTS or len(roles) > MAX_LAYER_SLOTS:
+        raise _layer_error("layer_budget_exceeded", "Layer slot limit exceeded")
+
+    edits = {}
+    ids = set()
+    for entry in data["layers"]:
+        if type(entry) is not dict or entry.keys() - {"layer_id", "role", "base"}:
+            raise _layer_error("invalid_layer_contract", "Invalid layer fields")
+        role, layer_id = entry.get("role"), entry.get("layer_id")
+        if type(role) is not str or role not in _LAYER_RANK:
+            raise _layer_error("invalid_layer_role", "Unknown layer role")
+        if not _valid_pack_id(layer_id):
+            raise _layer_error("invalid_layer_id", "Invalid layer ID")
+        if layer_id in ids:
+            raise _layer_error("duplicate_layer_id", "Duplicate layer ID")
+        if role not in roles or role in edits:
+            raise _layer_error("invalid_layer_role", "Layer role must be declared by an asset and edited once")
+        edits[role] = entry
+        ids.add(layer_id)
+
+    result = []
+    for role in sorted(roles, key=_LAYER_RANK.__getitem__):
+        entry = edits.get(role, {})
+        layer_id = entry.get("layer_id", role)
+        if not entry and layer_id in ids:
+            raise _layer_error("duplicate_layer_id", "Layer ID conflicts with a default layer ID")
+        base = entry.get("base", {})
+        if type(base) is not dict or base.keys() - LayerBase.__dataclass_fields__.keys():
+            raise _layer_error("invalid_layer_geometry", "Invalid base layer fields")
+        pivot = _layer_point(base.get("pivot", _LAYER_PIVOTS.get(role, (0.5, 0.5))))
+        anchor = _layer_point(base.get("anchor", pivot))
+        scale = base.get("scale", 1.0)
+        z_index = base.get("z_index", _LAYER_RANK[role])
+        visible = base.get("visible", True)
+        if (
+            type(scale) not in (int, float) or not _LAYER_SCALE_RANGE[0] <= scale <= _LAYER_SCALE_RANGE[1]
+            or type(z_index) is not int or not _LAYER_Z_RANGE[0] <= z_index <= _LAYER_Z_RANGE[1]
+            or type(visible) is not bool
+        ):
+            raise _layer_error("invalid_layer_geometry", "Invalid layer scale, visibility or z-index")
+        result.append(PackLayer(layer_id, role, LayerBase(anchor, pivot, float(scale), visible, z_index),
+                                "pivot" not in base))
+    return tuple(sorted(result, key=lambda layer: (layer.base.z_index, _LAYER_RANK[layer.role])))
+
+
+def _layer_profile_usage(pack: CharacterPack) -> dict[str, dict[str, int]]:
+    visible = {layer.role for layer in pack.layer_contract if layer.base.visible}
+    usage = {}
+    for profile, budget in LAYER_BUDGETS.items():
+        active = animated = 0
+        if pack.render_mode == "flat":
+            active = animated = int("sprite" in visible)
+        else:
+            for override in ({}, *pack.emotion_overrides.values()):
+                roles = ((pack.layers.keys() | override.keys()) & visible) - set(budget.omitted)
+                # A frame can temporarily retain the base artwork while override assets load.
+                # Each eye uses one iris and lids use either the combined or split group.
+                for combined, split in (
+                    ("iris", {"iris_left", "iris_right"}),
+                    ("eyelids", {"eyelid_upper", "eyelid_lower"}),
+                ):
+                    if split <= roles:
+                        roles.discard(combined)
+                    elif combined == "eyelids" and combined in roles:
+                        roles -= split
+                alternatives = roles & {"lite_sprite", "sprite"}
+                roles -= alternatives | {"mouth", "speaking_mouth"}
+                # Reserve one mouth slot, including the procedural WAV fallback.
+                active = max(active, len(roles) + 1)
+                if alternatives:
+                    active = max(active, 2 + int("status_indicator" in roles))
+                animated = max(animated, len((roles & _ANIMATED_ROLES) - set(budget.frozen)) + 1)
+        if active > budget.max_active or animated > budget.max_animated:
+            raise _layer_error("layer_budget_exceeded", "Layer composition exceeds a profile budget")
+        usage[profile] = {"active_per_composition": active, "animated_per_composition": animated}
+    return usage
+
+
 def _motion(data: object) -> Mapping[str, float]:
     if type(data) is not dict or data.keys() - MOTION_LIMITS.keys():
         raise FaceStyleError("invalid pack motion")
@@ -363,6 +518,7 @@ class CharacterPack:
         default_factory=lambda: MappingProxyType({})
     )
     motion: Mapping[str, float] = field(default_factory=lambda: MappingProxyType({}))
+    layer_contract: tuple[PackLayer, ...] = ()
 
     @property
     def render_mode(self) -> str:
@@ -380,7 +536,13 @@ class CharacterPack:
         def urls(mapping: Mapping[str, str]) -> dict[str, str]:
             return {key: prefix + quote(filename) for key, filename in mapping.items()}
 
-        metadata = {"schema_version": self.schema_version, "render_mode": self.render_mode}
+        metadata = {
+            "schema_version": self.schema_version, "render_mode": self.render_mode,
+            "layer_contract": {
+                "version": LAYER_CONTRACT_VERSION,
+                "layers": [asdict(layer) for layer in self.layer_contract],
+            },
+        }
         if self.render_mode == "layered":
             return metadata | {
                 "layers": urls(self.layers),
@@ -466,16 +628,18 @@ class CharacterPackRegistry:
         if not name:
             raise FaceStyleError("invalid pack name")
         empty = MappingProxyType({})
+        layer_data = data.get("layer_contract", {"version": LAYER_CONTRACT_VERSION, "layers": []})
         if data["schema_version"] == "1.0":
-            if data.keys() - {"schema_version", "name", "sprites", "speaking_sprites"}:
+            if data.keys() - {"schema_version", "name", "sprites", "speaking_sprites", "layer_contract"}:
                 raise FaceStyleError("invalid pack manifest fields")
             sprites = _asset_map(data.get("sprites"), set(EMOTION_CATALOG))
             if "neutral" not in sprites:
                 raise FaceStyleError("neutral sprite is required")
             speaking = _asset_map(data.get("speaking_sprites", {}), set(EMOTION_CATALOG))
             pack = CharacterPack(pack_id, name, sprites, speaking)
+            roles = {"sprite"}
         else:
-            if data.keys() - {"schema_version", "name", "layers", "emotion_overrides", "motion"}:
+            if data.keys() - {"schema_version", "name", "layers", "emotion_overrides", "motion", "layer_contract"}:
                 raise FaceStyleError("invalid pack manifest fields")
             pack = CharacterPack(
                 pack_id, name, empty, empty, "2.0",
@@ -483,6 +647,9 @@ class CharacterPackRegistry:
                 _overrides(data.get("emotion_overrides", {})),
                 _motion(data.get("motion", {})),
             )
+            roles = set(pack.layers).union(*(override.keys() for override in pack.emotion_overrides.values()))
+        pack = replace(pack, layer_contract=_normalize_layers(layer_data, roles))
+        _layer_profile_usage(pack)
         _validate_assets(directory, pack.filenames, len(raw), check_svg=check_svg)
         return pack
 
@@ -553,6 +720,9 @@ class CharacterPackRegistry:
                 "render_mode": pack.render_mode, "layer_count": len(pack.layers),
                 "override_count": len(pack.emotion_overrides),
                 "sprite_count": len(pack.sprites) + len(pack.speaking_sprites),
+                "layer_contract_version": LAYER_CONTRACT_VERSION,
+                "layer_slot_count": len(pack.layer_contract),
+                "layer_usage": _layer_profile_usage(pack),
             })
             if pack.render_mode != "layered":
                 continue
@@ -575,7 +745,8 @@ class CharacterPackRegistry:
                     if effective.get("mouth") and effective["mouth"] == effective.get("speaking_mouth"):
                         warn("duplicate_mouth_asset", "Resting and speaking mouth use the same asset",
                              **details)
-        return {"valid": not issues, "packs": packs, "issues": issues, "warnings": warnings}
+        return {"valid": not issues, "packs": packs, "issues": issues, "warnings": warnings,
+                "layer_budgets": layer_render_policy()["profiles"]}
 
     def studio_snapshot(self) -> tuple[list[CharacterPack], dict[str, object]]:
         """One strict scan; expose only fixed codes and aggregate counts."""

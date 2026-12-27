@@ -31,6 +31,7 @@ from .face_style import (
     AvatarStudioState, AvatarStudioStore, MAX_PROFILE_BYTES, neutral_pack_style,
     FaceStyleConfig,
     FaceStyleError,
+    layer_render_policy,
 )
 
 from .voice_emotion import (
@@ -578,6 +579,7 @@ def render_face_script(
         .replace("__PAD_CATALOG__", json.dumps(dict(EMOTION_PAD)))
         .replace("__DEFAULT_STYLE__", json.dumps(FACE_STYLE_PRESETS["cyber_cyan"].to_dict()))
         .replace("__STYLE_RANGES__", json.dumps(dict(STYLE_RANGES)))
+        .replace("__LAYER_RENDER_POLICY__", json.dumps(layer_render_policy()))
         .replace("__BEFORE_FACE__", before_face)
     )
     if not start:
