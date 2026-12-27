@@ -98,18 +98,28 @@ the pack unavailable. Refresh packs after modifying the files.
 
 ## Performance profiles
 
-- desktop: up to 60 FPS, all layers, idle pointer tracking and effects.
-- embedded: up to 30 FPS, main layers, no heavy effects or procedural shadows,
-  no pointer tracking. This is a visual/performance simulation of a 5 V /
-  ESP32-S3 companion, **not a hardware certification or embedded firmware**.
-- lite: up to 15 FPS, black canvas, no pointer/microsaccades, no halos or
-  effects/highlights layers. Supply a high-contrast transparent lite_sprite
-  for best results. Baked colors/effects on flat artwork cannot be removed
-  independently.
+| Profile | FPS cap | Active / animated per composition | Compositions per frame | Roles omitted or frozen |
+| --- | ---: | ---: | ---: | --- |
+| `desktop` | 60 | 11 / 9 | 2 | Omits `lite_sprite`. Allows effects, idle pointer tracking and iris glow. |
+| `embedded` | 30 | 10 / 8 | 2 | Omits `lite_sprite` and `effects`. Freezes `brows` in their authored pose with eye spacing. Disables pointer tracking and glow. |
+| `lite` | 15 | 9 / 7 | 1 | Omits v2 full `sprite`, `effects` and `highlights`. Freezes `brows`. Prefers `lite_sprite` on a black canvas. |
 
-The profile is independent of preset and the expression contract. Reduced
-motion caps rendering at 15 FPS. Hidden tabs stop drawing. FPS limits are
-browser cadence targets. Hardware timing and power consumption can differ.
+Active counts describe visible artwork slots, including the selected mouth
+or its procedural replacement. An animated slot can respond to an expression
+or to D5 within the composition. A role counts once even if the Canvas draws
+two halves or uses it again as a mask. Mouth variants are mutually exclusive.
+Tint surfaces, mask passes and procedural accessories are outside these
+counts. The frame caps including crossfades are 22/18, 20/16 and 9/7
+active/animated slots respectively. During a transition the highest-weight
+compositions survive, retaining base/manifest order for ties. Blend weights
+are normalized after selection. Lite draws the strongest pose directly.
+V1 packs use one full sprite slot in every profile.
+
+Reduced motion caps rendering at 15 FPS and disables autonomous eye motion
+and artwork crossfades. The profile still controls which roles are drawn.
+Lip sync remains active. Hidden tabs suspend rendering. The FPS caps set
+browser cadence. Timing, power and hardware capability must be measured
+separately on the target device.
 
 ## Validate local packs
 
@@ -123,7 +133,9 @@ python -m ai_workspace.cli face-packs validate --packs-dir .ai-workspace/face/pa
 This read-only, offline command checks both v1.0 and v2.0 pack directories,
 including all declared assets, size limits, and SVG safety. It ignores loose
 files. JSON output contains `valid`, `packs` (IDs, schema, render mode and
-layer/override/sprite counts), `issues` (a blocking diagnostic per invalid
+layer/override/sprite counts, layer contract version, slot count and maximum
+profile usage), `layer_budgets` (shared FPS, layer and composition caps and role
+degradation), `issues` (a blocking diagnostic per invalid
 candidate with a code and, when available, the validated relative filename),
 and non-blocking `warnings` for flat emotion sprites, missing lite/resting
 mouth sprites and duplicate mouth assets. Invalid directory names are not
@@ -152,7 +164,7 @@ assets. A bounded per-pack cache preserves alpha and luminance. Size scales
 the 240x240 composition around its center; spacing offsets eye halves within
 10 px. Background is configurable except in lite; glow is desktop only.
 Shared eyewear, headwear and blush overlay v2 layers. The mouth switch hides
-the resting mouth; a declared speaking mouth remains independent. Precomposed
+the resting and speaking mouth layers. Precomposed
 flat overrides and lite sprites cannot independently edit baked features;
 tint/spacing customization uses independent layers instead. Restore resets
 shared geometry, tint, glow, background and accessories, not the pack itself.
@@ -330,3 +342,104 @@ breathing, blinking and gaze.
 | `embedded` | Breathing up to 0.65 px, smaller reflective gaze, and single blinks scheduled 3.6–6.5 seconds apart. |
 | `lite` | Small reflective offsets with essential eye layers or Eyes mode, single blinks scheduled 4.8–7.6 seconds apart and no breathing. |
 | `prefers-reduced-motion: reduce` | Static eye poses follow state changes. Breathing, autonomous gaze, pointer tracking and blinks are disabled. Active lip sync still runs at the reduced frame rate. |
+
+## Layer contract 1.0 (D4.3a)
+
+The optional `layer_contract` block has a version independent of the pack
+schema. Both v1.0 and v2.0 manifests still use their existing asset and
+override maps. The registry synthesizes one normalized layer per role used
+in any pose, including roles present only in an emotion override. V1
+normalizes to the single `sprite` role for all resting and speaking assets.
+The HTTP manifest exposes the resolved contract in `layer_contract` and
+keeps the existing maps of same-origin asset URLs.
+
+The closed role catalog in default back-to-front order is
+`sprite`, `lite_sprite`, `base`, `sclera`, `iris`, `iris_left`, `iris_right`,
+`highlights`, `eyelids`, `eyelid_upper`, `eyelid_lower`, `brows`, `effects`,
+`mouth`, `speaking_mouth`, `status_indicator`. There are at most 16
+persistent slots per pack. Role substitutions reuse the same slot even
+when an emotion changes its file. Use a unique `layer_id` per pack, with
+1–48 characters matching `[a-z0-9][a-z0-9_-]{0,47}`. The default ID is the
+role name. Keep a declared ID stable when assets or editable values change.
+At most one descriptor may edit each role used by the pack.
+
+| Editable base field | Valid values and default |
+| --- | --- |
+| `anchor` | `[x, y]` in `[0.0, 1.0]`. The destination of the pivot. Defaults to the pivot. |
+| `pivot` | `[x, y]` in `[0.0, 1.0]`. The source point for base scale and authored local D5 motion. Defaults to `[.5, .5]`, split irises `[.25, .5]` / `[.75, .5]`, brows `[.5, .325]`, and mouth roles `[.5, .8]`. |
+| `scale` | Uniform scale in `[0.25, 4.0]`. Defaults to 1. |
+| `visible` | JSON boolean. Defaults to true. |
+| `z_index` | Integer from −100 to 100. Defaults to the role's zero-based catalog position. Draw lower values first and use catalog order to resolve ties. |
+
+Coordinates map to logical Canvas pixels as `[x * 240, y * 240]`.
+`[0, 0]` is the top-left edge and `[1, 1]` is the bottom-right edge.
+Fractional pixels retain their precision. Base geometry maps a source
+point `p` to `anchor + scale * (p - pivot)` in pixels. Local D5 reflects
+the role's current state by adding translation and rotation and multiplying
+scale around the transformed pivot. The normalized read-only `auto_pivot`
+flag marks an omitted pivot and retains legacy per-eye and mouth behavior.
+
+This complete v2 manifest edits the iris while keeping the defaults for
+`sclera`. `curious` changes its artwork and retains its ID and geometry.
+
+```json
+{
+  "schema_version": "2.0",
+  "name": "Robot",
+  "layers": {"sclera": "eyes.svg", "iris_left": "left.svg"},
+  "emotion_overrides": {"curious": {"iris_left": "curious-left.svg"}},
+  "layer_contract": {
+    "version": "1.0",
+    "layers": [
+      {
+        "layer_id": "left-eye",
+        "role": "iris_left",
+        "base": {"anchor": [0.27, 0.5], "pivot": [0.25, 0.5], "scale": 1.1, "z_index": 5}
+      }
+    ]
+  }
+}
+```
+
+An existing v1 manifest with
+`{"schema_version":"1.0","name":"Robot","sprites":{"neutral":"face.png"}}`
+automatically receives the `sprite` slot. To edit its geometry, add the
+same optional contract block with `"role":"sprite"`. Omit the block to
+keep legacy geometry on either schema. Normalization runs in memory.
+The validator rejects unsupported contract versions, duplicate IDs (including
+collisions with inferred IDs), unknown or repeated roles, invalid base
+fields and budget overflow. Diagnostics contain fixed codes and `pack.json`.
+
+### D5 precedence by role
+
+The renderer first resolves ready emotion artwork, profile eligibility
+and base visibility. It then applies base geometry, local D5 motion, and
+shared ocular motion where applicable. The shared eyes close around the
+eye line after local movement. Breathing shifts that group after the blink.
+Z-order controls composition independently of those transforms.
+
+| Role | Local transform and D5 precedence | Fallback |
+| --- | --- | --- |
+| `base`, `sclera` | Base geometry, then shared blink/PAD and breathing. The sclera mask uses the same authored geometry. | Use base alpha if the sclera is absent or hidden. A visible required art file that fails to load falls back to procedural eyes. |
+| `iris`, `iris_left`, `iris_right`, `highlights` | Apply bounded gaze and iris scale after base geometry. Mask against the stationary sclera/base in eye coordinates, then apply shared blink/PAD and breathing. The default paired-art pivots are (60,120) and (180,120). | Each eye prefers its loaded split iris and can use the shared iris for the other side. Skip missing optional artwork. |
+| `eyelids`, `eyelid_upper`, `eyelid_lower` | Base geometry, shared blink/PAD and breathing. | Ready combined overrides replace split lids. Ready split overrides replace combined lids. Other unready overrides retain base art. |
+| `brows` | Bounded PAD/state translation and tilt, then breathing. Default D5 pivots are (60,78) and (180,78). Brows are outside the blinking group. | Embedded and lite retain authored geometry and eye spacing with no brow motion. |
+| `mouth`, `speaking_mouth` | A WAV sample takes precedence over the speaking state. Silence chooses rest. Positive amplitude opens the speaking layer vertically around its authored pivot or legacy measured center. With no timeline, use the speaking state. | Missing or unusable WAV mouth art uses the procedural mouth. Intentionally hidden speaking art uses available rest art. |
+| `effects`, `status_indicator` | Base geometry. Alert/error tint can apply to status, independent of the ocular group and lip sync. | Skip missing optional artwork. Status survives performance degradation. |
+| `sprite`, `lite_sprite` | Use the baked eye pose. In v1, WAV amplitude selects resting or speaking artwork. In v2, independent mouth and status layers still compose by z-index. | Lite prefers ready emotion lite art, then base lite art, then essential layers. Independent tint, spacing or mouth customization can select layers instead of baked v2 art. |
+
+### Acceptance criteria for the D4.3b editor
+
+- Address each edit by pack ID and persistent `layer_id`. Switching
+  emotions, replacing assets, previewing or reopening a pack preserves
+  the identity of each slot.
+- Preview anchor, pivot, scale, visibility and bounded z-index using the
+  shared 240 × 240 renderer. Provide an accessible keyboard path and
+  keep reduced-motion behavior.
+- Keep recorded edits in the base fields and route changes through
+  validated local persistence. Preserve existing v1/v2 packs and saved
+  profiles when loading, importing or exporting. Invalid edits leave the
+  last valid state available.
+- Verify preview and saved geometry in each profile, including frozen
+  brows and baked alternatives. Concurrent D5 eye motion and lip sync
+  continue to follow the role precedence above throughout editing.

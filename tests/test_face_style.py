@@ -16,6 +16,7 @@ from ai_workspace import (
     FaceStyleError,
 )
 from ai_workspace.face_style import (
+    LAYER_BUDGETS, LAYER_CONTRACT_VERSION, MAX_LAYER_SLOTS,
     MAX_PACK_BYTES, MAX_PACK_MANIFEST_BYTES, MAX_SPRITE_BYTES, PERFORMANCE_PROFILES,
 )
 
@@ -307,6 +308,100 @@ class CharacterPackTests(unittest.TestCase):
         self.data = {"schema_version": "2.0", "name": "Minimal", "layers": {"sclera": "rest.png"}}
         self.write_manifest()
         self.assertEqual(8.0, self.registry.load("robot_01").motion["max_iris_shift_px"])
+
+    def test_layer_contract_normalizes_legacy_packs_and_preserves_ids(self):
+        manifest = (self.pack_dir / "pack.json").read_bytes()
+        flat = self.registry.load("robot_01").manifest_payload()["layer_contract"]
+        self.assertEqual(LAYER_CONTRACT_VERSION, flat["version"])
+        self.assertEqual(["sprite"], [layer["layer_id"] for layer in flat["layers"]])
+        self.assertEqual((0.5, 0.5), flat["layers"][0]["base"]["anchor"])
+        self.assertEqual(manifest, (self.pack_dir / "pack.json").read_bytes())
+
+        self.install_layered()
+        self.data["layer_contract"] = {"version": "1.0", "layers": [
+            {"layer_id": "right-eye", "role": "iris_right",
+             "base": {"anchor": [0, 1], "pivot": [0.25, 0.75], "scale": 2,
+                      "visible": False, "z_index": -14}},
+            {"layer_id": "face", "role": "base", "base": {"z_index": -14}},
+        ]}
+        self.data["layers"]["iris_right"] = "rest.png"
+        self.data["emotion_overrides"]["sad"] = {"iris_right": "faces/open mouth.svg"}
+        self.write_manifest()
+        metadata = self.registry.load("robot_01").manifest_payload()
+        layers = metadata["layer_contract"]["layers"]
+        self.assertEqual(["face", "right-eye"], [layer["layer_id"] for layer in layers[:2]])
+        self.assertEqual({
+            "anchor": (0.0, 1.0), "pivot": (0.25, 0.75), "scale": 2.0,
+            "visible": False, "z_index": -14,
+        }, layers[1]["base"])
+        self.assertFalse(layers[1]["auto_pivot"])
+        by_role = {layer["role"]: layer for layer in layers}
+        self.assertEqual("sprite", by_role["sprite"]["layer_id"])
+        self.assertTrue(by_role["brows"]["auto_pivot"])
+        self.assertEqual((0.5, 0.325), by_role["brows"]["base"]["pivot"])
+        self.data["layers"]["iris_right"] = "faces/open mouth.svg"
+        self.write_manifest()
+        self.assertEqual(layers, self.registry.load("robot_01").manifest_payload()["layer_contract"]["layers"])
+
+    def test_layer_contract_rejects_invalid_fields_and_budget_overflow(self):
+        self.install_layered()
+        base = {"layer_id": "a", "role": "base"}
+        for version, entries, code in (
+            ("2.0", [], "invalid_layer_contract"),
+            ("1.0", [base, dict(base, role="brows")], "duplicate_layer_id"),
+            ("1.0", [dict(base, layer_id="brows")], "duplicate_layer_id"),
+            ("1.0", [dict(base, layer_id="../private")], "invalid_layer_id"),
+            ("1.0", [dict(base, role="background")], "invalid_layer_role"),
+            ("1.0", [dict(base, role="status_indicator")], "invalid_layer_role"),
+            ("1.0", [base, dict(base, layer_id="b")], "invalid_layer_role"),
+            ("1.0", [dict(base, base={"anchor": [-0.01, 1]})], "invalid_layer_geometry"),
+            ("1.0", [dict(base, base={"pivot": [1.01, 0]})], "invalid_layer_geometry"),
+            ("1.0", [dict(base, base={"pivot": [True, 0]})], "invalid_layer_geometry"),
+            ("1.0", [dict(base, base={"scale": float("nan")})], "invalid_layer_geometry"),
+            ("1.0", [dict(base, base={"scale": 4.01})], "invalid_layer_geometry"),
+            ("1.0", [dict(base, base={"z_index": -101})], "invalid_layer_geometry"),
+            ("1.0", [dict(base, base={"visible": 1})], "invalid_layer_geometry"),
+            ("1.0", [dict(base, base={"dx": 1})], "invalid_layer_geometry"),
+            ("1.0", [base] * (MAX_LAYER_SLOTS + 1), "layer_budget_exceeded"),
+        ):
+            with self.subTest(version=version, entries=entries):
+                self.data["layer_contract"] = {"version": version, "layers": entries}
+                self.write_manifest()
+                report = self.registry.validate()
+                self.assertFalse(report["valid"])
+                self.assertEqual((code, "pack.json"),
+                                 (report["issues"][0]["code"], report["issues"][0]["file"]))
+                self.assertIsNone(self.registry.load("robot_01"))
+                self.assertIsNone(self.registry.read_sprite("robot_01", "rest.png"))
+
+    def test_profile_budgets_cover_overrides_alternatives_and_legacy_assets(self):
+        self.install_layered()
+        roles = ("base", "sclera", "iris_left", "iris_right", "highlights", "eyelid_upper",
+                 "eyelid_lower", "brows", "effects", "mouth", "speaking_mouth", "status_indicator",
+                 "lite_sprite")
+        self.data["layers"] = dict.fromkeys(roles, "rest.png")
+        self.data["emotion_overrides"] = {
+            "happy": {"sprite": "rest.png"},
+            "wink": {"iris": "rest.png", "eyelids": "rest.png"},
+        }
+        self.write_manifest()
+        report = self.registry.validate()
+        self.assertTrue(report["valid"])
+        self.assertEqual(MAX_LAYER_SLOTS, report["packs"][0]["layer_slot_count"])
+        for profile, (fps, active, animated, compositions) in {
+            "desktop": (60, 11, 9, 2), "embedded": (30, 10, 8, 2), "lite": (15, 9, 7, 1),
+        }.items():
+            metrics = report["packs"][0]["layer_usage"][profile]
+            self.assertEqual({"active_per_composition": active, "animated_per_composition": animated},
+                             metrics)
+            budget = report["layer_budgets"][profile]
+            self.assertEqual((fps, active, animated, compositions),
+                             tuple(budget[key] for key in ("fps", "max_active", "max_animated", "max_compositions")))
+        for limit in ("max_active", "max_animated"):
+            budget = dict(LAYER_BUDGETS)
+            budget["embedded"] = replace(budget["embedded"], **{limit: 1})
+            with self.subTest(limit=limit), patch("ai_workspace.face_style.LAYER_BUDGETS", budget):
+                self.assertEqual("layer_budget_exceeded", self.registry.validate()["issues"][0]["code"])
 
     def test_refined_layers_and_lite_override_formats(self):
         self.install_layered()

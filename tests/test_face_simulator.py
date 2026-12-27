@@ -280,7 +280,33 @@ assert.deepEqual(sample(301), target);
         from ai_workspace.face_simulator import render_face_script
 
         script = render_face_script(start=False)
-        harness = """
+        directory = install_pack(self.packs_dir)
+        path = "/api/packs/robot"
+        flat_contract = json.loads(self.request("GET", path)[2])["layer_contract"]
+        roles = ("base", "sclera", "iris_left", "iris_right", "highlights", "eyelids",
+                 "brows", "effects", "mouth", "speaking_mouth", "status_indicator", "lite_sprite")
+        manifest_path = directory / "pack.json"
+        manifest = {
+            "schema_version": "2.0", "name": "Layers",
+            "layers": dict.fromkeys(roles, "face.png"),
+            "emotion_overrides": {
+                "happy": {"sprite": "face.png"},
+                "focused": {"iris": "face.png", "eyelid_upper": "face.png", "eyelid_lower": "face.png"},
+            },
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        layered_contract = json.loads(self.request("GET", path)[2])["layer_contract"]
+        manifest["layer_contract"] = {"version": "1.0", "layers": [
+            {"role": "effects", "layer_id": "behind", "base": {"z_index": -100}},
+            {"role": "iris_right", "layer_id": "right-eye", "base": {"visible": False}},
+            {"role": "speaking_mouth", "layer_id": "speech",
+             "base": {"anchor": [0.6, 0.9], "pivot": [0.5, 0.75], "scale": 0.75}},
+        ]}
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        edited_contract = json.loads(self.request("GET", path)[2])["layer_contract"]
+        harness = (f"const normalizedFlat = {json.dumps(flat_contract)};\n"
+                   f"const normalizedLayered = {json.dumps(layered_contract)};\n"
+                   f"const normalizedEdited = {json.dumps(edited_contract)};\n") + """
 const assert = require("node:assert/strict");
 const media = {matches: false, addEventListener(type, callback) { listeners["media-" + type] = callback; }};
 globalThis.matchMedia = () => media;
@@ -333,7 +359,9 @@ const prefix = "/api/packs/test/sprites/";
 const url = name => prefix + name + ".png";
 const layerNames = ["base", "iris_left", "iris_right", "highlights", "eyelids", "brows",
   "effects", "speaking_mouth", "lite_sprite"];
+const layerIndex = normalized => new Map(normalized.layers.map(layer => [layer.role, layer]));
 packManifest = {render_mode: "layered", prefix, images: new Map(), readySince: new Map(),
+  layer_contract: normalizedLayered, layerByRole: layerIndex(normalizedLayered),
   layers: Object.fromEntries(layerNames.map(name => [name, url(name)])),
   emotion_overrides: {happy: {sprite: url("happy")}, wink: {brows: url("wink")}},
   motion: {max_iris_shift_px: 14, max_brow_shift_px: 12, max_brow_tilt_deg: 18}};
@@ -352,6 +380,20 @@ const motion = layerMotion(blinkPose, 0, {idle: 1});
 assert(motion.dx > 0 && Math.hypot(motion.dx, motion.dy) <= 14.00001);
 assert(motion.scale > 1 && motion.browY < 0 && motion.browTilt < 0);
 assert(motion.open[0] > motion.open[1]);
+assert.deepEqual(layerPixels([0, 1]), [0, 240]);
+assert.deepEqual(layerPixels([.125, .75]), [30, 180]);
+const authoredPivot = {auto_pivot: false, base: {anchor: [1, .25], pivot: [.25, .5], scale: 2}};
+transformLayer(ctx, authoredPivot, () => ctx.drawImage("geometry"),
+  {dx: 4, dy: -3, scaleY: .5, angle: .2, pivot: [180, 78]});
+assert.deepEqual(operations.map(([, ...op]) => op), [
+  ["save"], ["translate", 244, 57], ["rotate", .2], ["scale", 1, .5], ["translate", -240, -60],
+  ["translate", 240, 60], ["scale", 2, 2], ["translate", -60, -120], ["drawImage", "geometry"], ["restore"],
+]);
+operations = [];
+transformLayer(ctx, {...authoredPivot, auto_pivot: true}, () => {},
+  {scaleX: 2, pivot: [180, 78]});
+assert.deepEqual(operations[1].slice(1), ["translate", 480, -24]);
+operations = [];
 const drawNames = () => operations.filter(op => op[1] === "drawImage").map(op => op[2]);
 assert(drawPack(100, 1, blinkPose, 0));
 let names = drawNames();
@@ -449,8 +491,23 @@ assert(drawPack(760, 1, blinkPose, 0));
 assert(drawNames().includes(url("alert")) && drawNames().includes(url("alert_brows")));
 assert(drawNames().includes(url("iris_left")));
 assert(!drawNames().includes(url("effects")));
-assert(operations.some(op => op[1] === "rotate" && op[2] !== 0));
+assert(!operations.some(op => op[1] === "rotate" && op[2] !== 0)); // Frozen brows.
 assert(operations.some(op => op[1] === "scale" && op[3] < .5));
+
+// Three eligible compositions during a transition. Keep two on desktop/embedded
+// and only the strongest in lite. Essential mouth and status survive degradation.
+currentVariants = {happy: .45, alert: .33};
+for (const name of ["desktop", "embedded", "lite"]) {
+  style.performance_profile = name;
+  operations = [];
+  assert(drawPack(765, 1, blinkPose, 0));
+  const drawn = drawNames();
+  assert(drawn.includes(url(name === "lite" ? "happy_lite" : "happy")));
+  assert.equal(drawn.includes(url("alert")), name !== "lite");
+  assert.equal(drawn.filter(source => source === url("speaking_mouth")).length,
+    layerPolicy.profiles[name].max_compositions);
+  assert(drawn.includes(url("status")));
+}
 
 // Flat override with a lite variant, missing variants, and essential-layer fallback.
 style.performance_profile = "lite";
@@ -515,11 +572,11 @@ const staticMotion = layerMotion(avatarBehavior(1, {thinking: 1}), 0);
 assert.equal(staticMotion.dx, 0);
 assert.equal(staticMotion.dy, 0);
 media.matches = false;
-for (const [name, rate] of Object.entries(profileRates)) {
+for (const [name, {fps}] of Object.entries(layerPolicy.profiles)) {
   style.performance_profile = name; nextFrame = null;
   let count = 0;
   for (let i = 0; i < 1440; i++) if (frameDue(i * 1000 / 144)) count++;
-  assert.equal(count, rate * 10, name);
+  assert.equal(count, fps * 10, name);
 }
 media.matches = true;
 style.performance_profile = "desktop"; nextFrame = null;
@@ -645,8 +702,25 @@ assert(drawPack(2450, 0, stillBehavior, 0, undefined, .5));
 assert(!drawNames().includes(url("mouth")) && !drawNames().includes(url("speaking_mouth")));
 assert.equal(proceduralMouth().length, 0);
 
+// The renderer consumes authored z-order, visibility and the WAV pivot sent by the registry.
+const defaultManifest = packManifest;
+packManifest = {...packManifest, layer_contract: normalizedEdited, layerByRole: layerIndex(normalizedEdited)};
+style = {...style, performance_profile: "desktop", show_mouth: true};
+operations = [];
+assert(drawPack(2460, 0, blinkPose, 0, undefined, .5));
+assert(drawNames().indexOf(url("effects")) < drawNames().indexOf(url("base")));
+assert(!drawNames().includes(url("iris_right")));
+const mouthDraw = operations.findIndex(op => op[1] === "drawImage" && op[2] === url("speaking_mouth"));
+assert(mouthDraw >= 6);
+assert.deepEqual(operations.slice(mouthDraw - 6, mouthDraw).map(([, ...op]) => op), [
+  ["translate", 144, 216], ["scale", 1, 11.5 / 6], ["translate", -144, -216],
+  ["translate", 144, 216], ["scale", .75, .75], ["translate", -120, -180],
+]);
+packManifest = defaultManifest;
+
 const layeredManifest = packManifest;
 packManifest = {prefix, images: new Map(), sprites: {neutral: url("rest")},
+  layer_contract: normalizedFlat, layerByRole: layerIndex(normalizedFlat),
   speaking_sprites: {neutral: url("speaking")}};
 operations = [];
 assert(drawFlatPack(0, .5));
@@ -1062,6 +1136,10 @@ style.show_mouth = false;
         manifest = json.loads(self.request("GET", "/api/packs/robot")[2])
         self.assertEqual(metadata["motion"], manifest["motion"])
         self.assertEqual(metadata["emotion_overrides"], manifest["emotion_overrides"])
+        self.assertEqual(metadata["layer_contract"], manifest["layer_contract"])
+        self.assertEqual("1.0", manifest["layer_contract"]["version"])
+        self.assertEqual({"sclera", "iris", "speaking_mouth", "sprite"},
+                         {layer["layer_id"] for layer in manifest["layer_contract"]["layers"]})
         status, headers, body = self.request("GET", manifest["layers"]["iris"], all_headers=True)
         self.assertEqual(200, status)
         self.assertEqual(SVG, body)
