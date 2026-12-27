@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="728" viewBox="0 0 1000 728" role="img" aria-labelledby="title desc">
-  <title id="title">ia-personal · Governed workspace architecture</title>
-  <desc id="desc">The CLI and loopback Web Console route governed requests through the classifier, fail-closed security gate and orchestrator to one of four providers. The Fail-Safe API provides read-only context and verifies signed approvals. Local capabilities include SQLite FTS5 memory, Audit Ledger v2, 240×240 Face and Troko views, voice Push-to-Talk in RAM, the Adaptive Organizer, Brief and Rescue, and seven Agent Skills.</desc>
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="806" viewBox="0 0 1000 806" role="img" aria-labelledby="title desc">
+  <title id="title">ia-personal v0.6.0 · Arquitectura del workspace</title>
+  <desc id="desc">La CLI y la consola web en loopback pasan por el clasificador, los controles fail-closed y el orquestador antes de llegar a uno de los cuatro adaptadores. La API Fail-Safe consulta contexto y verifica aprobaciones firmadas. El workspace local incluye Avatar Studio con capas v2, lienzo 240×240 y D5 Lip-Sync, Modo Programador con Git diff, Test Runner y parches gobernados, voz en RAM con Piper o V14 GPU, memoria SQLite FTS5, bitácora v2, Organizador Adaptativo, Brief, Rescue y siete Agent Skills.</desc>
   <defs>
     <marker id="route-arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="5" markerHeight="5" orient="auto">
       <path d="M0 0 8 4 0 8Z" fill="#38BDF8"/>
@@ -10,16 +10,16 @@
     </marker>
   </defs>
 
-  <rect x="1" y="1" width="998" height="726" rx="22" fill="#0F172A" stroke="#334155"/>
+  <rect x="1" y="1" width="998" height="804" rx="22" fill="#0F172A" stroke="#334155"/>
   <g font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
-    <text x="40" y="60" fill="#F8FAFC" font-size="35" font-weight="700">Governed workspace architecture</text>
-    <text x="40" y="90" fill="#CBD5E1" font-size="18">Local-first execution · fail-closed controls</text>
+    <text x="40" y="60" fill="#F8FAFC" font-size="35" font-weight="700">Arquitectura del workspace</text>
+    <text x="40" y="90" fill="#CBD5E1" font-size="18">Ejecución local-first · controles fail-closed</text>
 
     <g fill="#38BDF8" font-size="16" font-weight="700" letter-spacing="1.2">
-      <text x="40" y="129">ENTRIES</text>
-      <text x="40" y="258">GOVERNED CORE</text>
-      <text x="60" y="433">PROVIDER ADAPTERS</text>
-      <text x="40" y="548">LOCAL CAPABILITIES &amp; STATE</text>
+      <text x="40" y="129">ENTRADAS</text>
+      <text x="40" y="258">NÚCLEO GOBERNADO</text>
+      <text x="60" y="433">ADAPTADORES DE PROVEEDOR</text>
+      <text x="40" y="548">CAPACIDADES Y ESTADO LOCAL</text>
     </g>
 
     <g fill="none" stroke="#38BDF8" stroke-width="2.5" stroke-linejoin="round">
@@ -28,7 +28,7 @@
       <path d="M268 320H305M600 320H637M796 362V408" marker-end="url(#route-arrow)"/>
     </g>
     <path d="M796 212V238H452V271" fill="none" stroke="#10B981" stroke-width="2.5" stroke-dasharray="5 5" stroke-linejoin="round" marker-end="url(#approval-arrow)"/>
-    <text x="635" y="261" fill="#A7F3D0" font-size="15">Signed approvals</text>
+    <text x="635" y="261" fill="#A7F3D0" font-size="15">Aprobaciones firmadas</text>
 
     <g fill="#1E293B" stroke="#475569">
       <rect x="40" y="143" width="228" height="69" rx="12"/>
@@ -41,20 +41,20 @@
 
     <g fill="#F8FAFC" font-size="21" font-weight="650">
       <text x="57" y="172">CLI</text>
-      <text x="305" y="172">Web Console</text>
+      <text x="305" y="172">Consola web</text>
       <text x="651" y="172">Fail-Safe API</text>
-      <text x="57" y="307">Classifier &amp; Modes</text>
-      <text x="322" y="302">Security Gate</text>
-      <text x="654" y="307">Orchestrator</text>
+      <text x="57" y="307">Clasificador</text>
+      <text x="322" y="302">Controles de seguridad</text>
+      <text x="654" y="307">Orquestador</text>
     </g>
     <g fill="#CBD5E1" font-size="16">
-      <text x="57" y="195">Terminal commands</text>
+      <text x="57" y="195">Comandos de terminal</text>
       <text x="305" y="195">chat-ui · 127.0.0.1</text>
-      <text x="651" y="195">Read-only context · approvals</text>
+      <text x="651" y="195">Contexto de lectura · aprobaciones</text>
       <text x="57" y="335">fast / balanced / quality</text>
-      <text x="322" y="327" fill="#A7F3D0">Branch + Policy + Budget</text>
+      <text x="322" y="327" fill="#A7F3D0">Rama + política + presupuesto</text>
       <text x="322" y="348" fill="#A7F3D0">+ HMAC-SHA-256</text>
-      <text x="654" y="335">+ Sanitized Cache</text>
+      <text x="654" y="335">+ Caché sanitizada</text>
     </g>
 
     <rect x="40" y="408" width="920" height="100" rx="14" fill="none" stroke="#475569"/>
@@ -78,23 +78,26 @@
     <g fill="#1E293B" stroke="#475569">
       <rect x="40" y="565" width="450" height="63" rx="10"/>
       <rect x="510" y="565" width="450" height="63" rx="10"/>
-      <rect x="40" y="643" width="284" height="63" rx="10"/>
-      <rect x="344" y="643" width="367" height="63" rx="10"/>
-      <rect x="731" y="643" width="229" height="63" rx="10"/>
+      <rect x="40" y="643" width="450" height="63" rx="10"/>
+      <rect x="510" y="643" width="450" height="63" rx="10"/>
+      <rect x="40" y="721" width="450" height="63" rx="10"/>
+      <rect x="510" y="721" width="450" height="63" rx="10"/>
     </g>
     <g fill="#F8FAFC" font-size="19" font-weight="650">
-      <text x="57" y="591">SQLite FTS5 Memory &amp; Audit Ledger v2</text>
-      <text x="527" y="591">240×240 Face &amp; Troko Views</text>
-      <text x="57" y="669">RAM Voice PTT (Piper / V14)</text>
-      <text x="361" y="669">Adaptive Organizer &amp; Brief/Rescue</text>
-      <text x="748" y="669">7 Agent Skills</text>
+      <text x="57" y="591">Avatar Studio &amp; Capas v2</text>
+      <text x="527" y="591">Modo Programador</text>
+      <text x="57" y="669">Voz local RAM (Piper / V14 GPU)</text>
+      <text x="527" y="669">Memoria SQLite FTS5 y bitácora v2</text>
+      <text x="57" y="747">Organizador Adaptativo · Brief y Rescue</text>
+      <text x="527" y="747">7 Agent Skills</text>
     </g>
     <g fill="#CBD5E1" font-size="15">
-      <text x="57" y="613">Offline search · sanitized audit trail</text>
-      <text x="527" y="613">Face · Pomodoro · Today · Habits · Reminders</text>
-      <text x="57" y="691">Local push-to-talk</text>
-      <text x="361" y="691">File audit · reversible batches · daily focus</text>
-      <text x="748" y="691">Portable workflows</text>
+      <text x="57" y="613">240×240 · D5 Lip-Sync · vistas Troko</text>
+      <text x="527" y="613">Git diff · Test Runner · Parches gobernados</text>
+      <text x="57" y="691">Push-to-Talk y síntesis local</text>
+      <text x="527" y="691">Búsqueda offline · auditoría sanitizada</text>
+      <text x="57" y="769">Auditoría de archivos · lotes reversibles · foco diario</text>
+      <text x="527" y="769">Flujos de trabajo portables</text>
     </g>
   </g>
 </svg>

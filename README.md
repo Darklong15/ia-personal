@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/assets/hero-banner.svg" alt="ia-personal — Local-First, Governed Multi-Model AI Workspace" width="100%">
+  <img src="docs/assets/hero-banner.svg" alt="ia-personal v0.6.0 — Local-First, Governed Multi-Model AI Workspace" width="100%">
 </p>
 
 <p align="center">
@@ -11,17 +11,15 @@
 </p>
 
 <p align="center">
-  <a href="#overview">Overview</a> ·
-  <a href="#architecture">Architecture</a> ·
+  <a href="#visión-general">Visión general</a> ·
+  <a href="#arquitectura">Arquitectura</a> ·
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#commands">Commands</a> ·
-  <a href="#security">Security</a> ·
-  <a href="#operations">Operations</a> ·
+  <a href="#comandos-principales">Comandos principales</a> ·
+  <a href="#seguridad">Seguridad</a> ·
+  <a href="#operaciones-y-documentación">Operaciones y documentación</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="#contributing">Contributing</a>
 </p>
-
-<a id="overview"></a>
 
 ## Visión general
 
@@ -65,12 +63,10 @@ SQLite y FTS5. Siete Agent Skills portables están disponibles en el catálogo.
 El núcleo usa la biblioteca estándar de Python. La API y la voz tienen extras
 opcionales independientes.
 
-<a id="architecture"></a>
-
 ## Arquitectura
 
 <p align="center">
-  <img src="docs/assets/architecture-flow.svg" alt="Arquitectura de ia-personal. CLI y consola web, API Fail-Safe, clasificador, controles de seguridad, orquestador, cuatro adaptadores y capacidades locales." width="100%">
+  <img src="docs/assets/architecture-flow.svg" alt="Arquitectura de ia-personal v0.6.0. Flujo gobernado entre CLI, consola web, API Fail-Safe y cuatro adaptadores. Capacidades locales con Avatar Studio y capas v2, D5 Lip-Sync, Modo Programador y voz en RAM con Piper o V14 GPU." width="100%">
 </p>
 
 La ejecución gobernada clasifica la solicitud, verifica rama, política y
@@ -103,8 +99,6 @@ El registro de proveedores 1.1 incluye cuatro adaptadores.
 
 Consulta el diseño completo, las capas y la frontera de seguridad en
 [`ARCHITECTURE.md`](ARCHITECTURE.md).
-
-<a id="quickstart"></a>
 
 ## Quickstart
 
@@ -141,8 +135,6 @@ python -m ai_workspace.cli doctor --check-live
 
 `doctor --check-live` consulta integraciones locales opcionales; usa `doctor`
 sin esa bandera para un diagnóstico completamente pasivo.
-
-<a id="commands"></a>
 
 ## Comandos principales
 
@@ -317,8 +309,6 @@ python -m ai_workspace.cli face-packs validate
 La suite incluye 508 pruebas con procesos falsos y modos deterministas. Puede
 ejecutarse sin credenciales ni servicios de pago.
 
-<a id="security"></a>
-
 ## Seguridad
 
 La ejecución sensible sigue cinco controles ordenados:
@@ -341,8 +331,6 @@ Las banderas de CLI no pueden reemplazar una aprobación firmada cuando la
 frontera exige una. Consulta la política y el modelo de amenazas en
 [`SECURITY.md`](SECURITY.md).
 
-<a id="operations"></a>
-
 ## Operaciones y documentación
 
 | Documento | Contenido |
@@ -358,8 +346,6 @@ Este repositorio público contiene únicamente el motor genérico, políticas,
 validadores, pruebas y plantillas. Los archivos `.env`, credenciales, rutas
 locales y datos personales, académicos o empresariales deben permanecer fuera
 de Git.
-
-<a id="roadmap"></a>
 
 ## Roadmap
 
@@ -384,8 +370,6 @@ de Git.
   exportación RGB565 para la pantalla de 240×240 del ESP32-S3.
 - **Fases posteriores — Hardware y distribución:** prototipo físico ESP32-S3
   con pantalla y Push-to-Talk, seguido de trabajo de distribución.
-
-<a id="contributing"></a>
 
 ## Contributing
 
