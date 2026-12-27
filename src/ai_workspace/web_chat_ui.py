@@ -819,8 +819,11 @@ class _WebChatHandler(_FaceRequestHandler):
                     raise
 
     def _state(self) -> dict[str, object]:
-        style = self._style_payload(self.server.style)
-        return self.server.session.state() | {"style": style["style"], "packs": style["packs"]}
+        with self.server.style_lock:
+            style = self._style_payload(self.server.style)
+        return self.server.session.state() | {
+            key: style[key] for key in ("style", "packs", "layer_overrides")
+        }
 
     def do_GET(self) -> None:
         if not self._valid_authority():
@@ -1254,7 +1257,7 @@ _WEB_ROUTES = {
     "/assets/canvas.js": (
         "text/javascript; charset=utf-8",
         render_face_script(
-            before_face="  if (companion.hidden) return;\n  if (renderTroko()) return;",
+            before_face="  previewOnly = companion.hidden || renderTroko();",
             start=False,
         ).encode("utf-8"),
     ),

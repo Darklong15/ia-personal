@@ -28,7 +28,7 @@ from .face_style import (
     PERFORMANCE_PROFILES,
     STYLE_RANGES,
     CharacterPackRegistry,
-    AvatarStudioState, AvatarStudioStore, MAX_PROFILE_BYTES, neutral_pack_style,
+    AvatarStudioState, AvatarStudioStore, MAX_PROFILE_BYTES, neutral_pack_style, _layer_overrides,
     FaceStyleConfig,
     FaceStyleError,
     layer_render_policy,
@@ -55,7 +55,7 @@ _PROFILE_PREVIEW = "/api/style/profile/preview"
 _NAMED_PATHS = {"/api/style/profile/" + action: action for action in ("save", "apply", "delete")}
 _STYLE_POSTS = {_STYLE_PATH, _PROFILE_IMPORT, _PROFILE_PREVIEW, *_NAMED_PATHS}
 _PACKS_PATH = "/api/packs/"
-_MAX_STYLE_BYTES = 1024
+_MAX_STYLE_BYTES = 8192
 _DEFAULT_EXPRESSION = create_expression_state(operational_state="idle")
 
 
@@ -387,14 +387,15 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
                     self.server.refresh_studio()
                     if self.path == _PROFILE_IMPORT:
                         studio = AvatarStudioState.parse(body)
-                        warnings = studio.reconcile(self.server.packs)
+                        warnings = studio.reconcile(self.server.packs, validate_layers=True)
                         studio.remember()
                     elif self.path in _NAMED_PATHS:
                         data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
                         if type(data) is not dict or data.keys() != {"name", "pack_id"}:
                             raise FaceStyleError("invalid named profile request")
                         studio = AvatarStudioState.parse(json.dumps(self.server.studio.to_dict()).encode("ascii"))
-                        studio.named_action(_NAMED_PATHS[self.path], data["name"], data["pack_id"])
+                        studio.named_action(_NAMED_PATHS[self.path], data["name"], data["pack_id"],
+                                            self.server.packs.load(studio.style.pack_id))
                         warnings = []
                     else:
                         studio = self.server.updated_studio(body)
@@ -422,10 +423,12 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
 
     def _style_payload(self, style: FaceStyleConfig) -> dict[str, object]:
         packs, diagnostics = self.server.packs.studio_snapshot()
-        if style.render_mode == "pack" and all(pack.pack_id != style.pack_id for pack in packs):
+        active_pack = next((pack for pack in packs if pack.pack_id == style.pack_id), None) if style.render_mode == "pack" else None
+        if style.render_mode == "pack" and active_pack is None:
             style = replace(style, render_mode="eyes", pack_id=None)
         return {
             "style": style.to_dict(),
+            "layer_overrides": self.server.studio.layer_overrides(active_pack),
             "presets": list(FACE_STYLE_PRESETS),
             "shapes": EYE_SHAPES,
             "eyewear_styles": EYEWEAR_STYLES,
@@ -496,10 +499,29 @@ class FaceSimulatorServer(ThreadingHTTPServer):
             raise FaceStyleError("invalid style fields")
         current = self.style
         studio = AvatarStudioState(current, dict(self.studio.overrides), self.studio.named_profiles)
-        if data == {"reset_pack_style": True} and type(data["reset_pack_style"]) is bool:
+        if data.keys() in ({"pack_id", "layer_edits"}, {"pack_id", "reset_layers"}):
+            if current.render_mode != "pack" or data["pack_id"] != current.pack_id:
+                raise FaceStyleError("active pack changed")
+            pack = self.packs.load(current.pack_id)
+            if pack is None or pack.render_mode != "layered":
+                raise FaceStyleError("layer editing requires a v2 pack")
+            if "layer_edits" in data:
+                studio.set_layers(pack, data["layer_edits"], patch=True)
+            elif data["reset_layers"] is True:
+                studio.set_layers(pack, {})
+            else:
+                raise FaceStyleError("invalid layer reset")
+        elif data == {"reset_pack_style": True} and type(data["reset_pack_style"]) is bool:
             studio.style = neutral_pack_style(current, current.pack_id if current.render_mode == "pack" else None)
-        elif data.keys() == FaceStyleConfig.__dataclass_fields__.keys():
+        elif data.keys() - {"layer_overrides"} == FaceStyleConfig.__dataclass_fields__.keys():
+            layers = _layer_overrides(data.pop("layer_overrides")) if "layer_overrides" in data else None
             studio.style = FaceStyleConfig.from_dict(data)
+            if layers is not None:
+                if studio.style.render_mode != "pack" and layers:
+                    raise FaceStyleError("layer editing requires a v2 pack")
+                pack = self.packs.load(studio.style.pack_id) if studio.style.render_mode == "pack" else None
+                if pack is not None:
+                    studio.set_layers(pack, layers)
         else:
             # Validate the original request before considering stored defaults.
             candidate = _parse_style(body, current)
@@ -507,7 +529,9 @@ class FaceSimulatorServer(ThreadingHTTPServer):
                 current.pack_id if current.render_mode == "pack" else None
             ) and candidate.pack_id is not None:
                 baseline = neutral_pack_style(current, candidate.pack_id)
-                baseline = replace(baseline, **studio.overrides.get(candidate.pack_id, {}))
+                saved = dict(studio.overrides.get(candidate.pack_id, {}))
+                saved.pop("layer_overrides", None)
+                baseline = replace(baseline, **saved)
                 candidate = _parse_style(body, baseline)
             studio.style = candidate
         studio.reconcile(self.packs)

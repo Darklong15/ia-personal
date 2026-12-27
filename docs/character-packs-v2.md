@@ -428,18 +428,74 @@ Z-order controls composition independently of those transforms.
 | `effects`, `status_indicator` | Base geometry. Alert/error tint can apply to status, independent of the ocular group and lip sync. | Skip missing optional artwork. Status survives performance degradation. |
 | `sprite`, `lite_sprite` | Use the baked eye pose. In v1, WAV amplitude selects resting or speaking artwork. In v2, independent mouth and status layers still compose by z-index. | Lite prefers ready emotion lite art, then base lite art, then essential layers. Independent tint, spacing or mouth customization can select layers instead of baked v2 art. |
 
-### Acceptance criteria for the D4.3b editor
+### Visual layer editor (D4.3b)
 
-- Address each edit by pack ID and persistent `layer_id`. Switching
-  emotions, replacing assets, previewing or reopening a pack preserves
-  the identity of each slot.
-- Preview anchor, pivot, scale, visibility and bounded z-index using the
-  shared 240 × 240 renderer. Provide an accessible keyboard path and
-  keep reduced-motion behavior.
-- Keep recorded edits in the base fields and route changes through
-  validated local persistence. Preserve existing v1/v2 packs and saved
-  profiles when loading, importing or exporting. Invalid edits leave the
-  last valid state available.
-- Verify preview and saved geometry in each profile, including frozen
-  brows and baked alternatives. Concurrent D5 eye motion and lip sync
-  continue to follow the role precedence above throughout editing.
+- [x] The editor addresses each slot by pack ID and persistent `layer_id`,
+  including when emotions swap its artwork.
+- [x] The shared 240 × 240 canvas previews visibility, drawing order, anchor,
+  pivot and scale. The controls work by keyboard and respect reduced motion.
+- [x] Local persistence validates edits and supports Undo/Redo, individual
+  and pack-wide layer resets, named profiles, and JSON export, preview and import.
+  Legacy packs and profile files load with their existing defaults.
+- [x] The panel identifies layers omitted or frozen by the active budget
+  (desktop 11/9, embedded 10/8 and lite 9/7 active/animated per composition).
+  Baked alternatives retain their own geometry. D5 blink, gaze, brows and
+  WAV lip sync still use the role precedence above.
+
+The panel appears in Avatar Studio when a v2 pack is active, with a live
+preview alongside the controls. The top row draws last. **Subir** and
+**Bajar** swap neighboring slots. If any slots
+share a z-index, the editor assigns distinct z-indices in the resulting
+order within the contract bounds. Shape sliders preview during input and
+commit on change. **Restaurar capa** removes one slot's overrides and
+**Restaurar todas las capas** removes all of them for the active pack.
+Companion Dock displays the saved result through its read-only style polling.
+
+#### Layer overrides in profile JSON
+
+Studio schema `1.0` continues to store the active global style in
+`active_style`. An optional `layer_overrides` object can appear inside a
+pack's `pack_overrides` entry or any named profile for that pack. Each key
+is a contract `layer_id` and each value is a nonempty set of partial base
+fields. For example, these are two entries within a complete export:
+
+```json
+{
+  "pack_overrides": {
+    "robo-cyan": {
+      "layer_overrides": {
+        "left-eye": {"visible": true, "anchor": [0.3, 0.5], "z_index": 7}
+      }
+    }
+  },
+  "named_profiles": {
+    "robo-cyan": {
+      "Close-up": {
+        "layer_overrides": {
+          "left-eye": {"pivot": [0.25, 0.5], "scale": 1.25}
+        }
+      }
+    }
+  }
+}
+```
+
+`visible` is boolean, `z_index` is an integer in `[-100, 100]`, `anchor`
+and `pivot` are two numbers in `[0, 1]`, and `scale` is in `[0.25, 4.0]`.
+Omitted fields inherit the manifest's base values. An explicit pivot also
+sets the origin for local motion. Applying a named profile replaces the
+pack's current layer overrides. Applying a legacy profile restores the
+manifest defaults for its layers.
+
+Dry-run validates the same fields and known layer IDs as import and reports
+the counts of overridden slots in active pack settings and named profiles.
+Overrides for packs that are missing are retained for later use. For installed
+packs, overrides must refer to a v2 slot declared by the current manifest.
+Visibility edits can expose extra slots. If a composition reaches a cap,
+the renderer preserves the essential artwork, mouth and status before
+omitting lower-priority layers or freezing their motion.
+
+The shared `GET /api/style` exposes the active pack's `layer_overrides`.
+`POST /api/style` accepts `pack_id` with `layer_edits`, a map of partial
+updates by layer ID. A `null` entry restores that layer. Send `pack_id`
+with `reset_layers: true` to restore all layers of the active v2 pack.

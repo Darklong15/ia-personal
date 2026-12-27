@@ -79,6 +79,7 @@ def layer_render_policy() -> dict[str, object]:
         "version": LAYER_CONTRACT_VERSION, "artboard": LAYER_ARTBOARD, "order": LAYER_ORDER,
         "profiles": {name: asdict(budget) for name, budget in LAYER_BUDGETS.items()},
         "blink_roles": sorted(_BLINK_ROLES), "animated_roles": sorted(_ANIMATED_ROLES),
+        "z_range": _LAYER_Z_RANGE, "scale_range": _LAYER_SCALE_RANGE,
     }
 MOTION_LIMITS = MappingProxyType({
     "max_iris_shift_px": (14, 8),
@@ -357,6 +358,24 @@ def _layer_point(value: object) -> tuple[float, float]:
     return float(value[0]), float(value[1])
 
 
+def _layer_base_fields(data: object) -> dict[str, object]:
+    if type(data) is not dict or data.keys() - LayerBase.__dataclass_fields__.keys():
+        raise _layer_error("invalid_layer_geometry", "Invalid base layer fields")
+    fields = dict(data)
+    for key in fields.keys() & {"anchor", "pivot"}:
+        fields[key] = _layer_point(fields[key])
+    for key, (minimum, maximum), types in (
+        ("scale", _LAYER_SCALE_RANGE, (int, float)), ("z_index", _LAYER_Z_RANGE, (int,)),
+    ):
+        if key in fields and (type(fields[key]) not in types or not minimum <= fields[key] <= maximum):
+            raise _layer_error("invalid_layer_geometry", "Invalid layer scale or z-index")
+    if "scale" in fields:
+        fields["scale"] = float(fields["scale"])
+    if "visible" in fields and type(fields["visible"]) is not bool:
+        raise _layer_error("invalid_layer_geometry", "Invalid layer visibility")
+    return fields
+
+
 def _normalize_layers(data: object, roles: set[str]) -> tuple[PackLayer, ...]:
     if type(data) is not dict or data.keys() != {"version", "layers"}:
         raise _layer_error("invalid_layer_contract", "Expected layer contract version and layers")
@@ -388,22 +407,10 @@ def _normalize_layers(data: object, roles: set[str]) -> tuple[PackLayer, ...]:
         layer_id = entry.get("layer_id", role)
         if not entry and layer_id in ids:
             raise _layer_error("duplicate_layer_id", "Layer ID conflicts with a default layer ID")
-        base = entry.get("base", {})
-        if type(base) is not dict or base.keys() - LayerBase.__dataclass_fields__.keys():
-            raise _layer_error("invalid_layer_geometry", "Invalid base layer fields")
-        pivot = _layer_point(base.get("pivot", _LAYER_PIVOTS.get(role, (0.5, 0.5))))
-        anchor = _layer_point(base.get("anchor", pivot))
-        scale = base.get("scale", 1.0)
-        z_index = base.get("z_index", _LAYER_RANK[role])
-        visible = base.get("visible", True)
-        if (
-            type(scale) not in (int, float) or not _LAYER_SCALE_RANGE[0] <= scale <= _LAYER_SCALE_RANGE[1]
-            or type(z_index) is not int or not _LAYER_Z_RANGE[0] <= z_index <= _LAYER_Z_RANGE[1]
-            or type(visible) is not bool
-        ):
-            raise _layer_error("invalid_layer_geometry", "Invalid layer scale, visibility or z-index")
-        result.append(PackLayer(layer_id, role, LayerBase(anchor, pivot, float(scale), visible, z_index),
-                                "pivot" not in base))
+        base = _layer_base_fields(entry.get("base", {}))
+        pivot = base.get("pivot", _LAYER_PIVOTS.get(role, (0.5, 0.5)))
+        defaults = LayerBase(pivot, pivot, 1.0, True, _LAYER_RANK[role])
+        result.append(PackLayer(layer_id, role, replace(defaults, **base), "pivot" not in base))
     return tuple(sorted(result, key=lambda layer: (layer.base.z_index, _LAYER_RANK[layer.role])))
 
 
@@ -812,6 +819,41 @@ def _profile_name(name: object) -> str:
     return name
 
 
+def _layer_overrides(data: object, *, allow_reset: bool = False) -> dict:
+    if type(data) is not dict or len(data) > MAX_LAYER_SLOTS:
+        raise FaceStyleError("invalid layer overrides")
+    result = {}
+    for layer_id, values in data.items():
+        if not _valid_pack_id(layer_id):
+            raise FaceStyleError("invalid layer ID")
+        if values is None and allow_reset:
+            result[layer_id] = None
+        else:
+            fields = _layer_base_fields(values)
+            if not fields:
+                raise FaceStyleError("empty layer override")
+            result[layer_id] = fields
+    return result
+
+
+def _profile_values(values: object, fields: frozenset[str], *, allow_layers: bool) -> dict:
+    allowed = fields | {"layer_overrides"} if allow_layers else fields
+    if type(values) is not dict or values.keys() - allowed:
+        raise FaceStyleError("invalid profile fields")
+    style = {key: values[key] for key in values if key != "layer_overrides"}
+    normalized = FaceStyleConfig.from_dict(style).to_dict()
+    result = {key: normalized[key] for key in style}
+    if "layer_overrides" in values:
+        result["layer_overrides"] = _layer_overrides(values["layer_overrides"])
+    return result
+
+
+def _check_layer_ids(pack: CharacterPack, overrides: dict) -> None:
+    ids = {layer.layer_id for layer in pack.layer_contract} if pack.render_mode == "layered" else set()
+    if overrides.keys() - ids:
+        raise FaceStyleError("layer ID is not part of the v2 pack")
+
+
 class AvatarStudioState:
     """Bounded, portable style state; no paths or arbitrary metadata in the schema."""
 
@@ -845,10 +887,9 @@ class AvatarStudioState:
             raise FaceStyleError("invalid pack overrides")
         overrides = {}
         for pack_id, values in raw.items():
-            if not _valid_pack_id(pack_id) or type(values) is not dict or values.keys() - PACK_OVERRIDE_FIELDS:
+            if not _valid_pack_id(pack_id):
                 raise FaceStyleError("invalid pack overrides")
-            normalized = FaceStyleConfig.from_dict(values).to_dict()
-            overrides[pack_id] = {key: normalized[key] for key in values}
+            overrides[pack_id] = _profile_values(values, PACK_OVERRIDE_FIELDS, allow_layers=True)
         named = data.get("named_profiles", {})
         if type(named) is not dict:
             raise FaceStyleError("invalid named profiles")
@@ -860,17 +901,44 @@ class AvatarStudioState:
             validated[pack_id] = {}
             for name, values in profiles.items():
                 _profile_name(name)
-                if type(values) is not dict or values.keys() - NAMED_OVERRIDE_FIELDS:
-                    raise FaceStyleError("invalid named profile fields")
-                normalized = FaceStyleConfig.from_dict(values).to_dict()
-                validated[pack_id][name] = {key: normalized[key] for key in values}
+                validated[pack_id][name] = _profile_values(
+                    values, NAMED_OVERRIDE_FIELDS, allow_layers=pack_id != PROCEDURAL_PROFILE_KEY,
+                )
         return cls(style, overrides, validated)
 
     @property
     def active_profile_key(self) -> str:
         return self.style.pack_id if self.style.render_mode == "pack" and self.style.pack_id else PROCEDURAL_PROFILE_KEY
 
-    def named_action(self, action: str, name: object, pack_id: object) -> None:
+    def layer_overrides(self, pack: CharacterPack | None) -> dict:
+        if pack is None or pack.render_mode != "layered":
+            return {}
+        saved = self.overrides.get(pack.pack_id, {}).get("layer_overrides", {})
+        return {layer_id: saved[layer_id] for layer_id in sorted(saved.keys() & {
+            layer.layer_id for layer in pack.layer_contract
+        })}
+
+    def set_layers(self, pack: CharacterPack, values: object, *, patch: bool = False) -> None:
+        incoming = _layer_overrides(values, allow_reset=patch)
+        _check_layer_ids(pack, incoming)
+        overrides = self.layer_overrides(pack) if patch else {}
+        for layer_id, fields in incoming.items():
+            if fields is None:
+                overrides.pop(layer_id, None)
+            else:
+                overrides[layer_id] = overrides.get(layer_id, {}) | fields
+        self._store_layers(pack.pack_id, overrides)
+
+    def _store_layers(self, pack_id: str, overrides: dict) -> None:
+        values = dict(self.overrides.get(pack_id, {}))
+        if overrides:
+            values["layer_overrides"] = overrides
+        else:
+            values.pop("layer_overrides", None)
+        self.overrides[pack_id] = values
+
+    def named_action(self, action: str, name: object, pack_id: object,
+                     pack: CharacterPack | None = None) -> None:
         name = _profile_name(name)
         key = self.active_profile_key
         if pack_id != key:
@@ -881,12 +949,19 @@ class AvatarStudioState:
                 raise FaceStyleError("too many profiles")
             values = self.style.to_dict()
             profiles[name] = {field: values[field] for field in sorted(NAMED_OVERRIDE_FIELDS)}
+            layers = self.layer_overrides(pack)
+            if layers:
+                profiles[name]["layer_overrides"] = layers
         elif name not in profiles:
             raise FaceStyleError("unknown profile")
         elif action == "apply":
             baseline = neutral_pack_style(self.style, self.style.pack_id) if key != PROCEDURAL_PROFILE_KEY else replace(
                 FaceStyleConfig(), show_fps=self.style.show_fps)
-            self.style = replace(baseline, **profiles[name])
+            values = dict(profiles[name])
+            layers = values.pop("layer_overrides", {})
+            if pack is not None:
+                self.set_layers(pack, layers)
+            self.style = replace(baseline, **values)
             self.remember()
         elif action == "delete":
             del profiles[name]
@@ -903,12 +978,15 @@ class AvatarStudioState:
 
     def preview(self, packs: CharacterPackRegistry) -> dict[str, object]:
         referenced = self.referenced_packs()
-        missing = self.reconcile(packs)
+        missing = self.reconcile(packs, validate_layers=True)
         summary = {
             "render_mode": self.style.render_mode,
             "pack_id": self.style.pack_id if self.style.render_mode == "pack" else None,
             "pack_overrides": len(self.overrides),
             "named_profiles": sum(map(len, self.named_profiles.values())),
+            "layer_overrides": sum(len(values.get("layer_overrides", {})) for values in self.overrides.values()),
+            "named_layer_overrides": sum(len(values.get("layer_overrides", {}))
+                                         for profiles in self.named_profiles.values() for values in profiles.values()),
             "present_packs": sorted(referenced - set(missing)),
             "missing_packs": missing,
             "warnings": missing,
@@ -922,10 +1000,14 @@ class AvatarStudioState:
         self.parse(body)
         return body
 
-    def reconcile(self, packs: CharacterPackRegistry) -> list[str]:
+    def reconcile(self, packs: CharacterPackRegistry, *, validate_layers: bool = False) -> list[str]:
         referenced = self.referenced_packs()
         installed, _ = packs.studio_snapshot() if referenced else ([], {})
         missing = referenced - {pack.pack_id for pack in installed}
+        if validate_layers:
+            for pack in installed:
+                for values in (self.overrides.get(pack.pack_id, {}), *self.named_profiles.get(pack.pack_id, {}).values()):
+                    _check_layer_ids(pack, values.get("layer_overrides", {}))
         if self.style.pack_id in missing:
             self.style = replace(self.style, render_mode="eyes", pack_id=None)
         elif self.style.render_mode == "pack" and self.style.pack_id is None:
@@ -935,9 +1017,13 @@ class AvatarStudioState:
     def remember(self) -> None:
         if self.style.render_mode == "pack" and self.style.pack_id:
             values = self.style.to_dict()
-            self.overrides[self.style.pack_id] = {
+            overrides = {
                 key: values[key] for key in sorted(PACK_OVERRIDE_FIELDS)
             }
+            layers = self.overrides.get(self.style.pack_id, {}).get("layer_overrides")
+            if layers:
+                overrides["layer_overrides"] = layers
+            self.overrides[self.style.pack_id] = overrides
 
 
 class AvatarStudioStore:

@@ -154,7 +154,7 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             b"organize-smart", b"organize-audit", b"organize-preview", b"tool-result",
         ):
             self.assertIn(b'id="' + control + b'"', html)
-        self.assertIn(b"if (renderTroko()) return;", self.request("GET", "/assets/canvas.js")[2])
+        self.assertIn(b"previewOnly = companion.hidden || renderTroko();", self.request("GET", "/assets/canvas.js")[2])
         self.assertIn(b"qwen2.5-coder:7b", html)
         self.assertNotRegex(html, rb"https?://|<script>|<style>|innerHTML")
         self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
@@ -221,7 +221,8 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
     def test_style_history_harness(self):
         script = self.request("GET", "/assets/canvas.js")[2].decode("utf-8")
         history = script[script.index("class StyleHistory"):script.index("let committedStyle")]
-        harness = history + """
+        snapshot = script[script.index("function styleSnapshot"):script.index("async function styleRequest")]
+        harness = history + snapshot + """
 const assert = require("node:assert/strict");
 for (let i=0; i<40; i++) styleHistory.record({glow:i});
 assert.equal(styleHistory.entries.length, 30);
@@ -236,6 +237,13 @@ styleHistory.accept(-1);
 styleHistory.record({glow:42});
 assert.equal(styleHistory.peek(1), undefined);
 assert.equal(styleHistory.entries.at(-1).glow, 42);
+const pose = new StyleHistory();
+const style = {render_mode: "pack", pack_id: "robot"};
+pose.record(styleSnapshot({style}));
+pose.record(styleSnapshot({style, layer_overrides: {"left-eye": {pivot: [.2, .6]}}}));
+assert.deepEqual(pose.peek(-1).layer_overrides, {});
+pose.accept(-1);
+assert.deepEqual(pose.peek(1).layer_overrides, {"left-eye": {pivot: [.2, .6]}});
 """
         result = subprocess.run(["node", "-"], input=harness.encode(), capture_output=True, timeout=10)
         self.assertEqual(0, result.returncode, result.stderr)
@@ -1213,12 +1221,18 @@ global.fetch = async () => {
             "emotion_overrides": {"happy": {"lite_sprite": "base.svg"},
                                   "alert": {"layers": {"status_indicator": "base.svg"}}},
         }), encoding="utf-8")
-        self.assertIn(b'id="performance_profile"', self.request("GET", "/")[2])
+        html = self.request("GET", "/")[2]
+        self.assertIn(b'id="performance_profile"', html)
+        self.assertIn(b'id="layer-preview"', html)
         data = self.api("POST", "/api/style", {
             "performance_profile": "embedded", "render_mode": "pack", "pack_id": "layered",
         })
         self.assertEqual("embedded", data["style"]["performance_profile"])
         self.assertEqual(data["style"], self.api("GET", "/api/state")["style"])
+        layers = {"base": {"anchor": [0.4, 0.6]}}
+        edited = self.api("POST", "/api/style", {"pack_id": "layered", "layer_edits": layers})
+        self.assertEqual(layers, edited["layer_overrides"])
+        self.assertEqual(layers, self.api("GET", "/api/state")["layer_overrides"])
         pack, = data["packs"]
         self.assertEqual("layered", pack["render_mode"])
         manifest = self.api("GET", "/api/packs/layered")
