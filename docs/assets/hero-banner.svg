@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" role="img" aria-labelledby="title desc">
-  <title id="title">ia-personal</title>
+  <title id="title">ia-personal v0.6.0</title>
   <desc id="desc">Local-First, Governed Multi-Model AI Workspace</desc>
   <defs>
     <clipPath id="banner-edge">
@@ -32,6 +32,10 @@
 
   <g font-family="system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif">
     <text x="310" y="105" fill="#F8FAFC" font-size="62" font-weight="700" letter-spacing="-1.5">ia-personal</text>
+    <g transform="translate(700 64)">
+      <rect width="112" height="41" rx="20.5" fill="#172554" stroke="#38BDF8"/>
+      <text x="56" y="27" fill="#BAE6FD" font-size="21" font-weight="600" text-anchor="middle">v0.6.0</text>
+    </g>
     <text x="313" y="151" fill="#CBD5E1" font-size="25" font-weight="400">Local-First, Governed Multi-Model AI Workspace</text>
     <line x1="313" y1="177" x2="1060" y2="177" stroke="#334155" stroke-width="2"/>
 
