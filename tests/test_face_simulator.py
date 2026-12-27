@@ -157,7 +157,7 @@ class FaceSimulatorHttpTests(unittest.TestCase):
         self.assertIn("requestAnimationFrame(render)", html)
         self.assertIn("Avatar Studio", html)
         for control in ("pack-gallery", "packs-diagnostics", "pack_tint_enabled",
-                        "reset-pack-style", "refresh-style", "pack_id",
+                        "reset-pack-style", "refresh-style", "pack_id", "layer-editor", "reset-layers",
                         "emotion", "operational_state", "intensity", "speaking"):
             self.assertIn('id="' + control + '"', html)
         for removed in ("studio-preview", "studio-emotion", "studio-intensity",
@@ -279,7 +279,7 @@ assert.deepEqual(sample(301), target);
     def test_layered_canvas_composition_motion_profiles_and_visibility(self):
         from ai_workspace.face_simulator import render_face_script
 
-        script = render_face_script(start=False)
+        script = render_face_script(start=False, before_face="  previewOnly = editorOnly;")
         directory = install_pack(self.packs_dir)
         path = "/api/packs/robot"
         flat_contract = json.loads(self.request("GET", path)[2])["layer_contract"]
@@ -304,10 +304,14 @@ assert.deepEqual(sample(301), target);
         ]}
         manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
         edited_contract = json.loads(self.request("GET", path)[2])["layer_contract"]
+        status, _, studio_payload = self.post_style({"render_mode": "pack", "pack_id": "robot"})
+        self.assertEqual(200, status)
         harness = (f"const normalizedFlat = {json.dumps(flat_contract)};\n"
                    f"const normalizedLayered = {json.dumps(layered_contract)};\n"
-                   f"const normalizedEdited = {json.dumps(edited_contract)};\n") + """
+                   f"const normalizedEdited = {json.dumps(edited_contract)};\n"
+                   f"const studioPayload = {studio_payload.decode('utf-8')};\n") + """
 const assert = require("node:assert/strict");
+let editorOnly = false;
 const media = {matches: false, addEventListener(type, callback) { listeners["media-" + type] = callback; }};
 globalThis.matchMedia = () => media;
 let operations = [], listeners = {}, nodes = new Map(), raf = new Map(), sequence = 0;
@@ -330,6 +334,7 @@ function mockContext(name) {
   return context;
 }
 const mainContext = mockContext("main");
+const editorPreviewContext = mockContext("editor-preview");
 const mockCanvas = {getContext: () => mainContext, addEventListener(type, callback) {
   listeners[type] = callback;
 }, getBoundingClientRect: () => ({left: 0, top: 0, width: 240, height: 240})};
@@ -339,7 +344,11 @@ function createNode() {
 }
 globalThis.document = {
   visibilityState: "visible", querySelector: () => mockCanvas,
-  getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode()); return nodes.get(id); },
+  getElementById(id) {
+    if (id === "layer-preview") return {getContext: () => editorPreviewContext};
+    if (!nodes.has(id)) nodes.set(id, createNode());
+    return nodes.get(id);
+  },
   createElement(kind) {
     if (kind !== "canvas") return createNode();
     const context = mockContext("surface" + (++sequence));
@@ -934,6 +943,97 @@ style.show_mouth = false;
   assert.equal(requests, 1);
   assert.equal(lipTrack.playback_id, "e".repeat(32));
   assert.equal(mouthOpening(performance.now()), 0);
+
+  // Real editor handlers share the same confirmed style snapshots as Undo/Redo.
+  styleWrites = Promise.resolve();
+  style = studioPayload.style;
+  packManifest = {...layeredManifest, layer_contract: normalizedEdited,
+    layerByRole: layerIndex(normalizedEdited)};
+  let serverLayers = {}, rejectEdit = false;
+  globalThis.fetch = async (route, options) => {
+    assert.equal(route, "/api/style");
+    const body = JSON.parse(options.body);
+    if (body.layer_edits) {
+      assert.equal(body.pack_id, "robot");
+      if (rejectEdit) return {ok: false};
+      for (const [id, values] of Object.entries(body.layer_edits)) {
+        if (values === null) delete serverLayers[id];
+        else serverLayers[id] = {...serverLayers[id], ...values};
+      }
+    } else {
+      serverLayers = body.reset_layers ? {} : structuredClone(body.layer_overrides);
+    }
+    return {ok: true, json: async () => ({...studioPayload, layer_overrides: structuredClone(serverLayers)})};
+  };
+  acceptStyle(studioPayload);
+  assert.equal($("layer-editor").hidden, false);
+  const speech = layerRows.get("speech");
+  const anchorX = speech.sliders[0].input;
+  anchorX.value = "0.7";
+  anchorX.oninput();
+  assert.deepEqual(serverLayers, {});
+  assert.equal(styleHistory.peek(-1), undefined);
+  assert.deepEqual(effectiveLayers().byRole.get("speaking_mouth").base.anchor, [.7, .9]);
+  currentPad = [.3, .8, -.6];
+  operations = [];
+  assert(drawPack(3100, 0, blinkPose, 0, undefined, .5));
+  assert(operations.some(op => op[1] === "translate" && Math.abs(op[2] - 168) < 1e-8 && op[3] === 216));
+  assert(operations.some(op => op[1] === "scale" && Math.abs(op[3] - 11.5 / 6) < 1e-8));
+  assert(operations.some(op => op[1] === "rotate" && op[2] !== 0));
+  frame(3120);
+  assert(operations.some(op => op[0] === "editor-preview" && op[1] === "drawImage" && op[2] === mockCanvas));
+  editorOnly = true;
+  frame(3150);
+  assert(operations.some(op => op[0] === "editor-preview" && op[1] === "drawImage" && op[2] === url("base")));
+  assert(!operations.some(op => op[0] === "main"));
+  editorOnly = false;
+  anchorX.onchange();
+  await styleWrites;
+  assert.deepEqual(serverLayers.speech.anchor, [.7, .9]);
+  $("style-undo").onclick();
+  await styleWrites;
+  assert.deepEqual(effectiveLayers().byRole.get("speaking_mouth").base.anchor, [.6, .9]);
+  $("style-redo").onclick();
+  await styleWrites;
+  assert.deepEqual(effectiveLayers().byRole.get("speaking_mouth").base.anchor, [.7, .9]);
+  const beforeOrder = effectiveLayers().slots.map(layer => layer.layer_id);
+  speech.up.onclick();
+  await styleWrites;
+  assert.equal(effectiveLayers().slots.indexOf(effectiveLayers().byRole.get("speaking_mouth")),
+    beforeOrder.indexOf("speech") + 1);
+  speech.visible.checked = false;
+  speech.visible.onchange();
+  await styleWrites;
+  assert.equal(effectiveLayers().byRole.get("speaking_mouth").base.visible, false);
+  speech.reset.onclick();
+  await styleWrites;
+  assert.equal(effectiveLayers().byRole.get("speaking_mouth").base.visible, true);
+  assert(!Object.hasOwn(serverLayers, "speech"));
+  $("reset-layers").onclick();
+  await styleWrites;
+  assert.deepEqual(serverLayers, {});
+  rejectEdit = true;
+  anchorX.value = "0.1";
+  anchorX.oninput();
+  anchorX.onchange();
+  await styleWrites;
+  assert.equal(Number(anchorX.value), .6);
+  assert.match($("style-status").textContent, /No se pudo/);
+
+  for (const [name, active, animated] of [["desktop", 11, 9], ["embedded", 10, 8], ["lite", 9, 7]]) {
+    applyStyle({...studioPayload, style: {...studioPayload.style, performance_profile: name}}, false);
+    assert.match($("layer-budget").textContent, new RegExp(active + " capas activas / " + animated + " animadas"));
+    assert.equal(layerRows.get("behind").status.hidden, name === "desktop");
+    assert.equal(layerRows.get("brows").status.hidden, name === "desktop");
+  }
+  const limits = new Map();
+  const fullPlan = effectiveLayers().slots.filter(layer => layerPolicy.animated_roles.includes(layer.role)
+    || layer.role === "status_indicator");
+  const capped = capLayerPlan(fullPlan, layerBudget(), limits);
+  assert(capped.plan.length <= 9);
+  assert(capped.plan.some(layer => layer.role === "status_indicator"));
+  assert([...limits.values()].some(flags => flags.has("omitted")));
+  assert([...limits.values()].some(flags => flags.has("frozen")));
 })().catch(error => { console.error(error); process.exitCode = 1; });
 """
         checked = subprocess.run(
@@ -1040,7 +1140,7 @@ style.show_mouth = false;
         status, _, body = self.request("GET", STYLE_PATH)
         self.assertEqual(200, status)
         self.assertEqual({
-            "style": FACE_STYLE_PRESETS["cyber_cyan"].to_dict(),
+            "style": FACE_STYLE_PRESETS["cyber_cyan"].to_dict(), "layer_overrides": {},
             "presets": list(FACE_STYLE_PRESETS), "shapes": list(EYE_SHAPES), "packs": [],
             "eyewear_styles": list(EYEWEAR_STYLES), "headwear_styles": list(HEADWEAR_STYLES),
             "performance_profiles": ["desktop", "embedded", "lite"],
@@ -1105,6 +1205,78 @@ style.show_mouth = false;
             self.assertEqual(400, status)
             self.assertEqual({"error": "invalid request"}, json.loads(body))
         self.assertEqual(original, self.request("GET", STYLE_PATH)[2])
+
+    def test_layer_edit_persistence_profiles_import_and_reset(self):
+        directory = install_pack(self.packs_dir)
+        manifest = {
+            "schema_version": "2.0", "name": "Layer editor",
+            "layers": {"base": "face.png", "brows": "face.png"},
+            "layer_contract": {"version": "1.0", "layers": [
+                {"layer_id": "face-art", "role": "base", "base": {"scale": 0.8}},
+            ]},
+        }
+        (directory / "pack.json").write_text(json.dumps(manifest), encoding="utf-8")
+        before_manifest = self.request("GET", "/api/packs/robot")[2]
+        self.assertEqual(200, self.post_style({"render_mode": "pack", "pack_id": "robot"})[0])
+        body = {"pack_id": "robot", "layer_edits": {"face-art": {"z_index": -99, "visible": False,
+                "anchor": [0.2, 0.9], "pivot": [0.1, 0.7], "scale": 1.4}, "brows": {"scale": 0.8}}}
+        status, _, raw = self.post_style(body)
+        self.assertEqual(200, status)
+        self.assertEqual(body["layer_edits"], json.loads(raw)["layer_overrides"])
+        status, _, raw = self.post_style({"pack_id": "robot", "layer_edits": {"brows": {"visible": False}}})
+        self.assertEqual(200, status)
+        updated = body["layer_edits"] | {"brows": {"scale": 0.8, "visible": False}}
+        self.assertEqual(updated, json.loads(raw)["layer_overrides"])
+        exported_path = "/api/style/profile/export"
+        headers = {"Content-Type": "application/json", "Origin": self.server.url}
+
+        def post_profile(action, values):
+            return self.request("POST", "/api/style/profile/" + action, json.dumps(values), headers)
+
+        name = {"pack_id": "robot", "name": "Mi pose"}
+        self.assertEqual(200, post_profile("save", name)[0])
+        saved = self.request("GET", exported_path)[2]
+        exported = json.loads(saved)
+        self.assertEqual(updated, exported["pack_overrides"]["robot"]["layer_overrides"])
+        self.assertEqual(updated, exported["named_profiles"]["robot"]["Mi pose"]["layer_overrides"])
+        for invalid in ({"pack_id": "other", "layer_edits": {"brows": {"scale": 1}}},
+                        {"pack_id": "robot", "layer_edits": {"base": {"visible": True}}},
+                        {"pack_id": "robot", "layer_edits": {"face-art": {"z_index": 101}}},
+                        {"pack_id": "robot", "reset_layers": 1}):
+            self.assertEqual(400, self.post_style(invalid)[0])
+            self.assertEqual(saved, self.request("GET", exported_path)[2])
+
+        self.assertEqual(200, self.post_style({"render_mode": "eyes"})[0])
+        self.assertEqual({}, json.loads(self.request("GET", STYLE_PATH)[2])["layer_overrides"])
+        self.assertEqual(400, self.post_style(body)[0])
+        status, _, raw = self.post_style({"render_mode": "pack", "pack_id": "robot"})
+        self.assertEqual(200, status)
+        self.assertEqual(updated, json.loads(raw)["layer_overrides"])
+        status, _, raw = self.post_style({"pack_id": "robot", "layer_edits": {"face-art": None}})
+        self.assertEqual(200, status)
+        self.assertEqual({"brows": updated["brows"]}, json.loads(raw)["layer_overrides"])
+        status, _, raw = self.post_style({"pack_id": "robot", "reset_layers": True})
+        self.assertEqual(200, status)
+        reset = json.loads(raw)
+        self.assertEqual({}, reset["layer_overrides"])
+        self.assertEqual(200, post_profile("apply", name)[0])
+        self.assertEqual(updated, json.loads(self.request("GET", STYLE_PATH)[2])["layer_overrides"])
+        status, _, raw = self.post_style(reset["style"] | {"layer_overrides": {}})
+        self.assertEqual(200, status)
+        self.assertEqual({}, json.loads(raw)["layer_overrides"])
+        before_preview = self.server.store.path.read_bytes()
+        status, _, raw = post_profile("preview", exported)
+        self.assertEqual(200, status)
+        summary = json.loads(raw)
+        self.assertEqual((2, 2), (summary["layer_overrides"], summary["named_layer_overrides"]))
+        exported["pack_overrides"]["robot"]["layer_overrides"]["unknown"] = {"visible": True}
+        self.assertEqual(400, post_profile("preview", exported)[0])
+        self.assertEqual(400, post_profile("import", exported)[0])
+        self.assertEqual(before_preview, self.server.store.path.read_bytes())
+        self.assertEqual(200, post_profile("import", json.loads(saved))[0])
+        self.assertEqual(updated, json.loads(self.request("GET", STYLE_PATH)[2])["layer_overrides"])
+        self.assertEqual(before_manifest, self.request("GET", "/api/packs/robot")[2])
+        self.assertNotIn(b'id="layer-editor"', self.request("GET", "/companion")[2])
 
     def test_performance_profile_and_layered_api(self):
         for profile in ("embedded", "lite", "desktop"):

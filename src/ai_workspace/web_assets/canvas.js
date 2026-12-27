@@ -36,9 +36,10 @@ const poses = {
   alert:     [[37,37],[72,72],[-7,-7],[.03,-.03],[7,7],[-4,-4],[0,0]]
 };
 const $ = id => document.getElementById(id);
-const canvas = document.querySelector("canvas");
+const canvas = document.querySelector("canvas:not(#layer-preview)");
 const dockMode = typeof location !== "undefined" && location.pathname === "/companion";
-const ctx = canvas.getContext("2d");
+const faceContext = canvas.getContext("2d");
+let ctx = faceContext;
 let style = __DEFAULT_STYLE__;
 let availablePacks = [];
 let packManifest, packGeneration = 0;
@@ -240,7 +241,7 @@ function resetPointer() {
 
 function updatePointer(event) {
   if (profile() !== "desktop" || reducedMotion.matches) return;
-  const bounds = canvas.getBoundingClientRect();
+  const bounds = (event.currentTarget || canvas).getBoundingClientRect();
   if (!bounds.width || !bounds.height) return;
   pointer.targetX = Math.max(-1, Math.min(1, 2 * (event.clientX - bounds.left) / bounds.width - 1));
   pointer.targetY = Math.max(-1, Math.min(1, 2 * (event.clientY - bounds.top) / bounds.height - 1));
@@ -536,6 +537,199 @@ const styleFields = [
   "pack_tint_enabled", "show_fps", ...Object.keys(styleSliders)
 ];
 let styleWrites = Promise.resolve();
+let confirmedLayers = {}, renderedLayers = {}, layerDraft = null;
+const pendingLayers = [];
+let layerView = null, editorPack = null, editorOrder = "", layerRows = new Map();
+let frameLayerLimits = new Map();
+const layerPreview = !dockMode && $("layer-preview");
+const layerPreviewContext = layerPreview?.getContext?.("2d");
+let previewOnscreen = true;
+layerPreview?.addEventListener?.("pointermove", updatePointer);
+layerPreview?.addEventListener?.("pointerleave", resetPointer);
+if (layerPreviewContext && typeof IntersectionObserver !== "undefined") {
+  new IntersectionObserver(([entry]) => { previewOnscreen = entry.isIntersecting; }).observe(layerPreview);
+}
+
+function layerPreviewActive() {
+  return layerPreviewContext && previewOnscreen && packManifest?.render_mode === "layered";
+}
+
+function activePackId() {
+  return style.render_mode === "pack" ? style.pack_id : null;
+}
+
+function previewLayers() {
+  const id = activePackId();
+  let values = {...confirmedLayers};
+  for (const change of [...pendingLayers, layerDraft]) {
+    if (!change || change.pack_id !== id) continue;
+    if (change.reset_layers) values = {};
+    for (const [key, fields] of Object.entries(change.layer_edits || {})) {
+      if (fields === null) delete values[key];
+      else values[key] = {...(Object.hasOwn(values, key) ? values[key] : {}), ...fields};
+    }
+  }
+  renderedLayers = values;
+}
+
+function effectiveLayers() {
+  if (layerView?.pack === packManifest && layerView.overrides === renderedLayers) return layerView;
+  const slots = packManifest.layer_contract.layers;
+  const edited = slots.map(layer => {
+    if (!Object.hasOwn(renderedLayers, layer.layer_id)) return layer;
+    const fields = renderedLayers[layer.layer_id];
+    return {...layer, base: {...layer.base, ...fields}, auto_pivot: layer.auto_pivot && !Object.hasOwn(fields, "pivot")};
+  });
+  edited.sort((a, b) => a.base.z_index - b.base.z_index
+    || layerPolicy.order.indexOf(a.role) - layerPolicy.order.indexOf(b.role));
+  layerView = {pack: packManifest, overrides: renderedLayers, slots: edited,
+    byRole: new Map(edited.map(layer => [layer.role, layer]))};
+  return layerView;
+}
+
+function editLayer(layer, fields, preview = false) {
+  if (editorPack !== packManifest || !activePackId()) return;
+  const change = {pack_id: activePackId(), layer_edits: {[layer.layer_id]: fields}};
+  if (preview) {
+    layerDraft = change;
+    previewLayers();
+  } else {
+    updateStyle(change);
+  }
+}
+
+function moveLayer(layer, direction) {
+  const slots = [...effectiveLayers().slots].reverse();
+  const index = slots.findIndex(slot => slot.layer_id === layer.layer_id);
+  const neighbor = index + direction;
+  if (index < 0 || neighbor < 0 || neighbor >= slots.length) return;
+  let indices = slots.map(slot => slot.base.z_index);
+  if (new Set(indices).size !== indices.length) {
+    const top = Math.min(layerPolicy.z_range[1], Math.max(indices[0], layerPolicy.z_range[0] + slots.length - 1));
+    indices = indices.map((_, i) => top - i);
+  }
+  [slots[index], slots[neighbor]] = [slots[neighbor], slots[index]];
+  const edits = Object.fromEntries(slots.flatMap((slot, i) => slot.base.z_index === indices[i]
+    ? [] : [[slot.layer_id, {z_index: indices[i]}]]));
+  updateStyle({pack_id: activePackId(), layer_edits: edits});
+}
+
+function layerButton(label, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.onclick = action;
+  return button;
+}
+
+function createLayerRow(layer) {
+  const item = document.createElement("li");
+  const fields = document.createElement("fieldset");
+  const legend = document.createElement("legend");
+  legend.textContent = layer.layer_id === layer.role ? layer.layer_id : `${layer.layer_id} · ${layer.role}`;
+  const current = () => effectiveLayers().byRole.get(layer.role).base;
+  const visibility = document.createElement("label");
+  const visible = document.createElement("input");
+  visible.type = "checkbox";
+  visible.onchange = () => editLayer(layer, {visible: visible.checked});
+  visibility.append(visible, " Visible");
+  const controls = document.createElement("div");
+  controls.className = "layer-actions";
+  const up = layerButton("Subir", () => moveLayer(layer, -1));
+  const down = layerButton("Bajar", () => moveLayer(layer, 1));
+  const reset = layerButton("Restaurar capa", () => editLayer(layer, null));
+  const order = document.createElement("span");
+  controls.append(up, down, reset, order);
+  const status = document.createElement("p");
+  status.className = "layer-status";
+  fields.append(legend, visibility, controls, status);
+  const geometry = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = "Geometría";
+  geometry.append(summary);
+  fields.append(geometry);
+  const sliders = [];
+  for (const [key, axis, name] of [["anchor", 0, "Anclaje X"], ["anchor", 1, "Anclaje Y"],
+    ["pivot", 0, "Pivote X"], ["pivot", 1, "Pivote Y"], ["scale", null, "Escala base"]]) {
+    const label = document.createElement("label");
+    label.className = "slider";
+    const input = document.createElement("input");
+    const value = document.createElement("span");
+    value.setAttribute("aria-hidden", "true");
+    const [min, max] = axis === null ? layerPolicy.scale_range : [0, 1];
+    Object.assign(input, {type: "range", min, max, step: .01});
+    const edited = () => ({[key]: axis === null ? Number(input.value)
+      : current()[key].map((coordinate, i) => i === axis ? Number(input.value) : coordinate)});
+    input.oninput = () => {
+      value.textContent = input.value;
+      editLayer(layer, edited(), true);
+    };
+    input.onchange = () => editLayer(layer, edited());
+    label.append(name, value, input);
+    geometry.append(label);
+    sliders.push({input, value, read: base => axis === null ? base[key] : base[key][axis]});
+  }
+  item.append(fields);
+  return {item, visible, up, down, reset, order, status, sliders};
+}
+
+function updateLayerStatus(slots) {
+  const budget = layerBudget();
+  for (const {layer_id, role, base} of slots) {
+    const row = layerRows.get(layer_id);
+    if (!row) continue;
+    const flags = frameLayerLimits.get(role);
+    let message = "";
+    if (base.visible) {
+      if (budget.omitted.includes(role) || flags?.has("omitted")) message = "Omitida por el presupuesto";
+      else if (flags?.has("baked")) message = "Sustituida en la composición precompuesta";
+      else if (budget.frozen.includes(role) || flags?.has("frozen")) message = "Animación congelada por el presupuesto";
+    }
+    row.status.hidden = !message;
+    if (row.status.textContent !== message) row.status.textContent = message;
+  }
+}
+
+function renderLayerEditor() {
+  if (dockMode) return;
+  const editor = $("layer-editor");
+  editor.hidden = packManifest?.render_mode !== "layered";
+  if (editorPack !== packManifest || editor.hidden) {
+    editorPack = packManifest;
+    editorOrder = "";
+    layerRows = new Map();
+    frameLayerLimits = new Map();
+    $("layer-list").replaceChildren();
+  }
+  if (editor.hidden) return;
+  const budget = layerBudget();
+  $("layer-budget").textContent = `${profile()} · hasta ${budget.max_active} capas activas / ${budget.max_animated} animadas por composición`;
+  const slots = [...effectiveLayers().slots].reverse();
+  const order = slots.map(layer => layer.layer_id).join(" ");
+  if (order !== editorOrder) {
+    const focus = document.activeElement;
+    for (const layer of slots) {
+      if (!layerRows.has(layer.layer_id)) layerRows.set(layer.layer_id, createLayerRow(layer));
+    }
+    $("layer-list").replaceChildren(...slots.map(layer => layerRows.get(layer.layer_id).item));
+    if (focus && $("layer-list").contains(focus)) focus.focus();
+    editorOrder = order;
+  }
+  slots.forEach(({layer_id, base}, index) => {
+    const row = layerRows.get(layer_id);
+    row.visible.checked = base.visible;
+    row.up.disabled = index === 0;
+    row.down.disabled = index === slots.length - 1;
+    row.reset.disabled = !Object.hasOwn(renderedLayers, layer_id);
+    row.order.textContent = `z ${base.z_index}`;
+    for (const {input, value, read} of row.sliders) {
+      input.value = read(base);
+      value.textContent = input.value;
+    }
+  });
+  $("reset-layers").disabled = !Object.keys(renderedLayers).length;
+  updateLayerStatus(slots);
+}
 
 function option(value, name = value) {
   const entry = document.createElement("option");
@@ -627,12 +821,16 @@ function applyStyle(data, refreshPack) {
   const previousProfile = profile();
   const previousMonitor = style.show_fps;
   style = data.style;
+  confirmedLayers = data.layer_overrides || {};
+  if (layerDraft?.pack_id !== activePackId()) layerDraft = null;
+  previewLayers();
   if (previousMonitor !== style.show_fps || previousProfile !== profile()) {
     resetFpsMonitor();
     $("fps-monitor").hidden = !style.show_fps;
     $("fps-monitor").textContent = style.show_fps ? "Midiendo FPS…" : "";
   }
   if (previousProfile !== profile()) {
+    frameLayerLimits = new Map();
     nextFrame = previousDraw = null;
     resetBehavior();
     resetPointer();
@@ -692,6 +890,7 @@ function applyStyle(data, refreshPack) {
       loadPack(id, generation);
     }
   }
+  renderLayerEditor();
 }
 
 // History contains confirmed styles only: slider previews never become entries.
@@ -717,9 +916,12 @@ function historyButtons() {
 }
 function acceptStyle(data, refreshPack = false, record = true) {
   applyStyle(data, refreshPack);
-  committedStyle = {...data.style};
+  committedStyle = styleSnapshot(data);
   if (record) styleHistory.record(committedStyle);
   historyButtons();
+}
+function styleSnapshot(data) {
+  return {...data.style, layer_overrides: data.layer_overrides || {}};
 }
 async function styleRequest(path, value) {
   const response = await fetch(styleEndpoint + path, {cache: "no-store", ...(value === undefined ? {} : {
@@ -729,15 +931,34 @@ async function styleRequest(path, value) {
   return response.json();
 }
 function updateStyle(change) {
+  const layerChange = change?.layer_edits || change?.reset_layers;
+  if (layerChange) {
+    layerDraft = null;
+    pendingLayers.push(change);
+    previewLayers();
+    renderLayerEditor();
+  }
   styleWrites = styleWrites.then(async () => {
     $("style-status").textContent = "";
     try {
-      acceptStyle(await styleRequest("", change), !change);
+      let data;
+      try {
+        data = await styleRequest("", change);
+      } finally {
+        if (layerChange) pendingLayers.shift();
+      }
+      acceptStyle(data, !change);
       if (change?.render_mode === "pack" && style.render_mode === "eyes") {
         $("style-status").textContent = "Pack no disponible. Se muestran los ojos.";
       }
     } catch {
-      if (committedStyle) style = {...committedStyle};
+      if (committedStyle) {
+        const {layer_overrides, ...confirmedStyle} = committedStyle;
+        style = confirmedStyle;
+        confirmedLayers = layer_overrides;
+      }
+      previewLayers();
+      renderLayerEditor();
       $("style-status").textContent = "No se pudo actualizar el estilo.";
     }
   });
@@ -751,8 +972,8 @@ function moveStyleHistory(direction) {
       acceptStyle(data, false, false);
       styleHistory.accept(direction);
       // A pack may have disappeared since the snapshot was recorded.
-      if (JSON.stringify(data.style) !== JSON.stringify(next)) {
-        styleHistory.entries[styleHistory.index] = {...data.style};
+      if (JSON.stringify(committedStyle) !== JSON.stringify(next)) {
+        styleHistory.entries[styleHistory.index] = committedStyle;
       }
       historyButtons();
       $("style-status").textContent = "";
@@ -806,6 +1027,7 @@ $("render_mode").onchange = event => updateStyle(event.target.value === "pack" ?
 } : {render_mode: "eyes"});
 $("refresh-style").onclick = () => updateStyle();
 $("reset-pack-style").onclick = () => updateStyle({reset_pack_style: true});
+$("reset-layers").onclick = () => updateStyle({pack_id: activePackId(), reset_layers: true});
 const profileLimit = 128 * 1024;
 function profileAction(action) {
   styleWrites = styleWrites.then(async () => {
@@ -876,7 +1098,8 @@ $("profile-file").onchange = event => {
     pendingImport = file;
     $("import-summary").textContent = "Modo: " + data.render_mode +
       (data.pack_id ? " · Pack: " + data.pack_id : "") + " · " +
-      data.pack_overrides + " ajustes de pack · " + data.named_profiles + " perfiles guardados.";
+      data.pack_overrides + " ajustes de pack · " + data.named_profiles + " perfiles guardados · " +
+      data.layer_overrides + " capas ajustadas en packs · " + data.named_layer_overrides + " en perfiles guardados.";
     $("import-present").textContent = "Packs disponibles: " + (data.present_packs.join(", ") || "ninguno");
     $("import-warnings").textContent = data.warnings.length
       ? "Packs no instalados: " + data.warnings.join(", ") : "";
@@ -926,6 +1149,7 @@ async function loadPack(id, generation) {
       ...Object.values(manifest.emotion_overrides || {})]) {
       for (const url of Object.values(map || {})) loadedSprite(url);
     }
+    renderLayerEditor();
   } catch {
     if (generation === packGeneration) {
       packNotice("Pack no disponible. Se muestran ojos procedurales.");
@@ -1115,7 +1339,7 @@ function transformLayer(context, layer, draw, offset = {}) {
   context.restore();
 }
 
-const visibleLayer = role => packManifest.layerByRole.get(role)?.base.visible;
+const visibleLayer = role => effectiveLayers().byRole.get(role)?.base.visible;
 
 function variantLayers(override) {
   const layers = Object.fromEntries(Object.entries(packManifest.layers)
@@ -1200,7 +1424,7 @@ function drawEyeLayer(context, layer, image, mask, motion, assets, frozen) {
     clipHalf(context, side);
     context.translate((side === 0 ? -1 : 1) * packSpacing(), 0);
     clipHalf(context, side);
-    if (!brow) {
+    if (!brow && !frozen) {
       // One shared eye-line transform keeps the silhouette, moving art and mask aligned.
       context.translate(x, motion.centerY);
       context.rotate(motion.lidAngles[side]);
@@ -1208,7 +1432,7 @@ function drawEyeLayer(context, layer, image, mask, motion, assets, frozen) {
       context.translate(-x, -120);
     }
     let offset;
-    if (masked) {
+    if (masked && !frozen) {
       offset = {dx: motion.dx, dy: motion.dy, scaleX: motion.scale, scaleY: motion.scale, pivot: [x, 120]};
     } else if (brow && !frozen) {
       offset = {dy: motion.browOffsets[side], angle: motion.browAngles[side], pivot: [x, 78]};
@@ -1237,8 +1461,35 @@ function drawEyeLayer(context, layer, image, mask, motion, assets, frozen) {
   }
 }
 
-function drawLayerVariant(context, override, motion, t, amplitude) {
+const budgetPriority = ["base", "sclera", "mouth", "speaking_mouth", "status_indicator", "sprite", "lite_sprite",
+  "iris_left", "iris_right", "iris", "eyelids", "eyelid_upper", "eyelid_lower", "brows", "highlights", "effects"];
+
+function markLayerLimit(limits, role, status) {
+  if (!limits) return;
+  if (!limits.has(role)) limits.set(role, new Set());
+  limits.get(role).add(status);
+}
+
+function capLayerPlan(plan, budget, limits) {
+  const frozen = new Set(budget.frozen);
+  const animated = ({role}) => layerPolicy.animated_roles.includes(role) && !frozen.has(role);
+  if (plan.length <= budget.max_active && plan.filter(animated).length <= budget.max_animated) {
+    return {plan, frozen};
+  }
+  // Visibility edits can expose extra slots. Preserve essential art independent of z-order.
+  const priority = [...plan].sort((a, b) => budgetPriority.indexOf(a.role) - budgetPriority.indexOf(b.role));
+  const active = new Set(priority.slice(0, budget.max_active));
+  for (const {role} of priority.slice(budget.max_active)) markLayerLimit(limits, role, "omitted");
+  for (const {role} of priority.filter(layer => active.has(layer) && animated(layer)).slice(budget.max_animated)) {
+    frozen.add(role);
+    markLayerLimit(limits, role, "frozen");
+  }
+  return {plan: plan.filter(layer => active.has(layer)), frozen};
+}
+
+function drawLayerVariant(context, override, motion, t, amplitude, limits) {
   const budget = layerBudget();
+  const {slots, byRole} = effectiveLayers();
   const layers = variantLayers(override);
   const assets = Object.fromEntries(Object.entries(layers)
     .filter(([role]) => !budget.omitted.includes(role))
@@ -1252,24 +1503,26 @@ function drawLayerVariant(context, override, motion, t, amplitude) {
   }
   const precomposed = !independent && (assets.lite_sprite ? "lite_sprite" : assets.sprite && "sprite");
   const mouth = layerMouth(assets, t, amplitude);
-  const plan = packManifest.layer_contract.layers.filter(({role}) => {
+  const candidates = slots.filter(({role}) => {
     if (role === "mouth" || role === "speaking_mouth") return role === mouth?.role;
-    if (precomposed) return role === precomposed || (role === "status_indicator" && assets[role]);
+    if (precomposed) {
+      const included = role === precomposed || (role === "status_indicator" && assets[role]);
+      if (!included && assets[role]) markLayerLimit(limits, role, "baked");
+      return included;
+    }
     return role !== "lite_sprite" && assets[role];
   });
   // A missing mouth role can still use the procedural WAV fallback.
-  if (mouth && !packManifest.layerByRole.has(mouth.role)) {
+  if (mouth && !byRole.has(mouth.role)) {
     const zIndex = layerPolicy.order.indexOf(mouth.role);
-    const next = plan.findIndex(layer => layer.base.z_index > zIndex
+    const next = candidates.findIndex(layer => layer.base.z_index > zIndex
       || (layer.base.z_index === zIndex && layerPolicy.order.indexOf(layer.role) > zIndex));
-    plan.splice(next < 0 ? plan.length : next, 0, {role: mouth.role});
+    candidates.splice(next < 0 ? candidates.length : next, 0, {role: mouth.role});
   }
-  const animated = plan.filter(({role}) => layerPolicy.animated_roles.includes(role)
-    && !budget.frozen.includes(role)).length;
-  if (plan.length > budget.max_active || animated > budget.max_animated) return false;
+  const {plan, frozen} = capLayerPlan(candidates, budget, limits);
 
   const maskRole = assets.sclera ? "sclera" : "base";
-  const mask = assets[maskRole] && {layer: packManifest.layerByRole.get(maskRole), image: assets[maskRole]};
+  const mask = assets[maskRole] && {layer: byRole.get(maskRole), image: assets[maskRole]};
   const drawMouth = layer => transformLayer(context, layer.base ? layer : null, () => {
     if (mouth.procedural) drawProceduralMouth(context, t, 0, amplitude);
     else layerImage(context, mouth.image);
@@ -1279,7 +1532,7 @@ function drawLayerVariant(context, override, motion, t, amplitude) {
     if (role === mouth?.role) {
       drawMouth(layer);
     } else if (layerPolicy.blink_roles.includes(role) || role === "brows") {
-      drawEyeLayer(context, layer, assets[role], mask, motion, assets, budget.frozen.includes(role));
+      drawEyeLayer(context, layer, assets[role], mask, motion, assets, frozen.has(role));
     } else {
       context.save();
       const alert = role === "status_indicator"
@@ -1309,7 +1562,7 @@ function overrideProgress(emotion, override, now) {
   return ease((now - packManifest.readySince.get(emotion)) / 160);
 }
 
-function drawLayeredPack(now, t, behavior, inactive, state, opening) {
+function drawLayeredPack(now, t, behavior, inactive, state, opening, limits) {
   const base = packManifest.layers;
   const required = ["base", "sclera"].filter(visibleLayer).map(role => base[role]).filter(Boolean);
   if (required.some(url => !loadedSprite(url))) {
@@ -1335,8 +1588,8 @@ function drawLayeredPack(now, t, behavior, inactive, state, opening) {
   }
   if (baseWeight > .001) variants.unshift([null, baseWeight]);
   variants = variants.sort((a, b) => b[1] - a[1]).slice(0, layerBudget().max_compositions);
-  if (!variants.length) return drawLayerVariant(ctx, null, motion, t, opening);
-  if (variants.length === 1) return drawLayerVariant(ctx, variants[0][0], motion, t, opening);
+  if (!variants.length) return drawLayerVariant(ctx, null, motion, t, opening, limits);
+  if (variants.length === 1) return drawLayerVariant(ctx, variants[0][0], motion, t, opening, limits);
   if (!variantSurface) variantSurface = surface();
   if (!blendSurface) blendSurface = surface();
   blendSurface.clearRect(0, 0, 240, 240);
@@ -1347,7 +1600,7 @@ function drawLayeredPack(now, t, behavior, inactive, state, opening) {
   let rendered = false;
   for (const [override, weight] of variants) {
     variantSurface.clearRect(0, 0, 240, 240);
-    if (!drawLayerVariant(variantSurface, override, motion, t, opening)) continue;
+    if (!drawLayerVariant(variantSurface, override, motion, t, opening, limits)) continue;
     rendered = true;
     blendSurface.globalAlpha = weight / totalWeight;
     blendSurface.drawImage(variantSurface.canvas, 0, 0);
@@ -1368,7 +1621,15 @@ function drawPack(now, t, behavior, inactive, state, opening = null) {
   ctx.translate(120, 120);
   ctx.scale(style.eye_scale, style.eye_scale);
   ctx.translate(-120, -120);
-  const ready = drawLayeredPack(now, t, behavior, inactive, state, opening);
+  const limits = !dockMode && editorPack === packManifest ? new Map() : null;
+  const ready = drawLayeredPack(now, t, behavior, inactive, state, opening, limits);
+  if (limits && (limits.size !== frameLayerLimits.size || [...limits].some(([role, flags]) => {
+    const previous = frameLayerLimits.get(role);
+    return flags.size !== previous?.size || [...flags].some(flag => !previous.has(flag));
+  }))) {
+    frameLayerLimits = limits;
+    updateLayerStatus(effectiveLayers().slots);
+  }
   if (ready) {
     const spacing = 39 + packSpacing();
     drawDetails(t, 0, spacing, false, true);
@@ -2199,7 +2460,19 @@ function render(now) {
   if (!frameDue(now)) return;
   const dt = previousDraw === null ? 0 : Math.min(100, now - previousDraw);
   previousDraw = now;
+  let previewOnly = false;
 __BEFORE_FACE__
+  if (previewOnly && !layerPreviewActive()) return;
+  ctx = previewOnly ? layerPreviewContext : faceContext;
+  try {
+    renderFaceFrame(now, dt);
+  } finally {
+    ctx = faceContext;
+  }
+  if (!previewOnly && layerPreviewActive()) layerPreviewContext.drawImage(canvas, 0, 0);
+}
+
+function renderFaceFrame(now, dt) {
   if (style.show_fps) measureFps(now);
   const {eyes, weights, rhythm, pad, emotions, variants} = sample(now);
   currentPad = pad;
@@ -2280,7 +2553,9 @@ async function dockPollStyle() {
   try {
     if (document.visibilityState !== "hidden") {
       const data = await styleRequest("");
-      if (JSON.stringify(style) !== JSON.stringify(data.style)) applyStyle(data, false);
+      if (JSON.stringify({...style, layer_overrides: confirmedLayers}) !== JSON.stringify(styleSnapshot(data))) {
+        applyStyle(data, false);
+      }
     }
   } catch { $("dock-state").textContent = "sin conexión"; }
   finally { setTimeout(dockPollStyle, 750); }

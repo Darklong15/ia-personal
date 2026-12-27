@@ -563,6 +563,43 @@ class CharacterPackTests(unittest.TestCase):
 
 
 class AvatarStudioStoreTests(unittest.TestCase):
+    def test_layer_overrides_validate_and_round_trip_without_pack_assets(self):
+        from ai_workspace.face_style import AvatarStudioState, AvatarStudioStore
+
+        with TemporaryDirectory() as folder:
+            registry = CharacterPackRegistry(Path(folder) / "packs")
+            store = AvatarStudioStore(registry)
+            layers = {"left-eye": {"anchor": [0, 1], "pivot": [0.2, 0.8], "scale": 4,
+                                   "z_index": -100, "visible": False}}
+            state = AvatarStudioState(FaceStyleConfig(pack_id="robot", render_mode="pack"))
+            profile = state.to_dict() | {
+                "pack_overrides": {"robot": {"layer_overrides": layers}},
+                "named_profiles": {"robot": {"Pose": {"layer_overrides": layers}}},
+            }
+            parsed = AvatarStudioState.parse(json.dumps(profile).encode())
+            self.assertEqual((0.0, 1.0), parsed.overrides["robot"]["layer_overrides"]["left-eye"]["anchor"])
+            store.save(parsed)
+            self.assertEqual(parsed.to_dict(), store.load(FaceStyleConfig()).to_dict())
+            summary = parsed.preview(registry)
+            self.assertEqual(["robot"], summary["missing_packs"])
+            self.assertEqual((1, 1), (summary["layer_overrides"], summary["named_layer_overrides"]))
+            self.assertEqual("eyes", parsed.style.render_mode)
+            for invalid in ([], {"../escape": {"visible": False}}, {"ok": None}, {"ok": {}},
+                            {"ok": {"z_index": True}}, {"ok": {"z_index": 101}},
+                            {"ok": {"anchor": [0]}}, {"ok": {"pivot": [False, 0]}},
+                            {"ok": {"anchor": [-0.1, 1]}}, {"ok": {"scale": float("nan")}},
+                            {"ok": {"scale": 0.24}}, {"ok": {"visible": 0}},
+                            {"ok": {"role": "brows"}},
+                            {f"layer-{i}": {"scale": 1} for i in range(MAX_LAYER_SLOTS + 1)}):
+                with self.subTest(invalid=invalid), self.assertRaises(FaceStyleError):
+                    AvatarStudioState.parse(json.dumps(profile | {
+                        "pack_overrides": {"robot": {"layer_overrides": invalid}},
+                    }).encode())
+            with self.assertRaises(FaceStyleError):
+                AvatarStudioState.parse(json.dumps(profile | {
+                    "named_profiles": {"__procedural__": {"Pose": {"layer_overrides": layers}}},
+                }).encode())
+
     def test_atomic_roundtrip_corruption_and_strict_schema(self):
         from ai_workspace.face_style import AvatarStudioState, AvatarStudioStore, MAX_PROFILE_BYTES
 
