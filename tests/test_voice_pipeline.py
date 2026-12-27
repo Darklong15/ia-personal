@@ -12,11 +12,13 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import wave
 
 from ai_workspace.execution_audit import ExecutionAuditLedger
+from ai_workspace import cli
 from ai_workspace.cli import main
 from ai_workspace.voice_pipeline import (
     FasterWhisperEngine,
@@ -24,6 +26,8 @@ from ai_workspace.voice_pipeline import (
     InMemoryVoiceAuditRecorder,
     PiperTtsEngine,
     Qwen3TtsEngine,
+    QwenTtsError,
+    V14_PROFILE,
     V2VoiceAuditRecorder,
     VoiceConfig,
     VoiceConfigurationError,
@@ -34,6 +38,7 @@ from ai_workspace.voice_pipeline import (
     build_tts_engine,
     _decode_wav_to_16k_mono_float32,
     process_v14_dsp,
+    prepare_local_v14,
 )
 
 
@@ -56,6 +61,26 @@ def make_wav(*, sample_rate: int = 22_050, channels: int = 1) -> bytes:
         wav_file.setframerate(sample_rate)
         wav_file.writeframes(frames)
     return output.getvalue()
+
+
+def write_local_v14_config(root: Path) -> Path:
+    config = root / ".ai-workspace" / "voice.local.toml"
+    model = config.parent / "qwen-base"
+    (model / "speech_tokenizer").mkdir(parents=True)
+    for filename in (
+        "config.json", "model.safetensors", "generation_config.json",
+        "speech_tokenizer/config.json", "speech_tokenizer/model.safetensors",
+    ):
+        (model / filename).touch()
+    reference = make_wav()
+    (root / "reference.wav").write_bytes(reference)
+    source = VOICE_CONFIG.read_text(encoding="utf-8")
+    before, clone = source.split("[voice.qwen_tts.profiles.v14_fusion_equilibrada]", 1)
+    clone = clone.replace('"Qwen/Qwen3-TTS-12Hz-1.7B-Base"', '"qwen-base"')
+    clone = clone.replace('ref_audio_sha256 = ""', f'ref_audio_sha256 = "{sha256(reference).hexdigest()}"')
+    clone = clone.replace('.ai-workspace/voice/v14/reference/V14_fusion_equilibrada_RAW.wav', 'reference.wav')
+    config.write_text(before + "[voice.qwen_tts.profiles.v14_fusion_equilibrada]" + clone, encoding="utf-8")
+    return config
 
 
 class FakeSttEngine:
@@ -340,6 +365,58 @@ class Qwen3TtsEngineTests(unittest.TestCase):
         self.assertIsInstance(engine, Qwen3TtsEngine)
         self.assertEqual(b"RIFF", engine.synthesize("mensaje")[:4])
 
+    def test_v14_pcm_tail_preserves_audio_and_tops_up_existing_silence(self) -> None:
+        rate = 24_000
+        minimum_tail = 3_600
+        speech = [-1.0, -0.25, 0.0, 0.25, 1.0]
+        for existing_tail in (0, 1_200, 4_800):
+            with self.subTest(existing_tail=existing_tail):
+                model = SimpleNamespace(
+                    generate_voice_design=lambda **_: (speech + [0.0] * existing_tail, rate),
+                )
+                original = Qwen3TtsEngine(model).synthesize("Productividad.")
+                audio = Qwen3TtsEngine(model, profile=V14_PROFILE).synthesize("Productividad.")
+                if existing_tail >= minimum_tail:
+                    self.assertEqual(audio, original)
+                with wave.open(BytesIO(original), "rb") as wav_file:
+                    original_pcm = wav_file.readframes(wav_file.getnframes())
+                with wave.open(BytesIO(audio), "rb") as wav_file:
+                    self.assertEqual(wav_file.getframerate(), rate)
+                    self.assertEqual(wav_file.getnframes(), len(speech) + max(minimum_tail, existing_tail))
+                    self.assertEqual(wav_file.readframes(len(speech) + existing_tail), original_pcm)
+                    self.assertEqual(wav_file.readframes(minimum_tail), bytes(2 * max(0, minimum_tail - existing_tail)))
+
+    @unittest.skipUnless(NUMPY_AVAILABLE, "numpy is not installed")
+    def test_v14_dsp_preserves_final_syllable_and_appends_pcm_silence(self) -> None:
+        config = VoiceConfig.from_file(VOICE_CONFIG).dsp
+        rate = 24_000
+        body = [0.60 * math.sin(math.tau * 440 * index / rate) for index in range(rate)]
+        syllable = [0.035 * math.sin(math.tau * 180 * index / rate) for index in range(2_880)]
+        silence_frames = rate // 4
+        for existing_tail in (0, rate // 3):
+            with self.subTest(existing_tail=existing_tail):
+                samples = body + syllable + [0.0] * existing_tail
+                model = SimpleNamespace(generate_voice_design=lambda **_: (samples, rate))
+                source = Qwen3TtsEngine(model).synthesize("Productividad.")
+                audio = Qwen3TtsEngine(model, profile=V14_PROFILE, dsp=config).synthesize("Productividad.")
+                self.assertEqual(audio, process_v14_dsp(source, config))
+                with wave.open(BytesIO(source), "rb") as wav_file:
+                    original_body = wav_file.readframes(len(body))
+                    original_tail = wav_file.readframes(len(syllable))
+                with wave.open(BytesIO(audio), "rb") as wav_file:
+                    self.assertEqual(wav_file.getnframes(), len(samples) + silence_frames)
+                    self.assertNotEqual(wav_file.readframes(len(body)), original_body)
+                    processed_tail = wav_file.readframes(len(syllable))
+                    self.assertEqual(wav_file.readframes(existing_tail + silence_frames),
+                                     bytes(2 * (existing_tail + silence_frames)))
+
+                # Check energy in every 20 ms window, including the last one.
+                for offset in range(0, len(original_tail), 960):
+                    original = struct.unpack("<480h", original_tail[offset:offset + 960])
+                    processed = struct.unpack("<480h", processed_tail[offset:offset + 960])
+                    self.assertGreaterEqual(sum(sample ** 2 for sample in processed),
+                                            0.99 * sum(sample ** 2 for sample in original))
+
     def test_public_style_override_keeps_voice_design_compatible(self) -> None:
         fake_model = self.FakeModel()
         engine = Qwen3TtsEngine(
@@ -450,6 +527,32 @@ class Qwen3TtsEngineTests(unittest.TestCase):
         self.assertNotIn(private_text, str(raised.exception))
         self.assertNotIn("backend detail", str(raised.exception))
 
+    def test_missing_reference_is_checked_before_model_load(self) -> None:
+        with patch.object(Qwen3TtsEngine, "_load_model") as load:
+            with self.assertRaises(QwenTtsError) as raised:
+                Qwen3TtsEngine(mode="voice_clone").synthesize("mensaje")
+        self.assertEqual("reference_unavailable", raised.exception.code)
+        load.assert_not_called()
+
+    def test_cuda_out_of_memory_has_a_fixed_code_for_load_and_generation(self) -> None:
+        class OutOfMemoryError(RuntimeError):
+            pass
+
+        def fail(*args, **kwargs):
+            raise OutOfMemoryError(r"private details C:\Users\personal\model")
+
+        torch = SimpleNamespace(cuda=SimpleNamespace(OutOfMemoryError=OutOfMemoryError))
+        with patch.dict(sys.modules, {"torch": torch}):
+            engines = (
+                Qwen3TtsEngine(model_loader=fail),
+                Qwen3TtsEngine(SimpleNamespace(generate_voice_design=fail)),
+            )
+            for engine in engines:
+                with self.assertRaises(QwenTtsError) as raised:
+                    engine.synthesize("mensaje")
+                self.assertEqual("cuda_out_of_memory", raised.exception.code)
+                self.assertEqual("Qwen3-TTS ran out of CUDA memory", str(raised.exception))
+
 
 class VoiceDspTests(unittest.TestCase):
     @unittest.skipUnless(NUMPY_AVAILABLE, "numpy is not installed")
@@ -515,6 +618,69 @@ class VoiceStatusTests(unittest.TestCase):
         self.assertIs(payload["availability"]["qwen_tts"], True)
         self.assertIs(payload["availability"]["dsp_numpy"], False)
         self.assertIs(payload["availability"]["cuda"], False)
+
+    def test_v14_status_uses_local_config_with_independent_asset_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = write_local_v14_config(root)
+            with (
+                patch.object(cli, "ROOT", root),
+                patch.object(cli, "DEFAULT_MEMORY_ROOT", config.parent),
+                patch.object(cli, "_optional_module_available", return_value=True),
+                patch.object(cli, "_passive_cuda_available", return_value=True),
+            ):
+                stream = StringIO()
+                with redirect_stdout(stream):
+                    self.assertEqual(main(["voice-status"]), 0)
+                self.assertEqual({"issues": [], "probe": "not_requested"}, json.loads(stream.getvalue())["v14"])
+
+                with patch.object(cli, "_probe_local_v14", return_value="cuda_out_of_memory") as probe:
+                    stream = StringIO()
+                    with redirect_stdout(stream):
+                        self.assertEqual(main(["voice-status", "--probe-v14"]), 2)
+                    self.assertEqual("cuda_out_of_memory", json.loads(stream.getvalue())["v14"]["probe"])
+                    self.assertEqual("voice_clone", probe.call_args.args[0].qwen_tts.selected.mode)
+
+                for filename in (root / "reference.wav", config.parent / "qwen-base/model.safetensors"):
+                    filename.unlink()
+                stream = StringIO()
+                with redirect_stdout(stream):
+                    self.assertEqual(main(["voice-status", "--probe-v14"]), 2)
+                payload = json.loads(stream.getvalue())
+                self.assertEqual({
+                    "issues": ["reference_unavailable", "local_voice_model_required"], "probe": "blocked",
+                }, payload["v14"])
+                self.assertNotIn("reference.wav", stream.getvalue())
+                self.assertNotIn("qwen-base", stream.getvalue())
+
+    def test_v14_rejects_paths_with_traversal_and_keeps_explicit_design(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = write_local_v14_config(root)
+            config = VoiceConfig.from_file(path)
+            qwen = config.qwen_tts
+            profile = qwen.selected
+            invalid = replace(profile, ref_audio_path=".ai-workspace/../reference.wav")
+            design = replace(profile, mode="voice_design", ref_audio_path="", ref_audio_sha256="")
+            for selected, expected in ((invalid, ["reference_unavailable"]), (design, [])):
+                with self.subTest(mode=selected.mode):
+                    prepared, issues = prepare_local_v14(
+                        replace(config, qwen_tts=replace(qwen, profiles={qwen.profile: selected})), path, root,
+                    )
+                    self.assertEqual(expected, issues)
+                    if prepared:
+                        self.assertEqual("voice_design", prepared.qwen_tts.selected.mode)
+
+    def test_status_malformed_config_does_not_echo_private_text(self) -> None:
+        stream = StringIO()
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "secret-token.toml"
+            config.write_text("[password=private-value", encoding="utf-8")
+            with redirect_stdout(stream):
+                self.assertEqual(main(["voice-status", "--config", str(config)]), 2)
+        self.assertEqual("invalid_voice_config", json.loads(stream.getvalue())["error"])
+        self.assertNotIn("private-value", stream.getvalue())
+        self.assertNotIn(config.name, stream.getvalue())
 
     def test_voice_simulate_remains_memory_only(self) -> None:
         stream = StringIO()

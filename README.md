@@ -1,9 +1,9 @@
 <p align="center">
-  <img src="docs/assets/hero-banner.svg" alt="ia-personal — Local-First, Governed Multi-Model AI Workspace" width="100%">
+  <img src="docs/assets/hero-banner.svg" alt="ia-personal v0.6.0 — Local-First, Governed Multi-Model AI Workspace" width="100%">
 </p>
 
 <p align="center">
-  <img src="docs/assets/release-badges.svg" alt="v0.5.0 · Python 3.11 | 3.12 | 3.13 · 438 tests · 0 external / stdlib · HMAC-SHA-256 · fail-closed · MIT" width="590">
+  <img src="docs/assets/release-badges.svg" alt="v0.6.0 · Python 3.11 | 3.12 | 3.13 · 508 tests · 0 external / stdlib · HMAC-SHA-256 · fail-closed · MIT" width="590">
 </p>
 
 <p align="center">
@@ -11,17 +11,15 @@
 </p>
 
 <p align="center">
-  <a href="#overview">Overview</a> ·
-  <a href="#architecture">Architecture</a> ·
+  <a href="#visión-general">Visión general</a> ·
+  <a href="#arquitectura">Arquitectura</a> ·
   <a href="#quickstart">Quickstart</a> ·
-  <a href="#commands">Commands</a> ·
-  <a href="#security">Security</a> ·
-  <a href="#operations">Operations</a> ·
+  <a href="#comandos-principales">Comandos principales</a> ·
+  <a href="#seguridad">Seguridad</a> ·
+  <a href="#operaciones-y-documentación">Operaciones y documentación</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="#contributing">Contributing</a>
 </p>
-
-<a id="overview"></a>
 
 ## Visión general
 
@@ -42,7 +40,7 @@ trazabilidad en una bitácora sanitizada.
 > no prompts completos, respuestas privadas ni secretos. Los contextos
 > `private-context` y `local-only` nunca se envían a proveedores remotos.
 
-### Experiencia en `v0.5.0`
+### Experiencia en `v0.6.0`
 
 | Capacidad | Qué puedes hacer |
 | :-------- | :--------------- |
@@ -50,10 +48,13 @@ trazabilidad en una bitácora sanitizada.
 | **Modo Programador** | Consultar contexto de código y `git diff` en solo lectura; ejecutar pruebas permitidas, enviar fallos al chat manualmente y revisar parches con confirmación, respaldo y reversión. |
 | **AI Workspace modular** | Trabajar en tres zonas con siete módulos, cuatro temas, modos Conversación, Desarrollo y Productividad, paneles plegables y paleta `Ctrl + K`. |
 | **Acciones gobernadas** | Revisar y confirmar ocho acciones deterministas desde el chat; consultar Brief, Rescue y Organize en paneles de solo lectura. |
-| **Rostro y vistas Troko** | Usar el lienzo local de 240×240 para Rostro, Pomodoro, Hoy, Hábitos y Recordatorios. El rostro sincroniza `speaking` con el audio y suaviza sus transiciones con PAD y una trama *halftone* cacheada. |
+| **Chat en streaming** | Leer respuestas de Ollama mientras se generan, consultar el estado de la respuesta y cancelar el turno desde el chat web. |
+| **Rostro y vistas Troko** | Usar el lienzo local de 240×240 para Rostro, Pomodoro, Hoy, Hábitos y Recordatorios. El rostro suaviza las expresiones con PAD e incorpora respiración, parpadeos y mirada contextual según el estado. |
+| **Avatar Studio y capas v2** | Elegir packs locales v1 o v2, personalizar capas v2 en vivo, guardar perfiles con nombre y exportarlos o previsualizar su importación JSON. El Companion Dock muestra el avatar en una ventana independiente. |
+| **Lip-sync WAV** | Sincronizar la boca con la amplitud del audio de voz en RAM. En el chat web, el audio y la animación comparten el reloj de `AudioContext`. |
 | **Organizador Adaptativo** | Auditar y previsualizar lotes con perfiles detectados automáticamente. La CLI permite incluir residuos de proyecto de forma optativa, confirmar movimientos con cuarentena y revertir un lote. |
 | **Brief y Rescue** | Consultar un resumen diario o generar un plan breve para recuperar el foco a partir del estado local, en solo lectura. |
-| **Voz en RAM** | Conversar con Push-to-Talk y síntesis local. Piper es el motor predeterminado y V14 está disponible mediante el extra opcional `[voice-gpu]`. |
+| **Voz en RAM** | Conversar con Push-to-Talk y síntesis local. La configuración de voz base usa Piper. V14 usa el extra opcional `[voice-gpu]` y admite diagnóstico de síntesis con `voice-status --probe-v14`. |
 | **API interna Fail-Safe** | Consultar contexto de solo lectura y verificar aprobaciones firmadas con protección contra repetición. La API usa loopback o una interfaz privada validada. |
 
 La CLI también reúne planificación, diagnóstico, aprobaciones, auditoría y
@@ -62,12 +63,10 @@ SQLite y FTS5. Siete Agent Skills portables están disponibles en el catálogo.
 El núcleo usa la biblioteca estándar de Python. La API y la voz tienen extras
 opcionales independientes.
 
-<a id="architecture"></a>
-
 ## Arquitectura
 
 <p align="center">
-  <img src="docs/assets/architecture-flow.svg" alt="Arquitectura de ia-personal. CLI y consola web, API Fail-Safe, clasificador, controles de seguridad, orquestador, cuatro adaptadores y capacidades locales." width="100%">
+  <img src="docs/assets/architecture-flow.svg" alt="Arquitectura de ia-personal v0.6.0. Flujo gobernado entre CLI, consola web, API Fail-Safe y cuatro adaptadores. Capacidades locales con Avatar Studio y capas v2, D5 Lip-Sync, Modo Programador y voz en RAM con Piper o V14 GPU." width="100%">
 </p>
 
 La ejecución gobernada clasifica la solicitud, verifica rama, política y
@@ -100,8 +99,6 @@ El registro de proveedores 1.1 incluye cuatro adaptadores.
 
 Consulta el diseño completo, las capas y la frontera de seguridad en
 [`ARCHITECTURE.md`](ARCHITECTURE.md).
-
-<a id="quickstart"></a>
 
 ## Quickstart
 
@@ -138,8 +135,6 @@ python -m ai_workspace.cli doctor --check-live
 
 `doctor --check-live` consulta integraciones locales opcionales; usa `doctor`
 sin esa bandera para un diagnóstico completamente pasivo.
-
-<a id="commands"></a>
 
 ## Comandos principales
 
@@ -192,7 +187,7 @@ python -m ai_workspace.cli resume \
 
 ### Nodo central y voz local
 
-Instala sólo el extra que necesites (`.[api]`, `.[voice]` o `.[api,voice]`).
+Instala sólo los extras que necesites (`.[api]`, `.[voice]` o `.[voice-gpu]`).
 Valida siempre la API antes de iniciarla y mantén el token fuera de Git:
 
 ```bash
@@ -206,6 +201,10 @@ La API escucha en `127.0.0.1` salvo que se configure una interfaz privada
 Tailscale/WireGuard válida. El Push-to-Talk procesa audio y transcripciones sólo
 en memoria. Consulta [`docs/operations.md`](docs/operations.md) antes de exponer
 el nodo por un túnel privado.
+
+Para usar V14 en el chat, prepara el modelo y la referencia local verificada en
+`.ai-workspace/voice.local.toml`, comprueba la síntesis con
+`python -m ai_workspace.cli voice-status --probe-v14` e inicia `chat-ui --voice v14`.
 
 ### Inicio de escritorio (Windows)
 
@@ -251,7 +250,9 @@ Las acciones reales del chat también requieren confirmación mediante tarjeta.
 Para usar el simulador independiente con `chat-live`,
 inícialo en el puerto 8765 y sustituye `--no-face` por
 `--face-url http://127.0.0.1:8765`. El simulador admite presets, accesorios y
-Character Packs 2D locales.
+Character Packs 2D locales. En **Apariencia**, Avatar Studio permite editar
+capas v2 y abrir el Companion Dock. Consulta el formato y la compatibilidad de
+los [Character Packs](docs/character-packs-v2.md).
 
 ```bash
 python -m ai_workspace.cli face-simulate --host 127.0.0.1 --port 8765
@@ -302,12 +303,11 @@ python -m unittest discover -s tests -v
 python scripts/check_repository.py
 python -m ai_workspace.cli skills validate
 python -m ai_workspace.cli providers validate
+python -m ai_workspace.cli face-packs validate
 ```
 
-La suite usa procesos falsos y modos deterministas; no requiere credenciales ni
-servicios de pago.
-
-<a id="security"></a>
+La suite incluye 508 pruebas con procesos falsos y modos deterministas. Puede
+ejecutarse sin credenciales ni servicios de pago.
 
 ## Seguridad
 
@@ -331,8 +331,6 @@ Las banderas de CLI no pueden reemplazar una aprobación firmada cuando la
 frontera exige una. Consulta la política y el modelo de amenazas en
 [`SECURITY.md`](SECURITY.md).
 
-<a id="operations"></a>
-
 ## Operaciones y documentación
 
 | Documento | Contenido |
@@ -348,8 +346,6 @@ Este repositorio público contiene únicamente el motor genérico, políticas,
 validadores, pruebas y plantillas. Los archivos `.env`, credenciales, rutas
 locales y datos personales, académicos o empresariales deben permanecer fuera
 de Git.
-
-<a id="roadmap"></a>
 
 ## Roadmap
 
@@ -368,11 +364,12 @@ de Git.
 - **Fase 5 — AI Workspace y Modo Programador (`v0.5.0`):** completada con
   lanzador de escritorio, acciones gobernadas, herramientas de código,
   interfaz modular y transiciones emocionales PAD.
-- **Siguiente hito:** evolución de Character Engine v2.
+- **Character Engine v2, Avatar Studio y D5 (`v0.6.0`):** completados con capas
+  editables, lip-sync WAV y comportamiento autónomo del avatar.
+- **Siguientes pasos** — Pulido menor de voz y Brief, y previsualización y
+  exportación RGB565 para la pantalla de 240×240 del ESP32-S3.
 - **Fases posteriores — Hardware y distribución:** prototipo físico ESP32-S3
   con pantalla y Push-to-Talk, seguido de trabajo de distribución.
-
-<a id="contributing"></a>
 
 ## Contributing
 
@@ -382,6 +379,6 @@ o `refactor/*` hacia `develob`. Los cortes de versión usan ramas `release/*`.
 o hotfixes autorizados.
 
 Antes de proponer cambios, lee [`CONTRIBUTING.md`](CONTRIBUTING.md), ejecuta las
-cuatro validaciones y usa **Conventional Commits**. Las decisiones de diseño se
-registran en [`DECISIONS.md`](DECISIONS.md); ningún Pull Request se fusiona de
-forma automática.
+validaciones del repositorio y usa **Conventional Commits**. Registra las
+decisiones de diseño en [`DECISIONS.md`](DECISIONS.md). La fusión de Pull
+Requests es manual.

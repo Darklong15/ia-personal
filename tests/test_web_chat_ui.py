@@ -5,7 +5,7 @@ from dataclasses import replace
 from http.client import HTTPConnection
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -17,21 +17,27 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import wave
 
-from ai_workspace import FaceSimulatorConfig, FaceSimulatorError, WebChatServer, WebChatSession
+from ai_workspace import FaceSimulatorConfig, FaceSimulatorError, FaceSimulatorServer, WebChatServer, WebChatSession
+from ai_workspace import face_style
 from ai_workspace import chatgpt_execution, cli, gemini_cli_execution
 from ai_workspace.chatgpt_execution import ChatGptHttpResponse
 from ai_workspace.conversation_bridge import (
     ConversationBridgeError, LiveConversationBridge, SoundDevicePttRecorder,
 )
 from ai_workspace.local_llm_execution import LocalLlmHttpResponse
+from ai_workspace.voice_pipeline import Qwen3TtsEngine
 from ai_workspace.workspace_manager import WorkspaceManager
 
 from test_conversation_bridge import (
     VOICE_CONFIG, _ServerContext, _pcm_wav, _write_llm_config, _write_skill,
 )
+from test_voice_pipeline import NUMPY_AVAILABLE, write_local_v14_config
 
 
 class FakeChat:
@@ -62,6 +68,18 @@ class _HttpClient:
             return response.status, response.headers, response.read()
         finally:
             connection.close()
+
+    def chat_stream(self, payload, *, status=200):
+        actual, headers, raw = self.request(
+            "POST", "/api/chat/stream", payload, headers={"Origin": self.server.url},
+        )
+        self.assertEqual(actual, status, raw)
+        if status != 200:
+            return []
+        self.assertEqual(headers["Content-Type"], "application/x-ndjson; charset=utf-8")
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        return [json.loads(line) for line in raw.splitlines()]
 
     def api(self, method, path, body=None, status=200):
         actual, headers, response = self.request(method, path, body)
@@ -136,7 +154,7 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             b"organize-smart", b"organize-audit", b"organize-preview", b"tool-result",
         ):
             self.assertIn(b'id="' + control + b'"', html)
-        self.assertIn(b"if (renderTroko()) return;", self.request("GET", "/assets/canvas.js")[2])
+        self.assertIn(b"previewOnly = companion.hidden || renderTroko();", self.request("GET", "/assets/canvas.js")[2])
         self.assertIn(b"qwen2.5-coder:7b", html)
         self.assertNotRegex(html, rb"https?://|<script>|<style>|innerHTML")
         self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
@@ -146,6 +164,93 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
                          [b"/assets/canvas.js", b"/assets/app.js"])
         self.assertEqual(re.findall(rb'<link rel="stylesheet" href="([^"]+)">', html),
                          [b"/assets/face.css", b"/assets/design-system.css"])
+
+    def test_avatar_profile_shared_with_simulator_and_secure_import(self):
+        from ai_workspace.face_simulator import FaceSimulatorServer
+
+        status, _, raw = self.request("GET", "/api/style/profile/export")
+        self.assertEqual(200, status)
+        profile = json.loads(raw)
+        profile["active_style"]["show_fps"] = True
+        profile["active_style"]["eye_spacing"] = 1.2
+        profile["pack_overrides"]["not_installed"] = {"glow": 0.3}
+        endpoint = "/api/style/profile/import"
+        origin = {"Origin": self.server.url}
+        self.assertEqual(400, self.request("POST", endpoint, profile)[0])
+        self.assertEqual(400, self.request("POST", endpoint, profile, headers={"Origin": "null"})[0])
+        status, _, raw = self.request("POST", endpoint, profile, headers=origin)
+        self.assertEqual(200, status)
+        result = json.loads(raw)
+        self.assertEqual(["not_installed"], result["warnings"])
+        self.assertNotIn(str(self.root), raw.decode())
+        with FaceSimulatorServer(self.server.config) as simulator:
+            self.assertTrue(simulator.style.show_fps)
+            self.assertEqual(1.2, simulator.style.eye_spacing)
+        invalid = profile | {"pack_overrides": {"bad/path": {}}}
+        self.assertEqual(400, self.request("POST", endpoint, invalid, headers=origin)[0])
+        self.assertEqual(profile, json.loads(self.request("GET", "/api/style/profile/export")[2]))
+
+    def test_companion_and_preview_shared_routes(self):
+        status, headers, html = self.request("GET", "/companion")
+        self.assertEqual(200, status)
+        self.assertEqual("no-store", headers["Cache-Control"])
+        self.assertEqual("nosniff", headers["X-Content-Type-Options"])
+        self.assertIn("script-src 'self'", headers["Content-Security-Policy"])
+        self.assertNotIn(b"innerHTML", html)
+        script = self.request("GET", "/assets/companion.js")[2]
+        self.assertIn(b"dockPollExpression", script)
+        self.assertIn(b"dockPollStyle", script)
+        self.assertNotIn(b"innerHTML", script)
+        state = self.api("GET", "/api/style")
+        profile = self.api("GET", "/api/style/profile/export")
+        profile["active_style"]["glow"] = 0.9
+        profile["named_profiles"]["missing"] = {"Test": {"glow": 0.4}}
+        route = "/api/style/profile/preview"
+        origin = {"Origin": self.server.url}
+        self.assertEqual(400, self.request("POST", route, profile)[0])
+        status, _, data = self.request("POST", route, profile, headers=origin)
+        self.assertEqual(200, status)
+        self.assertEqual(["missing"], json.loads(data)["missing_packs"])
+        self.assertEqual(state["style"], self.api("GET", "/api/style")["style"])
+        self.assertFalse(self.server.store.path.exists())
+        self.assertEqual(200, self.request("POST", "/api/style/profile/save",
+            {"pack_id": "__procedural__", "name": "Prueba"}, headers=origin)[0])
+        self.assertEqual(["Prueba"], self.api("GET", "/api/style")["named_profiles"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_style_history_harness(self):
+        script = self.request("GET", "/assets/canvas.js")[2].decode("utf-8")
+        history = script[script.index("class StyleHistory"):script.index("let committedStyle")]
+        snapshot = script[script.index("function styleSnapshot"):script.index("async function styleRequest")]
+        harness = history + snapshot + """
+const assert = require("node:assert/strict");
+for (let i=0; i<40; i++) styleHistory.record({glow:i});
+assert.equal(styleHistory.entries.length, 30);
+assert.equal(styleHistory.index, 29);
+styleHistory.record({glow:39});
+assert.equal(styleHistory.entries.length, 30);
+assert.equal(styleHistory.peek(-1).glow, 38);
+styleHistory.accept(-1);
+assert.equal(styleHistory.peek(1).glow, 39);
+styleHistory.accept(1);
+styleHistory.accept(-1);
+styleHistory.record({glow:42});
+assert.equal(styleHistory.peek(1), undefined);
+assert.equal(styleHistory.entries.at(-1).glow, 42);
+const pose = new StyleHistory();
+const style = {render_mode: "pack", pack_id: "robot"};
+pose.record(styleSnapshot({style}));
+pose.record(styleSnapshot({style, layer_overrides: {"left-eye": {pivot: [.2, .6]}}}));
+assert.deepEqual(pose.peek(-1).layer_overrides, {});
+pose.accept(-1);
+assert.deepEqual(pose.peek(1).layer_overrides, {"left-eye": {pivot: [.2, .6]}});
+"""
+        result = subprocess.run(["node", "-"], input=harness.encode(), capture_output=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
+        dock = self.root / "companion.js"
+        dock.write_bytes(self.request("GET", "/assets/companion.js")[2])
+        result = subprocess.run(["node", "--check", str(dock)], capture_output=True, timeout=10)
+        self.assertEqual(0, result.returncode, result.stderr)
 
     def test_strict_asset_allowlist_and_security_headers(self):
         for name, content_type in (
@@ -284,14 +389,14 @@ nextTimer(); assert.deepEqual(displayed, work);
             self.assertIn(zone, ids)
         groups = {
             "module-conversation": ("messages", "composer", "mic", "send", "code-context", "code-git",
-                                    "code-test-run", "code-test-send"),
+                                    "code-test-run", "code-test-send", "code-context-toggle", "code-tabs", "code-test-chip"),
             "module-projects": ("chat-workspace", "workspace-form", "repo-form", "workspace-reindex"),
             "module-focus": ("brief-form", "rescue-form", "tool-result"),
             "module-organizer": ("organize-form", "organize-result"),
             "module-memory": ("profile-status", "notes", "memory-form"),
             "module-appearance": ("appearance-controls",),
             "module-settings": ("chat-provider", "chat-model", "chat-skill", "chat-voice", "theme-select"),
-            "workspace-companion": ("live-state", "live-emotion", "zoom", "troko-view", "customize-face"),
+            "workspace-companion": ("live-state", "live-emotion", "zoom", "troko-view"),
             "workspace-sidebar": ("module-nav", "sidebar-workspace", "sidebar-provider",
                                   "sidebar-model", "sidebar-privacy"),
         }
@@ -299,10 +404,31 @@ nextTimer(); assert.deepEqual(displayed, work);
             for control in controls:
                 with self.subTest(zone=zone, control=control):
                     self.assertIn(zone, ids[control][2])
+        self.assertNotIn("customize-face", ids)
+        for tab in ("files", "tests", "patches"):
+            self.assertEqual(ids["code-tab-" + tab][1]["aria-controls"], "code-panel-" + tab)
+            self.assertEqual(ids["code-panel-" + tab][1]["role"], "tabpanel")
         js = self.request("GET", "/assets/app.js")[2]
         css = self.request("GET", "/assets/design-system.css")[2]
         self.assertIn(b'$("appearance-controls").append($("style-title").closest("section"))', js)
-        for control in ("presets", "shape", "left_color", "eyewear", "headwear", "pack_id"):
+        face_css = self.request("GET", "/assets/face.css")[2]
+        canvas_js = self.request("GET", "/assets/canvas.js")[2]
+        for removed in (b"studio-preview", b"studio-emotion", b"studio-intensity",
+                        b"studio-speaking", b"studio-live", b"previewStudio",
+                        b"endStudioPreview", "Probar expresión".encode(),
+                        b"Volver al estado real"):
+            for content in (html, css, face_css, js, canvas_js):
+                self.assertNotIn(removed, content)
+        for control in ("reset-pack-style", "refresh-style", "pack-gallery", "pack_tint_enabled"):
+            self.assertIn(control, ids)
+            self.assertIn("workspace-companion", ids[control][2])
+        self.assertIn(b"Restaurar valores del pack", html)
+        self.assertIn(b"Actualizar packs", html)
+        self.assertRegex(html, rb'<div class="actions"><button id="reset-pack-style"[^>]*>[^<]+</button>\s*<button id="refresh-style"')
+        self.assertIn(b'class="wide pack-tint-toggle"', html)
+        self.assertRegex(face_css, rb"\.style-grid label\.pack-tint-toggle\s*\{\s*justify-content:\s*flex-start;")
+        for control in ("presets", "shape", "left_color", "eyewear", "headwear", "pack_id",
+                        "performance_profile", "profile-note"):
             self.assertIn(control, ids)
         for theme, label in (
             (b"midnight", b"Midnight"), (b"cyber", b"Cyber"),
@@ -384,6 +510,7 @@ const document = {querySelectorAll: () => navs, activeElement: null,
 const window = {matchMedia: () => ({matches: false, addEventListener() {}})};
 const localStorage = {getItem: key => saved.get(key) ?? null, setItem: (key, value) => saved.set(key, value)};
 let workspaceState = null;
+const style = {show_fps: false};
 const requestTrokoView = view => views.push(view);
 const memoryAction = () => {};
 $("workspace-mode").options = [{value: "development", textContent: "Desarrollo"}];
@@ -396,14 +523,19 @@ applyTheme("__proto__"); assert.equal(document.documentElement.dataset.theme, "m
 $("nav-toggle").click(); assert.equal(sidebar.hidden, true); assert.equal(saved.get(navKey), "true");
 $("companion-toggle").click(); assert.equal(companion.hidden, true);
 selectWorkspaceMode("development");
-assert.equal(companion.hidden, false); assert.equal($("code-context").hidden, false);
-assert.equal($("code-context").open, true); assert.equal($("code-no-repo").hidden, false);
+assert.equal(companion.hidden, false); assert.equal($("code-context-toggle").hidden, false);
+assert.equal($("code-context").hidden, true); assert.equal($("code-no-repo").hidden, false);
+$("code-context-toggle").click();
+assert.equal($("code-context").hidden, false);
 assert.equal($("code-test-fields").hidden, true);
 workspaceState = {repo_revision: "test"}; syncCodeWorkspaceDisplay();
 assert.equal($("code-no-repo").hidden, true); assert.equal($("code-test-fields").hidden, false);
+assert.equal($("code-panel-files").hidden, false); assert.equal($("code-panel-patches").hidden, true);
+$("code-tab-patches").click();
+assert.equal($("code-panel-files").hidden, true); assert.equal($("code-panel-patches").hidden, false);
 selectWorkspaceMode("productivity");
 assert.equal($("module-focus").inert, false); assert.equal(views.at(-1), "today");
-assert.equal($("code-context").open, false);
+assert.equal($("code-context").hidden, true);
 selectWorkspaceMode("conversation"); assert.equal(views.at(-1), "face");
 const key = {ctrlKey: true, key: "k", preventDefault() { this.prevented = true; }};
 listeners.keydown(key); assert.equal(key.prevented, true); assert.equal(palette.open, true);
@@ -423,6 +555,311 @@ assert.equal(palette.open, false);
         checked = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
                                  capture_output=True, timeout=10)
         self.assertEqual(checked.returncode, 0, checked.stderr.decode("utf-8"))
+
+    def test_stream_injected_plain_and_structured_replies(self):
+        for fragments, expected, emotion in (
+            (["Hola ", "desde ", "el asistente."], "Hola desde el asistente.", "neutral"),
+            (['{"emotion":"happy","rep', 'ly":"Hola ', 'desde ', 'el asistente."}'],
+             "Hola desde el asistente.", "happy"),
+            (['{"emotion":"neutral","reply":"Conviene ', 'mantener ', 'la productividad"]'],
+             "Conviene mantener la productividad", "neutral"),
+            (['{"reply":"Hola ', 'mundo \\u00', 'e9 ", "emotion":"happy"}'],
+             "Hola mundo é", "happy"),
+        ):
+            with self.subTest(fragments=fragments):
+                def stream(prompt, *, on_fragment, cancel):
+                    for fragment in fragments:
+                        self.assertFalse(cancel.is_set())
+                        on_fragment(fragment)
+                    return "".join(fragments)
+
+                self.chat.stream_chat = stream
+                events = self.chat_stream({"text": "prueba"})
+                deltas = [event["text"] for event in events if event["type"] == "delta"]
+                self.assertGreaterEqual(len(deltas), 2)
+                self.assertEqual("".join(deltas).strip(), expected)
+                self.assertEqual(events[0], {"type": "activity", "phase": "reading_context"})
+                self.assertEqual(events[1], {"type": "activity", "phase": "thinking"})
+                self.assertEqual(events[2], {"type": "activity", "phase": "streaming"})
+                self.assertEqual(events[-2], {"type": "activity", "phase": "done"})
+                self.assertEqual(events[-1]["type"], "final")
+                self.assertEqual(events[-1]["reply"], expected)
+                self.assertEqual(events[-1]["emotion"], emotion)
+                self.assertEqual(events[-1]["expression"]["operational_state"], "idle")
+
+    def test_stream_action_does_not_call_model_and_requires_origin(self):
+        self.chat.chat = Mock(side_effect=AssertionError("must not call LLM"))
+        self.chat.stream_chat = Mock(side_effect=AssertionError("must not stream LLM"))
+        for headers in ({}, {"Origin": "https://foreign.example"}):
+            status, _, _ = self.request(
+                "POST", "/api/chat/stream", {"text": "pomodoro 35"}, headers=headers,
+            )
+            self.assertEqual(status, 400)
+        self.chat_stream({"text": ""}, status=400)
+        self.chat_stream({"text": "consulta", "route": {
+            "workspace": "stale", "provider": "local_llm",
+        }}, status=409)
+        events = self.chat_stream({"text": "pomodoro 35"})
+        self.assertEqual(events[-1]["type"], "final")
+        self.assertIn("pending_action", events[-1])
+        self.assertEqual(self.api("GET", "/api/troko")["pomodoro"]["state"], "idle")
+        self.chat.chat.assert_not_called()
+        self.chat.stream_chat.assert_not_called()
+
+    def test_stream_fallback_and_redacted_preview(self):
+        self.chat.chat = Mock(return_value='{"emotion":"happy","reply":"Respuesta completa"}')
+        events = self.chat_stream({"text": "consulta"})
+        self.assertEqual([event["type"] for event in events],
+                         ["activity", "activity", "activity", "delta", "activity", "final"])
+        self.assertEqual(events[-1]["reply"], "Respuesta completa")
+
+        def fragmented(prompt, *, on_fragment, cancel):
+            chunks = ["Hola ", "contacto ", "private@", "example.test ", "fin"]
+            for chunk in chunks:
+                on_fragment(chunk)
+            return "".join(chunks)
+
+        self.chat.stream_chat = fragmented
+        events = self.chat_stream({"text": "consulta"})
+        self.assertNotIn("private@", json.dumps(events))
+        self.assertIn("[REDACTED]", events[-1]["reply"])
+
+    def test_stream_voice_phase_and_remote_policy(self):
+        bridge = self.server.session.bridge
+        bridge.set_voice_mode("piper")
+        audio = _pcm_wav()
+        with patch.object(bridge, "_synthesize_voice", return_value=audio) as synth, \
+                patch.object(bridge, "audio_player") as player:
+            events = self.chat_stream({"text": "consulta"})
+            wav_url = "/api/lip-sync/wav?playback_id=" + events[-1]["playback"]["playback_id"]
+            self.assertEqual(self.request("GET", wav_url)[2], audio)
+        phases = [event["phase"] for event in events if event["type"] == "activity"]
+        self.assertEqual(phases, ["reading_context", "thinking", "streaming", "synthesizing_voice", "done"])
+        self.assertFalse(events[-1]["voice_played"])
+        self.assertIsNone(events[-1]["voice_warning"])
+        synth.assert_called_once()
+        player.assert_not_called()
+        bridge.set_voice_mode("off")
+        self.api("POST", "/api/workspaces", {
+            "name": "private-stream", "tone": "work", "privacy_level": "private-context",
+            "allow_remote": True,
+        })
+        self.api("POST", "/api/workspaces/select", {"name": "private-stream"})
+        self.chat_stream({"text": "consulta", "route": {
+            "workspace": "private-stream", "provider": "chatgpt",
+        }}, status=409)
+        for executor in self.executors.values():
+            executor.assert_not_called()
+
+    def test_stream_disconnect_during_synthesis_discards_browser_voice(self):
+        session = self.server.session
+        bridge = session.bridge
+        bridge.set_voice_mode("piper")
+        entered, release = Event(), Event()
+
+        def synthesize(*_):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return _pcm_wav()
+
+        with patch.object(bridge, "_synthesize_voice", side_effect=synthesize), \
+                patch.object(bridge, "audio_player") as player:
+            connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)
+            try:
+                connection.request("POST", "/api/chat/stream", json.dumps({"text": "consulta"}),
+                                   {"Content-Type": "application/json", "Origin": self.server.url})
+                with connection.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue(entered.wait(2))
+                    cancel, released = session._active_stream
+                self.assertTrue(cancel.wait(2))
+            finally:
+                connection.close()
+                release.set()
+            self.assertTrue(released.wait(2))
+            self.assertIsNone(bridge._browser_voice)
+            self.assertIsNone(bridge.mouth_tracks.snapshot()["track"])
+        player.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_browser_voice_finishes_after_lip_sync_retires_and_releases_on_cancel(self):
+        app = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        voice = app[app.index("const voicePlaybackEndpoint"):app.index("const activityLabels")]
+        harness = """
+const assert = require("node:assert/strict");
+const lipSyncEndpoint = "/api/lip-sync", id = "a".repeat(32);
+let voiceContext = null, browserVoice = null, chatStreamController = null;
+const status = {}, scheduled = new Map(), events = [];
+let sequence = 0, retireLipTrack;
+const setTimeout = (callback, delay) => { scheduled.set(++sequence, callback); return sequence; };
+const clearTimeout = key => scheduled.delete(key);
+const syncControls = () => {};
+const $ = name => name === "chat-voice" ? {value: "piper"} : status;
+const source = {
+  connect(destination) { assert.equal(destination, context.destination); },
+  start(time, ...options) {
+    assert.deepEqual(options, []);
+    events.push(["source", time]);
+  },
+  stop() { events.push(["stop"]); },
+  disconnect() { events.push(["disconnect"]); }
+};
+const buffer = new ArrayBuffer(64);
+const context = {
+  state: "suspended", currentTime: 12, destination: {},
+  async resume() { this.state = "running"; },
+  async decodeAudioData(bytes) { assert.equal(bytes, buffer); return {duration: 1}; },
+  createBufferSource() { return source; }
+};
+const window = {AudioContext: function() { return context; }, addEventListener() {}};
+const startAudioLipSync = (track, clock, time, onRetired) => {
+  assert.equal(track.playback_id, id);
+  assert.equal(clock, context);
+  retireLipTrack = onRetired;
+  events.push(["canvas", time]);
+};
+const stopAudioLipSync = playbackId => events.push(["rest", playbackId]);
+const confirmAudioLipSync = playbackId => events.push(["confirmed", playbackId]);
+const api = async (path, data) => events.push(["started", path, data]);
+const fetch = async (path, options) => {
+  if (options.method === "POST") {
+    assert.equal(options.keepalive, true);
+    events.push(["released", path, JSON.parse(options.body).playback_id]);
+    return {};
+  }
+  assert.equal(path, "/api/lip-sync/wav?playback_id=" + id);
+  assert.equal(options.mode, "same-origin");
+  return {ok: true, headers: new Headers({"Content-Type": "audio/wav"}), arrayBuffer: async () => buffer};
+};
+""" + voice + """
+(async () => {
+  const audio = prepareBrowserAudio();
+  assert.equal(audio, context);
+  assert.equal(audio.state, "running");
+  await playBrowserVoice({playback_id: id}, audio);
+  assert.deepEqual(events, [["canvas", 12.03], ["source", 12.03]]);
+  context.currentTime = 12.047;
+  const [key, announce] = scheduled.entries().next().value;
+  scheduled.delete(key);
+  await announce();
+  const [, path, data] = events[2];
+  assert.equal(path, "/api/lip-sync/playback");
+  assert.equal(data.playback_id, id);
+  assert(Math.abs(data.elapsed_ms - 17) < 1e-5);
+  assert.deepEqual(events[3], ["confirmed", id]);
+
+  // The avatar track can retire while there are still samples in the source.
+  context.currentTime = 12.83;
+  retireLipTrack();
+  assert.deepEqual(events.slice(4), [["rest", id]]);
+  assert.equal(browserVoice.source, source);
+  context.currentTime = 13.03;
+  source.onended();
+  assert.deepEqual(events.slice(5), [["disconnect"], ["rest", id], ["released", path, id]]);
+  assert.equal(browserVoice, null);
+  assert.equal(scheduled.size, 0);
+
+  events.length = 0;
+  await playBrowserVoice({playback_id: id}, context);
+  stopBrowserVoice();
+  assert.deepEqual(events.slice(2), [["stop"], ["disconnect"], ["rest", id], ["released", path, id]]);
+  assert.equal(source.onended, null);
+  assert.equal(browserVoice, null);
+  assert.equal(scheduled.size, 0);
+
+  context.state = "suspended";
+  events.length = 0;
+  await playBrowserVoice({playback_id: id}, context);
+  assert.deepEqual(events, [["rest", id], ["released", path, id]]);
+  assert.match(status.textContent, /No se pudo reproducir/);
+  assert.equal(browserVoice, null);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_stream_reader_never_replays_an_interrupted_turn(self):
+        app = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        fragment = app.split("const activityLabels =", 1)[1].split('$("chat-stop").onclick', 1)[0]
+        harness = """
+const assert = require("node:assert/strict");
+let requests = [], acknowledged = [];
+const api = async (path, payload, signal) => { requests.push(path); return {reply: "legacy"}; };
+const encoded = new TextEncoder();
+let status = 200, chunks = [];
+global.fetch = async path => {
+  requests.push(path);
+  return {status, ok: status === 200, headers: new Headers({"Content-Type": "application/x-ndjson"}),
+    body: new ReadableStream({start(c) { chunks.forEach(x => c.enqueue(encoded.encode(x))); c.close(); }})};
+};
+""" + "const activityLabels =" + fragment + """
+(async () => {
+  const signal = new AbortController().signal;
+  const accept = event => acknowledged.push(event);
+  chunks = ['{"type":"delta","text":"<img', ' src=x>"}\\n'];
+  await assert.rejects(streamChat({}, signal, accept), /interrumpió/);
+  assert.deepEqual(requests, ["/api/chat/stream"]);
+  assert.equal(acknowledged[0].text, "<img src=x>");
+  requests = []; status = 404;
+  assert.equal((await streamChat({}, signal, accept)).reply, "legacy");
+  assert.deepEqual(requests, ["/api/chat/stream", "/api/chat"]);
+  status = 200; requests = [];
+  chunks = ['{"type":"activity","phase":"thinking"}\\n', '{"type":"final","reply":"OK"}\\n'];
+  assert.equal((await streamChat({}, signal, accept)).reply, "OK");
+  assert.deepEqual(requests, ["/api/chat/stream"]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_immediate_stream_http_rejection_removes_both_bubbles_and_keeps_draft(self):
+        app = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        fragment = app.split("const activityLabels =", 1)[1].split('$("prompt").oninput', 1)[0]
+        harness = """
+const assert = require("node:assert/strict");
+const nodes = new Map(), bubbles = [];
+let chatBusy = false, micActive = false, chatStreamController = null, testDraft = false;
+let calls = 0;
+function element(tag, text = "") {
+  return {textContent: text, classList: {add() {}, remove() {}},
+    setAttribute() {}, append() {}, remove() { bubbles.splice(bubbles.indexOf(this), 1); }};
+}
+const $ = id => {
+  if (!nodes.has(id)) nodes.set(id, element(id));
+  return nodes.get(id);
+};
+$("messages").append = node => bubbles.push(node);
+$("prompt").value = "conservar borrador";
+const message = () => { const node = element("article"); bubbles.push(node); return node; };
+const activeRoute = () => ({}), codeSelection = () => null;
+const nearMessagesEnd = () => true, scrollMessages = () => {}, syncControls = () => {};
+const prepareBrowserAudio = () => null, stopBrowserVoice = () => {};
+const chatAction = async action => {
+  try { await action(); } catch(error) { $("chat-status").textContent = error.message; }
+};
+global.fetch = async () => {
+  calls++;
+  return {status: 409, ok: false, json: async () => ({error: "Ya hay una operación en curso."})};
+};
+""" + "const activityLabels =" + fragment + """
+(async () => {
+  for (let i = 0; i < 2; i++) {
+    await $("composer").onsubmit({preventDefault() {}});
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(bubbles.length, 0);
+    assert.equal($("prompt").value, "conservar borrador");
+    assert.equal($("chat-status").textContent, "Ya hay una operación en curso.");
+  }
+  assert.equal(calls, 2);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8"))
 
     def test_chat_actions_confirm_cancel_and_replay_without_llm(self):
         self.chat.chat = Mock(side_effect=AssertionError("must not call LLM"))
@@ -792,6 +1229,50 @@ assert.equal(palette.open, false);
                 self.assertEqual(json.loads(data), {"error": "invalid request"})
         self.assertEqual(self.chat.history, [])
 
+    def test_layered_pack_and_performance_are_shared_in_chat(self):
+        directory = self.root / "packs" / "layered"
+        directory.mkdir(parents=True)
+        (directory / "base.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"/>', encoding="utf-8",
+        )
+        (directory / "pack.json").write_text(json.dumps({
+            "name": "Layered", "schema_version": "2.0",
+            "layers": {"base": "base.svg", "lite_sprite": "base.svg", "mouth": "base.svg",
+                       "speaking_mouth": "base.svg", "status_indicator": "base.svg"},
+            "emotion_overrides": {"happy": {"lite_sprite": "base.svg"},
+                                  "alert": {"layers": {"status_indicator": "base.svg"}}},
+        }), encoding="utf-8")
+        html = self.request("GET", "/")[2]
+        self.assertIn(b'id="performance_profile"', html)
+        self.assertIn(b'id="layer-preview"', html)
+        data = self.api("POST", "/api/style", {
+            "performance_profile": "embedded", "render_mode": "pack", "pack_id": "layered",
+        })
+        self.assertEqual("embedded", data["style"]["performance_profile"])
+        self.assertEqual(data["style"], self.api("GET", "/api/state")["style"])
+        layers = {"base": {"anchor": [0.4, 0.6]}}
+        edited = self.api("POST", "/api/style", {"pack_id": "layered", "layer_edits": layers})
+        self.assertEqual(layers, edited["layer_overrides"])
+        self.assertEqual(layers, self.api("GET", "/api/state")["layer_overrides"])
+        pack, = data["packs"]
+        self.assertEqual("layered", pack["render_mode"])
+        manifest = self.api("GET", "/api/packs/layered")
+        self.assertEqual(pack["layers"], manifest["layers"])
+        self.assertEqual(pack["emotion_overrides"], manifest["emotion_overrides"])
+        self.assertEqual(pack["layers"]["base"], manifest["emotion_overrides"]["happy"]["lite_sprite"])
+        self.assertEqual(pack["layers"]["status_indicator"],
+                         manifest["emotion_overrides"]["alert"]["status_indicator"])
+        self.assertEqual({"base", "lite_sprite", "mouth", "speaking_mouth", "status_indicator"},
+                         set(manifest["layers"]))
+        status, headers, _ = self.request("GET", pack["layers"]["base"])
+        self.assertEqual(200, status)
+        self.assertEqual("nosniff", headers["X-Content-Type-Options"])
+        self.assertEqual("no-store", headers["Cache-Control"])
+        self.api("POST", "/api/style", {"performance_profile": "fast"}, status=400)
+        self.assertEqual(400, self.request("POST", "/api/style",
+                         {"performance_profile": "lite"}, headers={"Origin": "http://external.invalid"})[0])
+        self.assertEqual("embedded", self.api("GET", "/api/style")["style"]["performance_profile"])
+
     def test_chat_config_reset_and_shared_expression(self):
         state = self.api("GET", "/api/state")
         self.assertEqual(state["model"], "local-test")
@@ -861,6 +1342,63 @@ assert.equal(palette.open, false);
         turn = self.api("POST", "/api/mic/stop", {})
         self.assertEqual(turn["voice_warning"], warnings["v14"])
 
+    def test_v14_reports_reference_model_and_vram_failures_without_paths(self):
+        bridge = self.server.session.bridge
+        bridge.v14_voice_config = write_local_v14_config(self.root)
+        bridge.offline_voice = True
+        bridge.set_voice_mode("v14")
+
+        class OutOfMemoryError(RuntimeError):
+            pass
+
+        fake_qwen = Mock()
+        fake_qwen.from_pretrained.side_effect = OutOfMemoryError(r"C:\Users\private\model hf_secret")
+        fake_torch = SimpleNamespace(cuda=SimpleNamespace(OutOfMemoryError=OutOfMemoryError), bfloat16=object())
+        with patch.dict(sys.modules, {"torch": fake_torch, "qwen_tts": SimpleNamespace(Qwen3TTSModel=fake_qwen)}):
+            turn = self.chat_stream({"text": "Prueba de voz"})[-1]
+        self.assertEqual("cuda_out_of_memory", turn["voice_error"])
+        self.assertIn("VRAM", turn["voice_warning"])
+        self.assertNotIn("hf_secret", json.dumps(turn))
+        self.assertNotIn("private", json.dumps(turn))
+        self.assertIs(fake_qwen.from_pretrained.call_args.kwargs["local_files_only"], True)
+
+        (bridge.v14_voice_config.parent / "qwen-base/model.safetensors").unlink()
+        # A new session would prepare the model again after a local configuration change.
+        bridge._tts_engines.clear()
+        turn = self.api("POST", "/api/chat", {"text": "Prueba de voz"})
+        self.assertEqual("local_voice_model_required", turn["voice_error"])
+        (self.root / "reference.wav").unlink()
+        turn = self.api("POST", "/api/chat", {"text": "Prueba de voz"})
+        self.assertEqual("reference_unavailable", turn["voice_error"])
+        self.assertNotIn("reference.wav", json.dumps(turn))
+
+    @unittest.skipUnless(NUMPY_AVAILABLE, "numpy is not installed")
+    def test_v14_wav_uses_the_browser_lip_sync_endpoints(self):
+        bridge = self.server.session.bridge
+        bridge.v14_voice_config = write_local_v14_config(self.root)
+        bridge.offline_voice = True
+        bridge.set_voice_mode("v14")
+        qwen = Mock()
+        qwen.generate_voice_clone.return_value = ([0.0, .2, -.2, .1] * 12_000, 24_000)
+        with patch.object(Qwen3TtsEngine, "_load_model", return_value=qwen):
+            turn = self.chat_stream({"text": "Prueba de voz"})[-1]
+        self.assertIsNone(turn["voice_warning"])
+        playback_id = turn["playback"]["playback_id"]
+        url = "/api/lip-sync/wav?playback_id=" + playback_id
+        status, headers, raw = self.request("GET", url)
+        self.assertEqual(200, status)
+        self.assertEqual("audio/wav", headers["Content-Type"])
+        with wave.open(BytesIO(raw)) as audio:
+            self.assertEqual((24_000, 1, 2), (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()))
+        status, _, _ = self.request(
+            "POST", "/api/lip-sync/playback", {"playback_id": playback_id, "elapsed_ms": 0},
+            headers={"Origin": self.server.url},
+        )
+        self.assertEqual(200, status)
+        self.assertTrue(self.api("GET", "/api/expression")["speaking"])
+        qwen.create_voice_clone_prompt.assert_called_once()
+        qwen.generate_voice_design.assert_not_called()
+
     def test_chat_keeps_svg_coordinates_in_reply(self):
         svg = '<svg viewBox="0 0 240 240" width="240"></svg>'
         with patch.object(self.chat, "chat", return_value='{"emotion":"focused","reply":"' + svg + '"}'):
@@ -900,6 +1438,19 @@ assert.equal(palette.open, false);
         self.api("POST", "/api/mic/start", {}, status=503)
         self.assertEqual(self.api("GET", "/api/expression")["operational_state"], "error")
 
+    def test_mic_reply_exposes_wav_for_browser_playback(self):
+        bridge = self.server.session.bridge
+        bridge.set_voice_mode("piper")
+        audio = _pcm_wav()
+        with patch.object(bridge, "_synthesize_voice", return_value=audio), \
+                patch.object(bridge, "audio_player") as player:
+            self.api("POST", "/api/mic/start", {})
+            turn = self.api("POST", "/api/mic/stop", {})
+            self.assertEqual(turn["transcript"], "Mensaje del micrófono")
+            wav_url = "/api/lip-sync/wav?playback_id=" + turn["playback"]["playback_id"]
+            self.assertEqual(self.request("GET", wav_url)[2], audio)
+        player.assert_not_called()
+
 
 class _OllamaHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -909,6 +1460,25 @@ class _OllamaHandler(BaseHTTPRequestHandler):
         self.server.requests.append((
             self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"]))),
         ))
+        chunks = getattr(self.server, "stream_chunks", None)
+        if chunks is not None and self.server.requests[-1][1].get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for index, chunk in enumerate(chunks):
+                    data = json.dumps({"choices": [{"delta": {"content": chunk}}]})
+                    self.wfile.write(("data: " + data + "\n\n").encode())
+                    self.wfile.flush()
+                    gate = getattr(self.server, "stream_gate", None)
+                    if index == 0 and gate is not None:
+                        gate.wait(5)
+                if not getattr(self.server, "omit_done", False):
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+            except OSError:
+                pass
+            return
         status, payload = self.server.chat_response
         body = json.dumps(payload).encode("utf-8")
         self.send_response(status)
@@ -1017,6 +1587,168 @@ class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
             "text": "turno simulado",
             "route": {"workspace": workspace, "provider": provider},
         }, status=status)
+
+    def test_real_ollama_sse_arrives_before_completion_and_updates_history(self):
+        self.ollama.stream_chunks = ["Hola ", "desde ", "Ollama."]
+        self.ollama.stream_gate = Event()
+        self.addCleanup(self.ollama.stream_gate.set)
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        self.addCleanup(connection.close)
+        connection.request("POST", "/api/chat/stream", body=json.dumps({"text": "consulta"}),
+                           headers={"Content-Type": "application/json", "Origin": self.server.url})
+        response = connection.getresponse()
+        self.assertEqual(response.status, 200)
+        events = []
+        for _ in range(4):
+            events.append(json.loads(response.readline()))
+        self.assertEqual(events[-1], {"type": "delta", "text": "Hola "})
+        self.assertFalse(self.ollama.stream_gate.is_set())
+        self.ollama.stream_gate.set()
+        events.extend(json.loads(line) for line in response)
+        self.assertEqual(events[-1]["reply"], "Hola desde Ollama.")
+        self.assertTrue(self.ollama.requests[-1][1]["stream"])
+        self.assertEqual(self.server.session.bridge.chat_client.history[-1]["content"],
+                         "Hola desde Ollama.")
+        self.assertEqual(self._turn(None, "local_llm")["reply"], "Respuesta local")
+        self.assertFalse(self.ollama.requests[-1][1]["stream"])
+
+    def test_client_disconnect_cancels_upstream_without_recording_partial_turn(self):
+        self.ollama.stream_chunks = ["Hola ", "segunda parte"]
+        gate = self.ollama.stream_gate = Event()
+        self.addCleanup(gate.set)
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.request("POST", "/api/chat/stream", body=json.dumps({"text": "consulta"}),
+                               headers={"Content-Type": "application/json", "Origin": self.server.url})
+            response = connection.getresponse()
+            for _ in range(4):
+                event = json.loads(response.readline())
+            self.assertEqual(event["type"], "delta")
+            response.close()
+        finally:
+            connection.close()
+        acquired = self.server.session.operation.acquire(timeout=3)
+        try:
+            self.assertTrue(acquired)
+            self.assertFalse(gate.is_set())
+            self.assertEqual(self.server.session.bridge.chat_client.history, ())
+            self.assertEqual(self.server.session.expression.operational_state, "idle")
+        finally:
+            if acquired:
+                self.server.session.operation.release()
+            gate.set()
+
+    def test_remote_disconnect_cancels_provider_and_immediately_allows_reset_and_b2(self):
+        # Gemini executes an actual offline child; ChatGPT uses a gated transport.
+        self.gemini_command = replace(self.gemini_command, launcher_arguments=(
+            str(Path(__file__).resolve().with_name("fake_gemini_cli.py")), "timeout", "1.0.0",
+        ))
+        original_run = self.gemini_process._mock_wraps
+        for provider in ("gemini_cli", "chatgpt"):
+            with self.subTest(provider=provider):
+                entered, stopped = Event(), Event()
+                outcomes = []
+
+                def run(*args, **kwargs):
+                    if kwargs["success_reason"] != "gemini_execution_succeeded":
+                        return original_run(*args, **kwargs)
+                    entered.set()
+                    outcome = original_run(*args, **kwargs)
+                    outcomes.append(outcome.cancelled)
+                    stopped.set()
+                    return outcome
+
+                def send(request, *, cancel_event, **kwargs):
+                    entered.set()
+                    if cancel_event.wait(5):
+                        outcomes.append(True)
+                        stopped.set()
+                        raise chatgpt_execution.ChatGptTransportError(
+                            "chatgpt_cancelled", retryable=False, cancelled=True,
+                        )
+                    raise AssertionError("remote request was not cancelled")
+
+                self.gemini_process.side_effect = run
+                self.transport.send.side_effect = send
+                self._provider(provider)
+                connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+                try:
+                    connection.request("POST", "/api/chat/stream", body=json.dumps({"text": "consulta"}),
+                                       headers={"Content-Type": "application/json", "Origin": self.server.url})
+                    response = connection.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue(entered.wait(3))
+                    self.assertEqual(self.server.session.expression.operational_state, "thinking")
+                    # Closing the receiving browser must cancel work without waiting for a delta.
+                    started = monotonic()
+                    response.close()
+                finally:
+                    connection.close()
+                self.assertEqual(self.api("POST", "/api/chat/reset", {}), {"reset": True})
+                self.assertLess(monotonic() - started, 2)
+                self.assertTrue(stopped.is_set())
+                self.assertEqual(outcomes, [True])
+                self.assertEqual(self.server.session.expression.operational_state, "idle")
+                proposal = self.chat_stream({"text": "pomodoro 25"})[-1]["pending_action"]
+                self.assertEqual(proposal["type"], "pomodoro_start")
+                confirmed = self.api("POST", "/api/actions/confirm", {"action_id": proposal["action_id"]})
+                self.assertEqual(confirmed["troko"]["pomodoro"]["work_minutes"], 25)
+                self.assertFalse(self.server.session.operation.locked())
+
+    def test_incomplete_ollama_stream_is_not_replayed_or_added_to_history(self):
+        self.ollama.stream_chunks = ["Hola ", "incompleto"]
+        self.ollama.omit_done = True
+        events = self.chat_stream({"text": "consulta"})
+        self.assertEqual(events[-1]["type"], "error")
+        self.assertFalse(any(event["type"] == "final" for event in events))
+        self.assertEqual(len(self.ollama.requests), 1)
+        self.assertEqual(self.server.session.bridge.chat_client.history, ())
+
+    def test_non_sse_local_and_remote_fallback_and_stale_revision(self):
+        self.assertEqual(self.chat_stream({"text": "consulta"})[-1]["reply"], "Respuesta local")
+        self.assertTrue(self.ollama.requests[-1][1]["stream"])
+        repo = self.root / "stream-repo"
+        repo.mkdir()
+        (repo / "example.py").write_text("original\n", encoding="utf-8")
+        self.api("POST", "/api/workspaces", {
+            "name": "streaming", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        self._select("streaming")
+        self._provider("chatgpt")
+        events = self.chat_stream({"text": "consulta", "route": {
+            "workspace": "streaming", "provider": "chatgpt",
+        }})
+        self.assertEqual(events[-1]["reply"], "Respuesta ChatGPT")
+        self._provider("local_llm")
+        self.chat_stream({"text": "consulta", "route": {
+            "workspace": "streaming", "provider": "local_llm",
+        }, "code_context": {"files": ["example.py"], "include_git": False,
+                            "repo_revision": "stale"}}, status=409)
+        self.assertEqual(len(self.ollama.requests), 1)
+
+    def test_stream_pending_patch_requires_confirmation(self):
+        repo = self.root / "stream-patch"
+        repo.mkdir()
+        target = repo / "example.py"
+        target.write_bytes(b"original\n")
+        self.api("POST", "/api/workspaces", {
+            "name": "stream-patch", "tone": "work", "privacy_level": "public",
+            "allow_remote": True, "repo_path": str(repo),
+        })
+        self._select("stream-patch")
+        fence = chr(96) * 3
+        reply = fence + "json\n" + json.dumps({"code_patch": {
+            "title": "Review fixture", "edits": [{"path": "example.py", "new_content": "updated\n"}],
+        }}) + "\n" + fence
+        contract = json.dumps({"emotion": "neutral", "reply": reply})
+        self.ollama.stream_chunks = [contract[:20], contract[20:]]
+        events = self.chat_stream({"text": "consulta", "route": {
+            "workspace": "stream-patch", "provider": "local_llm",
+        }})
+        self.assertIn("pending_patch", events[-1])
+        self.assertIn("+updated", events[-1]["pending_patch"]["diff"])
+        self.assertEqual(target.read_bytes(), b"original\n")
 
     def test_real_boundaries_and_workspace_switches(self):
         for name, privacy, consent, allowed in (
@@ -1344,6 +2076,283 @@ class WebChatProviderE2ETests(_HttpClient, unittest.TestCase):
         self.assertEqual(error["code"], "gemini_execution_failed")
         self.assertIn("autenticación", error["error"])
         self.assertNotIn("fixture auth detail", error["error"])
+
+
+class DefaultCharacterPackHttpTests(_HttpClient, unittest.TestCase):
+    def test_complete_v2_packs_from_project_root_with_foreign_cwd(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        project = self.root / "checkout"
+        module = project / "src" / "ai_workspace" / "face_style.py"
+        module.parent.mkdir(parents=True)
+        (project / "pyproject.toml").write_text("[project]\nname = 'test'\n", encoding="utf-8")
+        packs_dir = project / ".ai-workspace" / "face" / "packs"
+        names = ("anime_violet_v2", "chibi_spark_v2", "cosmic_star_v2",
+                 "cyber_hud_v2", "shonen_v2_demo")
+        layers = {name: name + ".svg" for name in (
+            "sclera", "iris_left", "iris_right", "highlights", "eyelids", "brows",
+            "mouth", "speaking_mouth", "status_indicator", "effects", "lite_sprite",
+        )}
+        overrides = {"happy": {"layers": {"mouth": "happy-mouth.svg"},
+                               "lite_sprite": "happy-lite.svg"}}
+        svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240"><circle r="2"/></svg>'
+        for name in names:
+            directory = packs_dir / name
+            directory.mkdir(parents=True)
+            for filename in (*layers.values(), "happy-mouth.svg", "happy-lite.svg"):
+                (directory / filename).write_text(svg, encoding="utf-8")
+            (directory / "pack.json").write_text(json.dumps({
+                "name": name, "schema_version": "2.0", "layers": layers,
+                "emotion_overrides": overrides,
+            }), encoding="utf-8")
+        # Simulate an editable source install launched from another directory.
+        # The project root is derived from the module, not from this process cwd.
+        foreign = self.root / "launch"
+        foreign.mkdir()
+        previous = Path.cwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(foreign)
+        self.enterContext(patch.object(face_style, "__file__", str(module)))
+
+        def run_cli(args, expected_code=0):
+            with redirect_stdout(StringIO()) as stream:
+                self.assertEqual(expected_code, cli.main(args))
+            raw = stream.getvalue()
+            self.assertNotIn(json.dumps(str(self.root))[1:-1], raw)
+            return json.loads(raw)
+
+        report = run_cli(["face-packs", "validate"])
+        self.assertTrue(report["valid"])
+        self.assertEqual(list(names), [pack["pack_id"] for pack in report["packs"]])
+        self.assertEqual([], report["issues"])
+        self.assertEqual([], report["warnings"])
+        self.assertEqual(5, run_cli(["face-simulate", "--dry-run"])["packs_count"])
+        self.assertEqual(5, run_cli(["chat-ui", "--dry-run", "--voice", "off"])["web"]["packs_count"])
+
+        # An explicit relative path is still relative to the launch directory,
+        # including an explicit spelling identical to the default. No fallback.
+        missing = run_cli(["face-packs", "validate", "--packs-dir",
+                           ".ai-workspace/face/packs"], expected_code=2)
+        self.assertFalse(missing["valid"])
+        self.assertEqual("packs_directory_missing", missing["issues"][0]["code"])
+        self.assertEqual(0, run_cli(["face-simulate", "--dry-run",
+                                    "--packs-dir", "missing"])["packs_count"])
+        self.assertEqual(0, run_cli(["chat-ui", "--dry-run", "--voice", "off",
+                                    "--packs-dir", "missing"])["web"]["packs_count"])
+        registry = face_style.CharacterPackRegistry("relative-packs")
+        os.chdir(project)
+        self.assertEqual(foreign / "relative-packs", registry.packs_dir)
+        os.chdir(foreign)
+
+        for command in ("face-simulate", "chat-ui"):
+            with self.subTest(command=command):
+                args = cli.build_parser().parse_args([command, "--port", "0"])
+                config = FaceSimulatorConfig(port=0, packs_dir=args.packs_dir)
+                if command == "chat-ui":
+                    bridge = LiveConversationBridge(FakeChat(), workspace_root=self.root,
+                                                    voice_mode="off")
+                    session = WebChatSession(bridge, model="local-test",
+                                             expression=config.expression,
+                                             workspace_manager=WorkspaceManager(self.root))
+                    server = WebChatServer(config, session)
+                else:
+                    server = FaceSimulatorServer(config)
+                with server:
+                    self.server = server
+                    worker = Thread(target=server.serve_forever,
+                                    kwargs={"poll_interval": .02}, daemon=True)
+                    worker.start()
+                    try:
+                        status, headers, html = self.request("GET", "/")
+                        self.assertEqual(200, status)
+                        self.assertIn("img-src 'self'", headers["Content-Security-Policy"])
+                        self.assertIn(b'id="pack_id"', html)
+                        self.assertIn(b'id="refresh-style"', html)
+                        for control in (b"pack-gallery", b"packs-diagnostics", b"pack_tint_enabled",
+                                        b"reset-pack-style", b"refresh-style"):
+                            self.assertIn(b'id="' + control + b'"', html)
+                        self.assertNotIn(b"studio-preview", html)
+                        self.assertNotIn("Probar expresión".encode(), html)
+                        initial_style = self.api("GET", "/api/style")
+                        self.assertEqual(list(names), [
+                            pack["pack_id"] for pack in initial_style["packs"]
+                        ])
+                        self.assertEqual(len(names), initial_style["packs_diagnostics"]["valid_count"])
+                        self.assertNotIn(str(project), json.dumps(initial_style["packs_diagnostics"]))
+                        for name in names:
+                            status, _, body = self.request("POST", "/api/style", {
+                                "render_mode": "pack", "pack_id": name,
+                            }, headers={"Origin": server.url})
+                            self.assertEqual(200, status)
+                            selected = json.loads(body)
+                            self.assertEqual("pack", selected["style"]["render_mode"])
+                            self.assertEqual(name, selected["style"]["pack_id"])
+                            pack = next(p for p in selected["packs"] if p["pack_id"] == name)
+                            manifest = self.api("GET", "/api/packs/" + name)
+                            self.assertEqual(pack["layers"], manifest["layers"])
+                            self.assertEqual(pack["emotion_overrides"], manifest["emotion_overrides"])
+                            self.assertEqual(set(layers), set(manifest["layers"]))
+                            self.assertEqual({"mouth", "lite_sprite"},
+                                             set(manifest["emotion_overrides"]["happy"]))
+                            urls = (*manifest["layers"].values(),
+                                    *manifest["emotion_overrides"]["happy"].values())
+                            for url in urls:
+                                code, headers, body = self.request("GET", url)
+                                self.assertEqual(200, code)
+                                self.assertEqual("image/svg+xml", headers["Content-Type"])
+                                self.assertEqual("no-store", headers["Cache-Control"])
+                                self.assertEqual("nosniff", headers["X-Content-Type-Options"])
+                                self.assertEqual("same-origin", headers["Cross-Origin-Resource-Policy"])
+                                self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
+                                self.assertEqual(svg.encode(), body)
+                        self.assertEqual(400, self.request("POST", "/api/style",
+                            {"render_mode": "eyes"}, headers={"Origin": "http://external.invalid"})[0])
+                        self.assertEqual(names[-1], self.api("GET", "/api/style")["style"]["pack_id"])
+                        if shutil.which("node"):
+                            if command == "chat-ui":
+                                script = self.request("GET", "/assets/canvas.js")[2].decode("utf-8")
+                            else:
+                                script = re.search(rb"<script>(.*?)</script>", html, re.S)[1].decode("utf-8")
+                            self.assert_pack_selector_and_render(script, initial_style, selected, manifest)
+                    finally:
+                        server.shutdown()
+                        worker.join(2)
+
+
+    def assert_pack_selector_and_render(self, script, initial_style, selected, manifest):
+        # Execute the actual shared script with the JSON returned by this server.
+        # DOM and images are controlled test doubles; HTTP/MIME was tested above.
+        payload = json.dumps({"initial": initial_style, "selected": selected, "manifest": manifest})
+        harness = "const fixtures = " + payload + ";\n" + r"""
+const assert = require("node:assert/strict");
+const nodes = new Map(), drawn = [];
+let selectedOnServer = false;
+function node() {
+  return {value: "", textContent: "", checked: false, disabled: false, hidden: false,
+    options: [{}, {}], selectedIndex: 0, append() {}, setAttribute() {},
+    replaceChildren(...items) { this.options = items; }};
+}
+function context() {
+  return new Proxy({canvas: {}, drawImage(image) { if (image.src) drawn.push(image.src); }},
+    {get(target, key) { return key in target ? target[key] : () => {}; }});
+}
+const canvasMock = {getContext: context, addEventListener() {},
+  getBoundingClientRect: () => ({left:0, top:0, width:240, height:240})};
+globalThis.document = {
+  visibilityState: "visible", querySelector: () => canvasMock,
+  getElementById(id) {
+    if (!nodes.has(id)) nodes.set(id, node());
+    return nodes.get(id);
+  },
+  createElement(kind) { return kind === "canvas" ? {getContext: context} : node(); },
+  addEventListener() {}
+};
+globalThis.matchMedia = () => ({matches: false, addEventListener() {}});
+globalThis.requestAnimationFrame = () => 1;
+globalThis.cancelAnimationFrame = () => {};
+globalThis.setTimeout = () => 1;
+globalThis.Image = class {
+  set src(value) { this.url = value; this.complete = true; this.naturalWidth = this.naturalHeight = 240; }
+  get src() { return this.url; }
+};
+globalThis.fetch = async (route, options) => {
+  if (route === "/api/style") {
+    if (options.method === "POST") {
+      const change = JSON.parse(options.body);
+      if (change.render_mode === "pack" && Object.keys(change).length === 2) {
+        assert.deepEqual(change, {render_mode:"pack", pack_id: fixtures.selected.style.pack_id});
+        selectedOnServer = true;
+      } else {
+        assert(selectedOnServer);
+        if (change.reset_pack_style === true) {
+          fixtures.selected.style = {...fixtures.selected.style, eye_scale:1, eye_spacing:1,
+            glow:0, pack_tint_enabled:false, eyewear:"none", headwear:"none",
+            accessory_color:"#F8FAFC", background_color:"#000000", show_blush:false, show_mouth:true};
+        } else {
+          fixtures.selected.style = {...fixtures.selected.style, ...change};
+        }
+      }
+    }
+    return {ok:true, json:async () => selectedOnServer ? fixtures.selected : fixtures.initial};
+  }
+  if (route === "/api/packs/" + fixtures.selected.style.pack_id)
+    return {ok:true, json:async () => fixtures.manifest};
+  if (route === "/api/expression") return {ok:true, json:async () => initial};
+  throw new Error("Unexpected route " + route);
+};
+""" + script + r"""
+(async () => {
+  await styleWrites;
+  assert.equal($("pack_id").disabled, false);
+  assert.equal($("pack-note").hidden, true);
+  assert.deepEqual($("pack_id").options.slice(1).map(o => o.value),
+    fixtures.initial.packs.map(p => p.pack_id));
+  $("pack_id").onchange({target:{value:fixtures.selected.style.pack_id}});
+  await styleWrites;
+  await new Promise(setImmediate);
+  assert.equal(style.render_mode, "pack");
+  assert.equal($("pack_id").value, fixtures.selected.style.pack_id);
+  assert.equal(packManifest.render_mode, "layered");
+  $("refresh-style").onclick();
+  await styleWrites;
+  await new Promise(setImmediate);
+  assert.equal($("pack_id").disabled, false);
+  assert.equal($("pack_id").value, fixtures.selected.style.pack_id);
+  apply(initial);
+  assert.equal(packCards.size, fixtures.initial.packs.length);
+  // Direct expression updates from the live event stream must reach the avatar.
+  const live = {...initial, emotion:"happy", intensity:.6, speaking:true};
+  apply(live);
+  assert.equal(contract.emotion, "happy");
+  assert.equal(contract.intensity, .6);
+  assert.equal($("speaking").checked, true);
+  assert.equal(JSON.parse($("contract").textContent).emotion, "happy");
+  apply(initial);
+  assert.deepEqual(contract, initial);
+  for (const id of ["studio-emotion", "studio-intensity", "studio-speaking", "studio-live"]) {
+    assert(!nodes.has(id), id);
+  }
+  updateStyle({glow:0.9});
+  await styleWrites;
+  $("reset-pack-style").onclick();
+  await styleWrites;
+  assert.equal(style.pack_id, fixtures.selected.style.pack_id);
+  assert.equal(style.pack_tint_enabled, false);
+  assert.equal(style.eye_scale, 1);
+  const historyLength = styleHistory.entries.length;
+  const prior = styleHistory.peek(-1);
+  assert(prior);
+  $("style-undo").onclick();
+  await styleWrites;
+  assert.deepEqual(style, prior);
+  assert.equal(styleHistory.entries.length, historyLength);
+  $("style-redo").onclick();
+  await styleWrites;
+  assert.equal(style.eye_scale, 1);
+  assert.equal(styleHistory.entries.length, historyLength);
+
+  style.show_mouth = true;
+  currentVariants = {neutral:1};
+  assert(drawPack(100, 1, stillBehavior, 0));
+  for (const name of ["sclera","iris_left","iris_right","highlights","eyelids","brows",
+      "mouth","status_indicator","effects"]) assert(drawn.includes(packManifest.layers[name]), name);
+  drawn.length = 0;
+  contract = {...contract, speaking:true};
+  assert(drawPack(120, 1, stillBehavior, 0));
+  assert(drawn.includes(packManifest.layers.speaking_mouth));
+  style.performance_profile = "lite";
+  currentVariants = {happy:1};
+  contract = {...contract, speaking:false};
+  drawPack(200, 1, stillBehavior, 0);
+  drawn.length = 0;
+  assert(drawPack(400, 1, stillBehavior, 0));
+  assert(drawn.includes(packManifest.emotion_overrides.happy.lite_sprite));
+  assert(drawn.includes(packManifest.emotion_overrides.happy.mouth));
+  assert(drawn.includes(packManifest.layers.status_indicator));
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        checked = subprocess.run(["node", "-"], input=harness.encode("utf-8"),
+                                 capture_output=True, timeout=10)
+        self.assertEqual(0, checked.returncode, checked.stderr.decode("utf-8", errors="replace"))
 
 
 class WebChatConfigTests(unittest.TestCase):

@@ -390,9 +390,16 @@ class GeminiCliExecutionBoundary:
         version_environment = _sanitized_environment(
             command.executable, include_credentials=False
         )
-        cli_version = validate_gemini_cli_version(
-            command, self.config, version_environment
-        )
+        cancel = cancel_event or threading.Event()
+        cli_version = "not-checked"
+        if not cancel.is_set():
+            try:
+                cli_version = validate_gemini_cli_version(
+                    command, self.config, version_environment, cancel_event=cancel,
+                )
+            except GeminiCliExecutionError:
+                if not cancel.is_set():
+                    raise
         environment = _sanitized_environment(
             command.executable, include_credentials=True
         )
@@ -429,15 +436,22 @@ class GeminiCliExecutionBoundary:
                 execution=AuditExecution(input_bytes=len(prompt_bytes)),
             )
         )
-        outcome = run_bounded_process(
-            command.execution_command,
-            prompt_bytes,
-            cwd=self.config.workdir,
-            environment=environment,
-            limits=self.config.limits,
-            cancel_event=cancel_event or threading.Event(),
-            success_reason="gemini_execution_succeeded",
-        )
+        if cancel.is_set():
+            outcome = ProcessOutcome(
+                status="cancelled", reason_code="cancelled", exit_code=None,
+                duration_ms=0, input_bytes=len(prompt_bytes), stdout_bytes=0,
+                stderr_bytes=0, stdout=b"", stderr=b"", cancelled=True,
+            )
+        else:
+            outcome = run_bounded_process(
+                command.execution_command,
+                prompt_bytes,
+                cwd=self.config.workdir,
+                environment=environment,
+                limits=self.config.limits,
+                cancel_event=cancel,
+                success_reason="gemini_execution_succeeded",
+            )
         normalized = _normalize_outcome(outcome, usage)
         stdout_hash = sha256(outcome.stdout).hexdigest()
         stderr_hash = sha256(outcome.stderr).hexdigest()
@@ -639,6 +653,7 @@ def validate_gemini_cli_version(
     command: GeminiCliCommand,
     config: GeminiCliConfig,
     environment: dict[str, str],
+    *, cancel_event: threading.Event | None = None,
 ) -> str:
     class VersionLimits:
         timeout_ms = config.limits.version_timeout_ms
@@ -652,7 +667,7 @@ def validate_gemini_cli_version(
         cwd=config.workdir,
         environment=environment,
         limits=VersionLimits(),
-        cancel_event=threading.Event(),
+        cancel_event=cancel_event or threading.Event(),
         success_reason="version_check_succeeded",
     )
     if outcome.status != "succeeded":

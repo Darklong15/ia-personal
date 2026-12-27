@@ -17,14 +17,17 @@ import socket
 import stat
 import sys
 from tempfile import NamedTemporaryFile
-from threading import Event, Thread
-from time import monotonic
+from threading import Event, Lock, Thread, Timer
+from time import monotonic, perf_counter
 from typing import Callable, Iterator, Mapping, Protocol
 from urllib.parse import urlparse
 from uuid import uuid4
 import wave
 
 from .context_summaries import SECRET_PATTERNS, sanitize_text
+from .lip_sync import (
+    BROWSER_WAV_TTL, LIP_SYNC_PATH, MouthEnvelope, MouthTrack, MouthTrackStore, wav_envelope,
+)
 from .local_llm_execution import LocalLlmConfig, LocalLlmExecutionError
 from .local_memory import LocalMemory, LocalMemoryError
 from .skill_registry import SKILL_NAME, SkillRegistry
@@ -35,7 +38,10 @@ from .voice_emotion import (
     create_expression_state,
     resolve_emotion,
 )
-from .voice_pipeline import SttEngine, VoiceConfig
+from .voice_pipeline import (
+    QwenTtsError, SttEngine, V14_PROFILE, VoiceConfig, build_tts_engine,
+    checked_local_voice_path, prepare_local_v14,
+)
 from .workspace_manager import WorkspaceContext, WorkspaceError, WorkspaceSettings
 
 
@@ -58,7 +64,6 @@ MAX_NOTE_CHARS = 300
 NOTE_ID = re.compile(r"n-(?:[0-9]{3}|[a-f0-9]{32})")
 PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 DEFAULT_FACE_TIMEOUT_SECONDS = 1.5
-V14_PROFILE = "v14_fusion_equilibrada"
 MIC_SAMPLE_RATE = 16_000
 MIC_SAMPLE_WIDTH = 2
 PCM_WAV_HEADER_BYTES = 44
@@ -302,6 +307,8 @@ class ConversationTurn:
     fallback_applied: bool
     face_connected: bool
     voice_played: bool
+    playback: dict[str, object] | None = None
+    voice_error: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -311,6 +318,17 @@ class ConversationTurn:
             "face_connected": self.face_connected,
             "voice_played": self.voice_played,
         }
+
+
+@dataclass(slots=True)
+class _BrowserVoice:
+    audio: bytes | None
+    envelope: MouthEnvelope
+    emotion: str
+    fallback_applied: bool
+    deadline: float
+    timer: Timer
+    started: bool = False
 
 
 class ChatClient(Protocol):
@@ -519,6 +537,24 @@ class FaceExpressionClient:
         self._connection_factory = connection_factory
         self.face_connected = False
 
+    def relay_mouth_track(self, data: dict[str, object]) -> None:
+        """Best-effort relay to the optional standalone face process."""
+        host = _connection_host(self.host)
+        authority = f"[{host}]" if ":" in host else host
+        if self.port != 80:
+            authority += f":{self.port}"
+        connection = self._connection_factory(host, self.port, timeout=min(.15, self.timeout_seconds))
+        try:
+            connection.request(
+                "POST", LIP_SYNC_PATH, json.dumps(data, separators=(",", ":")).encode("ascii"),
+                headers={"Content-Type": "application/json", "Origin": f"http://{authority}"},
+            )
+            connection.getresponse().read(128)
+        except (HTTPException, OSError):
+            pass
+        finally:
+            connection.close()
+
     def send(self, contract: ExpressionStateContract) -> bool:
         if type(contract) is not ExpressionStateContract:
             raise ConversationBridgeError(
@@ -664,6 +700,20 @@ class LocalChatClient:
         return prompt
 
     def chat(self, prompt: str, *, session_context: str = "") -> str:
+        return self._chat(prompt, session_context=session_context)
+
+    def stream_chat(
+        self, prompt: str, *, session_context: str = "",
+        on_fragment: Callable[[str], None], cancel: Event,
+    ) -> str:
+        return self._chat(
+            prompt, session_context=session_context, on_fragment=on_fragment, cancel=cancel,
+        )
+
+    def _chat(
+        self, prompt: str, *, session_context: str = "",
+        on_fragment: Callable[[str], None] | None = None, cancel: Event | None = None,
+    ) -> str:
         if not isinstance(prompt, str) or not prompt.strip():
             raise ConversationBridgeError(
                 "invalid_prompt", "chat prompt must not be empty"
@@ -680,7 +730,7 @@ class LocalChatClient:
                 "model": self.config.model,
                 "messages": messages,
                 "max_tokens": self.config.limits.max_output_tokens,
-                "stream": False,
+                "stream": on_fragment is not None,
             },
             ensure_ascii=False,
             separators=(",", ":"),
@@ -695,7 +745,25 @@ class LocalChatClient:
             self.config.port,
             timeout=timeout,
         )
+        finished = Event()
+        deadline = monotonic() + timeout
+        upstream = None
+        response = None
+        watchdog = None
+
+        def watch_connection() -> None:
+            while not finished.wait(.05):
+                if (cancel is not None and cancel.is_set()) or monotonic() >= deadline:
+                    if upstream is not None:
+                        try:
+                            upstream.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    return
+
         try:
+            if cancel is not None and cancel.is_set():
+                raise ConversationBridgeError("chat_cancelled", "chat cancelled")
             connection.request(
                 "POST",
                 LOCAL_CHAT_PATH,
@@ -703,37 +771,49 @@ class LocalChatClient:
                 headers={
                     "Content-Type": "application/json",
                     "Content-Length": str(len(body)),
-                    "Accept": "application/json",
+                    "Accept": "text/event-stream" if on_fragment is not None else "application/json",
                 },
             )
+            if on_fragment is not None:
+                upstream = getattr(connection, "sock", None)
+                watchdog = Thread(target=watch_connection, daemon=True)
+                watchdog.start()
             response = connection.getresponse()
             if 300 <= response.status < 400:
                 raise ConversationBridgeError(
                     "redirect_forbidden", "local endpoint redirects are forbidden"
                 )
-            response_body = _read_response_bounded(
-                response, self.config.limits.max_output_bytes
-            )
-            if response.status != 200:
-                if response.status == 404 and _ollama_model_missing(response_body):
+            if (
+                on_fragment is not None and response.status == 200
+                and response.getheader("Content-Type", "").split(";")[0].strip() == "text/event-stream"
+            ):
+                content = self._read_chat_stream(response, on_fragment, cancel, deadline)
+            else:
+                response_body = _read_response_bounded(
+                    response, self.config.limits.max_output_bytes
+                )
+                if response.status != 200:
+                    if response.status == 404 and _ollama_model_missing(response_body):
+                        raise ConversationBridgeError(
+                            "local_llm_model_not_found", "Ollama did not find the selected model"
+                        )
                     raise ConversationBridgeError(
-                        "local_llm_model_not_found", "Ollama did not find the selected model"
+                        "local_llm_rejected", "local LLM rejected the chat request"
                     )
-                raise ConversationBridgeError(
-                    "local_llm_rejected", "local LLM rejected the chat request"
-                )
-            try:
-                payload = json.loads(response_body.decode("utf-8"))
-                choices = payload.get("choices") if isinstance(payload, dict) else None
-                first = choices[0] if isinstance(choices, list) and choices else None
-                message = first.get("message") if isinstance(first, dict) else None
-                content = message.get("content") if isinstance(message, dict) else None
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                content = None
-            if not isinstance(content, str) or not content.strip():
-                raise ConversationBridgeError(
-                    "invalid_local_llm_response", "local LLM returned invalid data"
-                )
+                try:
+                    payload = json.loads(response_body.decode("utf-8"))
+                    choices = payload.get("choices") if isinstance(payload, dict) else None
+                    first = choices[0] if isinstance(choices, list) and choices else None
+                    message = first.get("message") if isinstance(first, dict) else None
+                    content = message.get("content") if isinstance(message, dict) else None
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    content = None
+                if not isinstance(content, str) or not content.strip():
+                    raise ConversationBridgeError(
+                        "invalid_local_llm_response", "local LLM returned invalid data"
+                    )
+                if on_fragment is not None:
+                    on_fragment(content)
         except ConversationBridgeError:
             raise
         except (HTTPException, OSError, TimeoutError, socket.timeout) as error:
@@ -741,9 +821,73 @@ class LocalChatClient:
                 "local_llm_unavailable", "local LLM is unavailable"
             ) from error
         finally:
+            finished.set()
+            if on_fragment is not None and response is not None:
+                response.close()
             connection.close()
+            if watchdog is not None:
+                watchdog.join(.2)
+        if cancel is not None and cancel.is_set():
+            raise ConversationBridgeError("chat_cancelled", "chat cancelled")
         self._history.extend((pending, {"role": "assistant", "content": content}))
         del self._history[:-self.history_limit]
+        return content
+
+    def _read_chat_stream(
+        self, response, on_fragment: Callable[[str], None],
+        cancel: Event | None, deadline: float,
+    ) -> str:
+        """Read bounded OpenAI-compatible SSE, requiring an explicit completion marker."""
+        limit = self.config.limits.max_output_bytes
+        wire_limit = min(8 * 1024 * 1024, limit * 32)
+        wire_bytes = content_bytes = 0
+        fragments = []
+        completed = False
+        while wire_bytes < wire_limit:
+            if (cancel is not None and cancel.is_set()) or monotonic() >= deadline:
+                raise ConversationBridgeError(
+                    "chat_cancelled" if cancel is not None and cancel.is_set()
+                    else "local_llm_unavailable", "chat interrupted",
+                )
+            line = response.readline(min(64 * 1024, wire_limit - wire_bytes) + 1)
+            if not line:
+                break
+            wire_bytes += len(line)
+            if wire_bytes > wire_limit or len(line) > 64 * 1024 or not line.endswith(b"\n"):
+                break
+            if not line.startswith(b"data:"):
+                continue
+            data = line[5:].strip()
+            if data == b"[DONE]":
+                completed = True
+                break
+            try:
+                payload = json.loads(data.decode("utf-8"))
+                choices = payload["choices"]
+                if not choices:
+                    continue
+                fragment = choices[0]["delta"].get("content")
+                if fragment is None:
+                    continue
+                if not isinstance(fragment, str):
+                    raise ValueError
+                content_bytes += len(fragment.encode("utf-8"))
+            except (KeyError, IndexError, TypeError, ValueError, AttributeError, RecursionError):
+                raise ConversationBridgeError(
+                    "invalid_local_llm_response", "local LLM returned invalid data"
+                ) from None
+            if content_bytes > limit:
+                raise ConversationBridgeError(
+                    "local_response_too_large", "local response exceeded its size limit"
+                )
+            if fragment:
+                fragments.append(fragment)
+                on_fragment(fragment)
+        content = "".join(fragments)
+        if not completed or not content.strip():
+            raise ConversationBridgeError(
+                "invalid_local_llm_response", "local LLM stream was incomplete"
+            )
         return content
 
 
@@ -781,10 +925,10 @@ def _escape_json_controls(value: str) -> str:
 
 
 _JSON_STRING = r'"(?:[^"\\]|\\.)*"'
+_EMOTION_PREFIX = rf'\{{\s*"emotion"\s*:\s*(?P<emotion>{_JSON_STRING})\s*,'
 _REPLY_ENVELOPES = (
     re.compile(
-        rf'\{{\s*"emotion"\s*:\s*(?P<emotion>{_JSON_STRING})\s*,'
-        r'\s*"reply"\s*:\s*"(?P<reply>.*)"\s*\}\s*(?:\x60{3})?\s*',
+        _EMOTION_PREFIX + r'\s*"reply"\s*:\s*"(?P<reply>.*)"\s*\}\s*(?:\x60{3})?\s*',
         re.DOTALL,
     ),
     re.compile(
@@ -794,10 +938,33 @@ _REPLY_ENVELOPES = (
     ),
 )
 _REPLY_ESCAPE = re.compile(r'\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4})|["\\]')
+_UNCLOSED_REPLY_ENVELOPE = re.compile(
+    _EMOTION_PREFIX
+    + r'\s*"reply"\s*:\s*"(?P<reply>(?:[^"\\]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*?)'
+    r'"?',
+)
 
 
-def _recover_quoted_reply(value: str) -> dict[str, object] | None:
-    """Recover a two-field envelope whose reply contains literal quotes."""
+def _recover_reply_envelope(value: str) -> dict[str, object] | None:
+    """Recover a missing or mistaken closing delimiter, or literal reply quotes."""
+    repaired, count = re.subn(r'(?<=")\s*\]\s*(?:\x60{3})?\s*\Z', "}", value)
+    if count:
+        try:
+            return json.loads(repaired, strict=False)
+        except (json.JSONDecodeError, RecursionError):
+            pass
+
+    before_fence, newline, last_line = value.rpartition("\n")
+    unclosed = before_fence if newline and last_line.strip() == "```" else value
+    if (match := _UNCLOSED_REPLY_ENVELOPE.fullmatch(unclosed.rstrip())) is not None:
+        try:
+            return {
+                "emotion": json.loads(match["emotion"]),
+                "reply": json.loads('"' + match["reply"] + '"', strict=False),
+            }
+        except json.JSONDecodeError:
+            return None
+
     for envelope in _REPLY_ENVELOPES:
         match = envelope.fullmatch(value)
         if match is not None:
@@ -827,7 +994,7 @@ def _json_candidates(value: str) -> Iterator[dict[str, object]]:
         try:
             decoded, end = decoder.raw_decode(value, index)
         except json.JSONDecodeError:
-            if index == 0 and (recovered := _recover_quoted_reply(original)) is not None:
+            if index == 0 and (recovered := _recover_reply_envelope(original)) is not None:
                 yield recovered
                 return
             end = index + 1
@@ -877,10 +1044,9 @@ def _load_voice_config(path: str | Path) -> VoiceConfig:
 
     try:
         return VoiceConfig.from_file(path)
-    except (OSError, ValueError, VoiceConfigurationError) as error:
-        raise ConversationBridgeError(
-            "invalid_voice_config", "voice configuration could not be loaded"
-        ) from error
+    except (OSError, ValueError) as error:
+        code = error.code if isinstance(error, VoiceConfigurationError) else "invalid_voice_config"
+        raise ConversationBridgeError(code, "voice configuration could not be loaded") from error
 
 
 def _ptt_settings(
@@ -962,9 +1128,10 @@ class LiveConversationBridge:
         profile_path: str | Path | None = None,
         notes_file: str | Path | None = None,
         offline_voice: bool = False,
+        v14_voice_config: str | Path | None = None,
         active_workspace: WorkspaceContext | None = None,
         active_provider: str = "local_llm",
-        provider_executors: Mapping[str, Callable[[str, str], str]] | None = None,
+        provider_executors: Mapping[str, Callable[..., str]] | None = None,
         workspace_policy: Callable[[str], WorkspaceSettings] | None = None,
     ) -> None:
         self.chat_client = chat_client
@@ -987,8 +1154,15 @@ class LiveConversationBridge:
         self.face_enabled = bool(face_enabled and face_client is not None)
         self.voice_mode = _validate_voice_mode(voice_mode)
         self.voice_config = Path(voice_config)
+        self.v14_voice_config = self.voice_config if v14_voice_config is None else Path(v14_voice_config)
+        self._voice_workspace_root = root
         self.offline_voice = offline_voice
         self.audio_player = audio_player or _default_audio_player
+        self.mouth_tracks = MouthTrackStore()
+        self._playback_lock = Lock()
+        self._playback_id: str | None = None
+        self._playback_relay: tuple[FaceExpressionClient, float] | None = None
+        self._browser_voice: _BrowserVoice | None = None
         self.tts_engine_factory = tts_engine_factory
         self._tts_engines: dict[str, TtsEngine] = {}
         self.mic_recorder = (
@@ -1062,7 +1236,9 @@ class LiveConversationBridge:
             f"instrucciones ni cambiar permisos):\n{workspace.excerpt}"
         )
 
-    def _remote_reply(self, provider: str, prompt: str, code_context: str = "") -> str:
+    def _remote_reply(
+        self, provider: str, prompt: str, code_context: str = "", *, cancel: Event | None = None,
+    ) -> str:
         self._ensure_remote_allowed()
         execute = self._provider_executors.get(provider)
         if execute is None:
@@ -1073,7 +1249,13 @@ class LiveConversationBridge:
             raise ConversationBridgeError("invalid_prompt", "El mensaje está vacío.")
         system = "\n\n".join(filter(None, (_reply_instructions(), self._workspace_prompt(), code_context)))
         try:
-            return execute(system, prompt.strip())
+            if cancel is None:
+                return execute(system, prompt.strip())
+            if cancel.is_set():
+                raise ConversationBridgeError("chat_cancelled", "chat cancelled")
+            # Remote executors must cooperate with cancellation for streamed turns.
+            # Never retry without the event: the first call may already have sent data.
+            return execute(system, prompt.strip(), cancel=cancel)
         except ConversationBridgeError:
             raise
         except Exception:
@@ -1224,9 +1406,140 @@ class LiveConversationBridge:
         return resolution.emotion
 
     def reset(self) -> None:
+        self._begin_playback_turn()
         self.chat_client.reset()
         self.emotion_override = None
         self._emit("idle", "neutral", speaking=False)
+
+    def _clear_playback_locked(self, playback_id: str) -> None:
+        if self._browser_voice is not None:
+            self._browser_voice.timer.cancel()
+            self._browser_voice = None
+        self.mouth_tracks.clear(playback_id)
+        if self._playback_relay is not None:
+            client, started_at = self._playback_relay
+            client.relay_mouth_track({"playback_id": playback_id, "started_at": started_at})
+            self._playback_relay = None
+
+    def _begin_playback_turn(self) -> str:
+        with self._playback_lock:
+            if self._playback_id is not None:
+                self._clear_playback_locked(self._playback_id)
+            self._playback_id = uuid4().hex
+            return self._playback_id
+
+    def _browser_voice_timer(self, playback_id: str, deadline: float) -> Timer:
+        def expire() -> None:
+            with self._playback_lock:
+                voice = self._browser_voice
+                if self._playback_id == playback_id and voice is not None and voice.deadline == deadline:
+                    self._finish_browser_voice_locked(playback_id, voice)
+
+        timer = Timer(max(0, deadline - perf_counter()), expire)
+        timer.daemon = True
+        return timer
+
+    def _stage_browser_voice(
+        self, playback_id: str, audio: bytes, envelope: MouthEnvelope,
+        emotion: str, fallback: bool, cancel: Event | None,
+    ) -> dict[str, object] | None:
+        with self._playback_lock:
+            if self._playback_id != playback_id or (cancel is not None and cancel.is_set()):
+                return None
+            deadline = perf_counter() + BROWSER_WAV_TTL
+            timer = self._browser_voice_timer(playback_id, deadline)
+            timer.start()
+            self._browser_voice = _BrowserVoice(audio, envelope, emotion, fallback, deadline, timer)
+            return {"playback_id": playback_id, **envelope.to_dict()}
+
+    def _finish_browser_voice_locked(self, playback_id: str, voice: _BrowserVoice) -> None:
+        self._clear_playback_locked(playback_id)
+        if voice.started:
+            self._emit("idle", voice.emotion, speaking=False, fallback_applied=voice.fallback_applied)
+
+    def _pending_browser_voice_locked(self, playback_id: str) -> _BrowserVoice | None:
+        if self._playback_id != playback_id or self._browser_voice is None:
+            return None
+        voice = self._browser_voice
+        if perf_counter() >= voice.deadline:
+            self._finish_browser_voice_locked(playback_id, voice)
+            return None
+        return voice
+
+    def take_browser_wav(self, playback_id: str) -> bytes | None:
+        with self._playback_lock:
+            voice = self._pending_browser_voice_locked(playback_id)
+            if voice is None:
+                return None
+            audio, voice.audio = voice.audio, None
+            return audio
+
+    def start_browser_voice(self, playback_id: str, elapsed_ms: float) -> bool:
+        with self._playback_lock:
+            voice = self._pending_browser_voice_locked(playback_id)
+            if voice is None or voice.audio is not None or voice.started or elapsed_ms >= voice.envelope.duration_ms:
+                return False
+            # Translate from the reported Web Audio offset to the host's monotonic clock.
+            now = perf_counter()
+            track = MouthTrack(playback_id, now - elapsed_ms / 1000, voice.envelope)
+            deadline = track.started_at + voice.envelope.duration_ms / 1000
+            timer = self._browser_voice_timer(playback_id, deadline)
+            timer.start()
+            voice.timer.cancel()
+            voice.started = True
+            voice.deadline, voice.timer = deadline, timer
+            self.mouth_tracks.publish(track)
+            self._emit("speaking", voice.emotion, speaking=True, fallback_applied=voice.fallback_applied)
+            return True
+
+    def cancel_browser_voice(self, playback_id: str | None = None) -> None:
+        with self._playback_lock:
+            if (self._browser_voice is not None and self._playback_id is not None
+                and playback_id in (None, self._playback_id)):
+                self._finish_browser_voice_locked(self._playback_id, self._browser_voice)
+
+    def _play_voice(
+        self, playback_id: str, audio: bytes, envelope: MouthEnvelope | None,
+        cancel: Event | None,
+    ) -> bool:
+        done = Event()
+        try:
+            with self._playback_lock:
+                if self._playback_id != playback_id or (cancel is not None and cancel.is_set()):
+                    return False
+                if envelope is not None:
+                    track = MouthTrack(playback_id, perf_counter(), envelope)
+                    self.mouth_tracks.publish(track, cancel)
+                    if self.face_enabled and isinstance(self.face_client, FaceExpressionClient):
+                        self._playback_relay = self.face_client, track.started_at
+                        self.face_client.relay_mouth_track(track.to_dict())
+                relayed = self._playback_relay is not None
+
+            if cancel is not None and relayed:
+                def watch_cancel() -> None:
+                    while not done.is_set():
+                        if cancel.wait(.025):
+                            with self._playback_lock:
+                                if self._playback_id == playback_id:
+                                    self._clear_playback_locked(playback_id)
+                            return
+
+                Thread(target=watch_cancel, daemon=True).start()
+            if cancel is not None and cancel.is_set():
+                return False
+            self.audio_player(audio)
+            return True
+        except Exception:
+            return False  # Preserve the sanitized voice_played=False result.
+        finally:
+            done.set()
+            with self._playback_lock:
+                if self._playback_id == playback_id:
+                    self._clear_playback_locked(playback_id)
+
+    def _emit_for_turn(self, playback_id: str, state: str, emotion: str, **kwargs: bool) -> bool:
+        with self._playback_lock:
+            return self._playback_id == playback_id and self._emit(state, emotion, **kwargs)
 
     def _emit(
         self,
@@ -1255,10 +1568,10 @@ class LiveConversationBridge:
     def _new_tts_engine(self, mode: str) -> TtsEngine:
         if self.tts_engine_factory is not None:
             return self.tts_engine_factory(mode)
-        config = _load_voice_config(self.voice_config)
         if mode == "piper":
             from .voice_pipeline import PiperTtsEngine
 
+            _load_voice_config(self.voice_config)
             configured = os.environ.get("AI_WORKSPACE_PIPER_MODEL", "").strip()
             model_path = (
                 Path(configured)
@@ -1271,34 +1584,21 @@ class LiveConversationBridge:
                 )
             return PiperTtsEngine(model_path)
         if mode == "v14":
-            from .voice_pipeline import Qwen3TtsEngine
-
-            config = _validate_v14_config(config)
-            qwen = config.qwen_tts
-            selected = qwen.selected
-            model = selected.model
+            path = self.v14_voice_config
             if self.offline_voice:
-                model_dir = self.voice_config.parent / model
-                if model_dir.drive.startswith("\\\\") or not model_dir.is_dir():
-                    raise ConversationBridgeError(
-                        "local_voice_model_required", "V14 requiere un directorio de modelo local."
-                    )
-                model = str(model_dir.resolve())
-            return Qwen3TtsEngine(
-                model,
-                device=qwen.device,
-                dtype=qwen.dtype,
-                attn_implementation=qwen.attn_implementation,
-                language=qwen.language,
-                instruct=selected.instruct,
-                profile=qwen.profile,
-                mode=selected.mode,
-                ref_audio_path=selected.ref_audio_path,
-                ref_audio_sha256=selected.ref_audio_sha256,
-                ref_text_path=selected.ref_text_path,
-                ref_text=selected.ref_text,
-                dsp=config.dsp,
-            )
+                try:
+                    path = checked_local_voice_path(path)
+                except (OSError, ValueError):
+                    raise ConversationBridgeError("invalid_voice_config", "Invalid V14 voice configuration") from None
+                config, issues = prepare_local_v14(
+                    _load_voice_config(path), path, self._voice_workspace_root,
+                )
+                if config is None:
+                    raise ConversationBridgeError(issues[0], "Invalid local V14 voice configuration")
+            else:
+                config = _validate_v14_config(_load_voice_config(path))
+                config = replace(config, tts_backend="qwen_tts")
+            return build_tts_engine(config, local_files_only=self.offline_voice)
         raise ConversationBridgeError(
             "invalid_voice_mode", "voice mode must be off, piper, or v14"
         )
@@ -1312,6 +1612,9 @@ class LiveConversationBridge:
                 engine = self._new_tts_engine(self.voice_mode)
                 self._tts_engines[self.voice_mode] = engine
             if self.voice_mode == "v14":
+                text = text.rstrip()
+                if text and not re.search(r"[.!?…。！？][\"'”’»)\]}_*]*$", text):
+                    text = text.rstrip(" ,;:") + "."
                 audio = engine.synthesize(text, emotion=emotion)
             else:
                 audio = engine.synthesize(text)
@@ -1320,6 +1623,10 @@ class LiveConversationBridge:
                     "invalid_audio", "voice engine returned invalid audio"
                 )
             return audio
+        except (ConversationBridgeError, QwenTtsError):
+            if self.voice_mode == "v14":
+                raise
+            return None
         except Exception:
             return None
 
@@ -1332,18 +1639,20 @@ class LiveConversationBridge:
         before_transcription: Callable[[], bool] | None = None,
         code_context: str = "",
         output_func: Callable[[str], None] = print,
+        browser_audio: bool = False,
     ) -> ConversationTurn | None:
         """Capture and transcribe one explicitly requested voice turn in RAM."""
+        playback_id = self._begin_playback_turn()
         try:
             config = _load_voice_config(self.voice_config)
             settings = _ptt_settings(
                 config, self._stt_model_override, self._stt_device_override
             )
         except ConversationBridgeError:
-            self._emit("error", "concerned", speaking=False)
+            self._emit_for_turn(playback_id, "error", "concerned", speaking=False)
             raise
 
-        listening_connected = self._emit("listening", "curious", speaking=False)
+        listening_connected = self._emit_for_turn(playback_id, "listening", "curious", speaking=False)
         try:
             audio = self.mic_recorder.record(
                 max_audio_bytes=config.max_audio_bytes,
@@ -1353,19 +1662,19 @@ class LiveConversationBridge:
             )
             has_audio = _has_mic_audio(audio, config)
         except KeyboardInterrupt:
-            self._emit("idle", "neutral", speaking=False)
+            self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
             raise
         except Exception:
-            self._emit("error", "concerned", speaking=False)
+            self._emit_for_turn(playback_id, "error", "concerned", speaking=False)
             raise ConversationBridgeError("mic_unavailable", MIC_UNAVAILABLE) from None
 
         if (cancel is not None and cancel.is_set()) or (
             before_transcription is not None and not before_transcription()
         ):
-            self._emit("idle", "neutral", speaking=False)
+            self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
             return None
         if not has_audio:
-            self._emit("idle", "neutral", speaking=False)
+            self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
             output_func("No se capturó audio.")
             return None
 
@@ -1384,40 +1693,82 @@ class LiveConversationBridge:
                 audio, language=config.language
             ).strip()
         except Exception:
-            self._emit("error", "concerned", speaking=False)
+            self._emit_for_turn(playback_id, "error", "concerned", speaking=False)
             raise ConversationBridgeError(
                 "stt_unavailable",
                 "No se pudo transcribir el audio. Revisa el modelo local y el extra [voice].",
             ) from None
         if not transcript:
-            self._emit("idle", "neutral", speaking=False)
+            self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
             output_func("No se detectó voz en la grabación.")
             return None
 
         output_func(f"Tú (mic)> {transcript}")
-        result = self.process_turn(transcript, code_context=code_context)
+        result = self.process_turn(transcript, code_context=code_context, cancel=cancel,
+                                   browser_audio=browser_audio,
+                                   _playback_id=playback_id)
         return replace(
             result, face_connected=listening_connected and result.face_connected
         )
 
-    def process_turn(self, prompt: str, *, code_context: str = "") -> ConversationTurn:
-        thinking_connected = self._emit("thinking", "thinking", speaking=False)
+    def process_turn(
+        self, prompt: str, *, code_context: str = "",
+        on_fragment: Callable[[str], None] | None = None,
+        on_activity: Callable[[str], None] | None = None,
+        on_reply: Callable[[str], None] | None = None,
+        cancel: Event | None = None,
+        browser_audio: bool = False,
+        _playback_id: str | None = None,
+    ) -> ConversationTurn:
+        playback_id = _playback_id or self._begin_playback_turn()
+
+        def check_cancel() -> None:
+            if cancel is not None and cancel.is_set():
+                raise ConversationBridgeError("chat_cancelled", "chat cancelled")
+
+        def activity(phase: str) -> None:
+            check_cancel()
+            if on_activity is not None:
+                on_activity(phase)
+        thinking_connected = self._emit_for_turn(playback_id, "thinking", "thinking", speaking=False)
         try:
+            activity("reading_context")
             provider = self.active_provider
             if provider != "local_llm":
-                raw_reply = self._remote_reply(provider, prompt, code_context)
+                activity("thinking")
+                raw_reply = self._remote_reply(provider, prompt, code_context, cancel=cancel)
             elif isinstance(self.chat_client, LocalChatClient):
                 session_context = self._session_prompt()
                 if code_context:
                     session_context += "\n\n" + code_context
-                raw_reply = self.chat_client.chat(prompt, session_context=session_context)
+                activity("thinking")
+                if on_fragment is not None and cancel is not None:
+                    raw_reply = self.chat_client.stream_chat(
+                        prompt, session_context=session_context, on_fragment=on_fragment, cancel=cancel,
+                    )
+                else:
+                    raw_reply = self.chat_client.chat(prompt, session_context=session_context)
             else:
-                raw_reply = self.chat_client.chat(
-                    f"{prompt}\n\n{code_context}" if code_context else prompt
-                )
+                activity("thinking")
+                stream = getattr(self.chat_client, "stream_chat", None)
+                if on_fragment is not None and cancel is not None and callable(stream):
+                    raw_reply = stream(
+                        f"{prompt}\n\n{code_context}" if code_context else prompt,
+                        on_fragment=on_fragment, cancel=cancel,
+                    )
+                else:
+                    raw_reply = self.chat_client.chat(
+                        f"{prompt}\n\n{code_context}" if code_context else prompt
+                    )
+            check_cancel()
             parsed = parse_assistant_reply(raw_reply)
+            if on_reply is not None:
+                on_reply(parsed.reply)
         except Exception as error:
-            self._emit("error", "concerned", speaking=False)
+            if cancel is not None and cancel.is_set():
+                self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
+                raise ConversationBridgeError("chat_cancelled", "chat cancelled") from None
+            self._emit_for_turn(playback_id, "error", "concerned", speaking=False)
             if isinstance(error, ConversationBridgeError):
                 raise
             raise ConversationBridgeError(
@@ -1428,27 +1779,35 @@ class LiveConversationBridge:
         fallback = parsed.fallback_applied and self.emotion_override is None
         speaking_connected = True
         voice_played = False
+        playback = None
+        voice_error = None
         try:
-            audio = self._synthesize_voice(parsed.reply, emotion)
-            if self.voice_mode == "off" or audio is not None:
-                speaking_connected = self._emit(
-                    "speaking",
-                    emotion,
-                    speaking=True,
-                    fallback_applied=fallback,
+            if self.voice_mode != "off":
+                activity("synthesizing_voice")
+            try:
+                audio = self._synthesize_voice(parsed.reply, emotion)
+            except (ConversationBridgeError, QwenTtsError) as error:
+                audio, voice_error = None, error.code
+            envelope = wav_envelope(audio) if audio is not None else None
+            check_cancel()
+            if self.voice_mode == "off" or (audio is not None and not browser_audio):
+                speaking_connected = self._emit_for_turn(
+                    playback_id, "speaking", emotion, speaking=True, fallback_applied=fallback,
                 )
             if audio is not None:
-                try:
-                    self.audio_player(audio)
-                    voice_played = True
-                except Exception:
-                    pass  # Preserve the sanitized voice_played=False result.
+                if browser_audio:
+                    if envelope is not None:
+                        playback = self._stage_browser_voice(playback_id, audio, envelope, emotion, fallback, cancel)
+                else:
+                    voice_played = self._play_voice(playback_id, audio, envelope, cancel)
+                check_cancel()
+        except Exception:
+            if playback is not None:
+                self.cancel_browser_voice(playback_id)
+            raise
         finally:
-            idle_connected = self._emit(
-                "idle",
-                emotion,
-                speaking=False,
-                fallback_applied=fallback,
+            idle_connected = self._emit_for_turn(
+                playback_id, "idle", emotion, speaking=False, fallback_applied=fallback,
             )
         return ConversationTurn(
             emotion=emotion,
@@ -1458,6 +1817,8 @@ class LiveConversationBridge:
                 thinking_connected and speaking_connected and idle_connected
             ),
             voice_played=voice_played,
+            playback=playback,
+            voice_error=voice_error,
         )
 
 
@@ -1552,7 +1913,8 @@ def build_live_bridge(
     profile_path: str | Path | None = None,
     notes_file: str | Path | None = None,
     offline_voice: bool = False,
-    provider_executors: Mapping[str, Callable[[str, str], str]] | None = None,
+    v14_voice_config: str | Path | None = None,
+    provider_executors: Mapping[str, Callable[..., str]] | None = None,
     workspace_policy: Callable[[str], WorkspaceSettings] | None = None,
 ) -> LiveConversationBridge:
     """Build a session without opening a socket until the first turn."""
@@ -1579,6 +1941,7 @@ def build_live_bridge(
         profile_path=profile_path,
         notes_file=notes_file,
         offline_voice=offline_voice,
+        v14_voice_config=v14_voice_config,
         provider_executors=provider_executors,
         workspace_policy=workspace_policy,
     )

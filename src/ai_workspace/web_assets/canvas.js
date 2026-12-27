@@ -1,5 +1,6 @@
 "use strict";
 const endpoint = "/api/expression";
+const lipSyncEndpoint = "/api/lip-sync";
 const catalogs = __CATALOGS__;
 const initial = __INITIAL__;
 const padCatalog = __PAD_CATALOG__;
@@ -35,11 +36,14 @@ const poses = {
   alert:     [[37,37],[72,72],[-7,-7],[.03,-.03],[7,7],[-4,-4],[0,0]]
 };
 const $ = id => document.getElementById(id);
-const canvas = document.querySelector("canvas");
-const ctx = canvas.getContext("2d");
+const canvas = document.querySelector("canvas:not(#layer-preview)");
+const dockMode = typeof location !== "undefined" && location.pathname === "/companion";
+const faceContext = canvas.getContext("2d");
+let ctx = faceContext;
 let style = __DEFAULT_STYLE__;
 let availablePacks = [];
 let packManifest, packGeneration = 0;
+let packGalleryKey = "", packCards = new Map();
 const mix = (a, b, t) => a + (b - a) * t;
 const ease = value => {
   const t = Math.max(0, Math.min(1, value));
@@ -54,9 +58,289 @@ const emotionWeight = name => currentEmotions[name] || 0;
 const pupilScale = () => 1 + .15 * currentPad[1] - .08 * currentPad[2];
 let emotionSince = -Infinity, shadesSince = -Infinity;
 const lowerShades = data => data.emotion === "wink" || data.operational_state === "completed";
-const frameInterval = 1000 / 60;
-let nextFrame = 0;
-let blinkAt = performance.now() + 2100;
+const layerPolicy = __LAYER_RENDER_POLICY__;
+const profile = () => Object.hasOwn(layerPolicy.profiles, style.performance_profile)
+  ? style.performance_profile : "desktop";
+const layerBudget = () => layerPolicy.profiles[profile()];
+const targetFrameRate = () => reducedMotion.matches ? layerPolicy.profiles.lite.fps : layerBudget().fps;
+const visualGlow = () => profile() === "desktop" ? style.glow : 0;
+const pointer = {x: 0, y: 0, targetX: 0, targetY: 0};
+let nextFrame = null, frameRate = 0, frameRequest = null, previousDraw = null;
+let fpsStart = null, fpsFrames = 0, fpsSmoothed = null;
+let lipTrack = null, lipRest = false, lipPolling = false;
+let audioLipTrack = null, retiredAudioId = null;
+let lipRequest = null, lipTimer = null;
+let lipPreviewId = null, lipPreviewActive = false;
+const mouthVisible = () => style.show_mouth || lipPreviewActive;
+
+function lipSamples(data, previous = null) {
+  if (!data || typeof data.playback_id !== "string" || !/^[a-f0-9]{32}$/.test(data.playback_id) ||
+      !Number.isInteger(data.duration_ms) || data.duration_ms <= 0 || data.duration_ms > 120000 ||
+      data.frame_ms !== 25) {
+    throw new Error("Invalid mouth track");
+  }
+  const amplitudes = data.amplitudes ?? previous?.amplitudes;
+  if (amplitudes !== previous?.amplitudes || !previous) {
+    if (!Array.isArray(amplitudes) || amplitudes.length !== Math.ceil(data.duration_ms / data.frame_ms) ||
+        amplitudes.some(value => !Number.isFinite(value) || value < 0 || value > 1)) {
+      throw new Error("Invalid mouth amplitudes");
+    }
+  } else if (previous.duration_ms !== data.duration_ms) {
+    throw new Error("Invalid mouth duration");
+  }
+  return amplitudes;
+}
+
+function acceptLipTrack(data, requestedAt, receivedAt, preview = false) {
+  if (data === null) {
+    lipTrack = null;
+    return;
+  }
+  if (!Number.isFinite(data?.elapsed_ms) || data.elapsed_ms < 0 || data.elapsed_ms > data.duration_ms) {
+    throw new Error("Invalid mouth offset");
+  }
+  const previous = lipTrack?.playback_id === data.playback_id ? lipTrack : null;
+  const amplitudes = lipSamples(data, previous);
+  const anchor = (requestedAt + receivedAt) / 2 - data.elapsed_ms;
+  lipTrack = {...data, amplitudes, anchor, cursor: previous?.cursor ?? 0};
+  if (preview) lipPreviewId = data.playback_id;
+  if (data.playback_id !== lipPreviewId) lipRest = true;
+}
+
+function startAudioLipSync(data, audioCtx, startTime, onRetired) {
+  const amplitudes = lipSamples(data);
+  audioLipTrack = {...data, amplitudes, audioCtx, startTime, onRetired, confirmed: false};
+  lipRest = true;
+}
+
+function confirmAudioLipSync(playbackId) {
+  if (audioLipTrack?.playback_id === playbackId) audioLipTrack.confirmed = true;
+}
+
+function stopAudioLipSync(playbackId) {
+  if (audioLipTrack?.playback_id !== playbackId) return;
+  audioLipTrack = null;
+  retiredAudioId = playbackId;
+  if (lipTrack?.playback_id === playbackId) lipTrack = null;
+  stopLipRequest();
+  pollLipSync();
+}
+
+function mouthOpening(now) {
+  if (audioLipTrack) {
+    const {audioCtx, startTime, duration_ms, frame_ms, amplitudes} = audioLipTrack;
+    const elapsed = (audioCtx.currentTime - startTime) * 1000;
+    return elapsed < 0 || elapsed >= duration_ms
+      ? 0 : amplitudes[Math.floor(elapsed / frame_ms)];
+  }
+  if (!lipTrack) return lipRest ? 0 : null;
+  lipTrack.cursor = Math.max(lipTrack.cursor, now - lipTrack.anchor);
+  if (lipTrack.cursor >= lipTrack.duration_ms) {
+    return lipTrack.playback_id === lipPreviewId && !lipRest ? null : 0;
+  }
+  return lipTrack.amplitudes[Math.floor(lipTrack.cursor / lipTrack.frame_ms)];
+}
+
+async function pollLipSync() {
+  if (!lipPolling || lipRequest || document.visibilityState === "hidden") return;
+  clearTimeout(lipTimer);
+  const request = new AbortController();
+  lipRequest = request;
+  const timeout = setTimeout(() => request.abort(), 500);
+  const query = lipTrack ? "?playback_id=" + lipTrack.playback_id : "";
+  const confirmedAudio = audioLipTrack?.confirmed ? audioLipTrack : null;
+  const requestedAt = performance.now();
+  try {
+    const response = await fetch(lipSyncEndpoint + query, {cache: "no-store", signal: request.signal});
+    if (!response.ok) throw new Error("Mouth track unavailable");
+    const {track} = await response.json();
+    if (lipRequest === request) {
+      acceptLipTrack(track?.playback_id === retiredAudioId ? null : track, requestedAt, performance.now());
+      if (confirmedAudio && audioLipTrack === confirmedAudio && track?.playback_id !== confirmedAudio.playback_id) {
+        confirmedAudio.onRetired();
+      }
+    }
+  } catch {
+    if (lipRequest === request) lipTrack = null;
+  } finally {
+    clearTimeout(timeout);
+    if (lipRequest === request) {
+      lipRequest = null;
+      lipTimer = setTimeout(pollLipSync, 100);
+    }
+  }
+}
+
+function startLipSync() {
+  lipPolling = true;
+  pollLipSync();
+}
+
+function stopLipRequest() {
+  clearTimeout(lipTimer);
+  lipRequest?.abort();
+  lipRequest = null;
+}
+
+function showLipPreview(active) {
+  if (lipPreviewActive === active) return;
+  lipPreviewActive = active;
+  reflectExpression();
+  $("lip-sync-demo-status").textContent = !active ? "Vista previa finalizada."
+    : "Vista previa de pulsos y silencios.";
+}
+
+function resetFpsMonitor() {
+  fpsStart = fpsSmoothed = null;
+  fpsFrames = 0;
+}
+
+function measureFps(now) {
+  if (!style.show_fps) return;
+  if (fpsStart === null || now - fpsStart > 2000) {
+    fpsStart = now;
+    fpsFrames = 0;
+    fpsSmoothed = null;
+    return;
+  }
+  fpsFrames++;
+  const elapsed = now - fpsStart;
+  if (elapsed < 500) return;
+  const actual = 1000 * fpsFrames / elapsed;
+  fpsSmoothed = fpsSmoothed === null ? actual : .65 * fpsSmoothed + .35 * actual;
+  const target = targetFrameRate();
+  $("fps-monitor").textContent = Math.round(fpsSmoothed) + "/" + target +
+    " FPS · " + profile() + " · caché: " + (packManifest?.tints?.size || 0) + "/24";
+  fpsStart = now;
+  fpsFrames = 0;
+}
+
+function frameDue(now) {
+  if (document.visibilityState === "hidden") return false;
+  const rate = targetFrameRate();
+  const interval = 1000 / rate;
+  if (frameRate !== rate || nextFrame === null) {
+    frameRate = rate;
+    nextFrame = now;
+  }
+  if (now + .01 < nextFrame) return false;
+  // Keep the cadence at high refresh rates without rendering catch-up frames.
+  nextFrame += interval * (1 + Math.max(0, Math.floor((now - nextFrame) / interval)));
+  return true;
+}
+
+function startFaceRender() {
+  if (frameRequest === null && document.visibilityState !== "hidden") {
+    frameRequest = requestAnimationFrame(render);
+  }
+}
+
+function resetPointer() {
+  pointer.targetX = pointer.targetY = 0;
+}
+
+function updatePointer(event) {
+  if (profile() !== "desktop" || reducedMotion.matches) return;
+  const bounds = (event.currentTarget || canvas).getBoundingClientRect();
+  if (!bounds.width || !bounds.height) return;
+  pointer.targetX = Math.max(-1, Math.min(1, 2 * (event.clientX - bounds.left) / bounds.width - 1));
+  pointer.targetY = Math.max(-1, Math.min(1, 2 * (event.clientY - bounds.top) / bounds.height - 1));
+}
+
+function advancePointer(dt) {
+  if (profile() !== "desktop" || reducedMotion.matches) {
+    pointer.x = pointer.y = 0;
+    resetPointer();
+  } else {
+    const follow = 1 - Math.exp(-dt / 95);
+    pointer.x = mix(pointer.x, pointer.targetX, follow);
+    pointer.y = mix(pointer.y, pointer.targetY, follow);
+  }
+}
+const behaviorProfiles = {
+  desktop: {breath: 1.4, reflection: 1, blinkWait: [2800, 5500], blinkTiming: [65, 115]},
+  embedded: {breath: .65, reflection: .7, blinkWait: [3600, 6500], blinkTiming: [75, 130]},
+  lite: {breath: 0, reflection: .45, blinkWait: [4800, 7600], blinkTiming: [90, 150]}
+};
+const stillBehavior = {x: 0, y: 0, bob: 0, blink: [0, 0], attention: 0};
+let breathStarted = null, nextBlink = null, nextGlance = null;
+
+function resetBehavior() {
+  breathStarted = nextBlink = nextGlance = null;
+}
+
+function autonomousBlink(now, settings, desktop, strength) {
+  if (strength <= .001) {
+    nextBlink = null;
+    return stillBehavior.blink;
+  }
+  const [close, reopen] = settings.blinkTiming;
+  const gap = 220;
+  const stagger = desktop ? 11 : 0;
+  if (!nextBlink || now >= nextBlink.at + close + reopen + stagger + nextBlink.repeat) {
+    nextBlink = {at: now + mix(...settings.blinkWait, Math.random()),
+      repeat: desktop && Math.random() < .14 ? gap : 0};
+  }
+  if (now < nextBlink.at) return stillBehavior.blink;
+  const age = now - nextBlink.at;
+  const pulse = elapsed => ease(elapsed / close) * (1 - ease((elapsed - close) / reopen));
+  const blinkFor = elapsed => strength * (pulse(elapsed) + (nextBlink.repeat ? pulse(elapsed - gap) : 0));
+  return [blinkFor(age), blinkFor(age - stagger)];
+}
+
+function idleGlance(now, idle) {
+  if (idle <= .001) {
+    nextGlance = null;
+    return stillBehavior;
+  }
+  if (!nextGlance || now >= nextGlance.at + 560) {
+    nextGlance = {
+      at: now + mix(2300, 5700, Math.random()),
+      x: (Math.random() < .5 ? -1 : 1) * mix(.13, .24, Math.random()),
+      y: mix(-.13, .08, Math.random())
+    };
+  }
+  if (now < nextGlance.at) return stillBehavior;
+  const age = now - nextGlance.at;
+  const blend = idle * ease(age / 110) * (1 - ease((age - 285) / 275));
+  return {x: nextGlance.x * blend, y: nextGlance.y * blend};
+}
+
+function avatarBehavior(now, state) {
+  const closed = Math.max(ease((emotionWeight("sleepy") - .15) / .5),
+    ease((emotionWeight("wink") - .1) / .5), ease((emotionWeight("happy") - .55) / .28));
+  const idle = state.idle || 0;
+  const attention = (state.listening || 0) * (1 - closed);
+  if (reducedMotion.matches) return {...stillBehavior, attention};
+
+  const name = profile();
+  const desktop = name === "desktop";
+  const settings = behaviorProfiles[name];
+  const awake = 1 - (state.suspended || 0) - (state.offline || 0);
+  const glance = desktop ? idleGlance(now, idle * (1 - closed)) : stillBehavior;
+  const reflection = settings.reflection * (1 - closed) *
+    (.34 * (state.thinking || 0) + .24 * (state.generating || 0) + .28 * (state.executing || 0));
+  const rest = idle + (state.completed || 0);
+  let bob = 0;
+  if (settings.breath && rest > 0) {
+    breathStarted ??= now;
+    const phase = (now - breathStarted) * Math.PI / 2000;
+    bob = settings.breath * rest * Math.sin(phase + (desktop ? .16 * Math.sin(.53 * phase) : 0));
+  }
+  return {
+    x: reflection + glance.x, y: -.75 * reflection + glance.y, bob, attention,
+    blink: autonomousBlink(now, settings, desktop, awake * (1 - closed))
+  };
+}
+
+// Shift the eye line while keeping both ends of its artboard inside the canvas.
+function shiftEyeLayers(context, bob) {
+  if (!bob) return;
+  const inset = Math.abs(bob);
+  context.translate(0, bob + inset);
+  context.scale(1, 1 - inset / 120);
+}
+
 let pending = 0, revision = 0, writes = Promise.resolve();
 
 function visual(data) {
@@ -70,7 +354,7 @@ function visual(data) {
     eyes,
     pad,
     emotions: emotionNames.map(name => name === emotion ? data.intensity : 0),
-    variants: emotionNames.map(name => Number(name === emotion)),
+    variants: emotionNames.map(name => name === emotion ? data.intensity : 0),
     weights: states.map(state => Number(state === data.operational_state)),
     rhythm: Number(data.speaking || data.operational_state === "speaking")
   };
@@ -93,7 +377,7 @@ function sample(now) {
 
 function apply(data) {
   const json = JSON.stringify(data, null, 2);
-  if (json === $("contract").textContent) return;
+  if (contract && json === JSON.stringify(contract, null, 2)) return;
   const now = performance.now();
   const next = visual(data);
   from = contract ? sample(now) : next;
@@ -103,8 +387,16 @@ function apply(data) {
   if (contract && data.emotion !== contract.emotion) emotionSince = now;
   if (contract && lowerShades(data) !== lowerShades(contract)) shadesSince = now;
   contract = data;
-  $("contract").textContent = json;
-  $("pad-vector").textContent = next.pad.map(value => value.toFixed(2)).join(" / ");
+  if (!data.speaking && data.operational_state !== "speaking") lipRest = false;
+  if (dockMode) { $("dock-state").textContent = data.operational_state; return; }
+  reflectExpression();
+}
+
+function reflectExpression() {
+  const data = lipPreviewActive
+    ? {...contract, operational_state: "speaking", speaking: true} : contract;
+  $("contract").textContent = JSON.stringify(data, null, 2);
+  $("pad-vector").textContent = target.pad.map(value => value.toFixed(2)).join(" / ");
   for (const [field, values] of Object.entries(catalogs)) {
     for (const value of values) {
       $(field + "-" + value).setAttribute("aria-pressed", String(data[field] === value));
@@ -117,7 +409,27 @@ function apply(data) {
   $("speaking").checked = data.speaking;
 }
 
+canvas.addEventListener("pointermove", updatePointer);
+canvas.addEventListener("pointerleave", resetPointer);
+document.addEventListener("visibilitychange", () => {
+  nextFrame = previousDraw = null;
+  resetFpsMonitor();
+  resetPointer();
+  if (document.visibilityState === "hidden") {
+    stopLipRequest();
+    lipTrack = null;
+    if (frameRequest !== null) cancelAnimationFrame(frameRequest);
+    frameRequest = null;
+  } else {
+    resetBehavior();
+    pollLipSync();
+    startFaceRender();
+  }
+});
 reducedMotion.addEventListener("change", () => {
+  resetBehavior();
+  resetPointer();
+  nextFrame = null;
   if (contract) {
     from = target;
     duration = 0;
@@ -168,6 +480,7 @@ function update(change) {
   });
 }
 
+if (!dockMode) {
 for (const [field, values] of Object.entries(catalogs)) {
   for (const value of values) {
     const button = document.createElement("button");
@@ -183,9 +496,35 @@ for (const field of ["intensity", "transition_ms"]) {
 }
 $("speaking").onchange = event => update({speaking: event.target.checked});
 $("fallback").onclick = () => update({emotion: "invalid-emotion"});
+const lipDemo = $("lip-sync-demo");
+if (lipDemo) lipDemo.onclick = async () => {
+  lipDemo.disabled = true;
+  const requestedAt = performance.now();
+  try {
+    const response = await fetch(lipSyncEndpoint + "/demo", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: "{}",
+    });
+    if (response.status === 409) {
+      if (!lipPreviewActive) $("lip-sync-demo-status").textContent = "Hay una reproducción activa.";
+      return;
+    }
+    if (!response.ok) throw new Error("Mouth demo unavailable");
+    const {track} = await response.json();
+    if (!track) throw new Error("Mouth demo unavailable");
+    stopLipRequest();
+    acceptLipTrack(track, requestedAt, performance.now(), true);
+    pollLipSync();
+  } catch {
+    $("lip-sync-demo-status").textContent = "No se pudo iniciar la vista previa.";
+  } finally {
+    lipDemo.disabled = false;
+  }
+};
 $("zoom").onclick = event => {
   event.currentTarget.setAttribute("aria-pressed", String(canvas.classList.toggle("zoom")));
 };
+
+}
 
 const styleEndpoint = "/api/style";
 const styleSliders = __STYLE_RANGES__;
@@ -194,9 +533,203 @@ const styleLabels = {
 };
 const styleFields = [
   "shape", "eyewear", "headwear", "left_color", "right_color", "alert_color",
-  "background_color", "accessory_color", "show_blush", "show_mouth", ...Object.keys(styleSliders)
+  "background_color", "accessory_color", "show_blush", "show_mouth", "performance_profile",
+  "pack_tint_enabled", "show_fps", ...Object.keys(styleSliders)
 ];
 let styleWrites = Promise.resolve();
+let confirmedLayers = {}, renderedLayers = {}, layerDraft = null;
+const pendingLayers = [];
+let layerView = null, editorPack = null, editorOrder = "", layerRows = new Map();
+let frameLayerLimits = new Map();
+const layerPreview = !dockMode && $("layer-preview");
+const layerPreviewContext = layerPreview?.getContext?.("2d");
+let previewOnscreen = true;
+layerPreview?.addEventListener?.("pointermove", updatePointer);
+layerPreview?.addEventListener?.("pointerleave", resetPointer);
+if (layerPreviewContext && typeof IntersectionObserver !== "undefined") {
+  new IntersectionObserver(([entry]) => { previewOnscreen = entry.isIntersecting; }).observe(layerPreview);
+}
+
+function layerPreviewActive() {
+  return layerPreviewContext && previewOnscreen && packManifest?.render_mode === "layered";
+}
+
+function activePackId() {
+  return style.render_mode === "pack" ? style.pack_id : null;
+}
+
+function previewLayers() {
+  const id = activePackId();
+  let values = {...confirmedLayers};
+  for (const change of [...pendingLayers, layerDraft]) {
+    if (!change || change.pack_id !== id) continue;
+    if (change.reset_layers) values = {};
+    for (const [key, fields] of Object.entries(change.layer_edits || {})) {
+      if (fields === null) delete values[key];
+      else values[key] = {...(Object.hasOwn(values, key) ? values[key] : {}), ...fields};
+    }
+  }
+  renderedLayers = values;
+}
+
+function effectiveLayers() {
+  if (layerView?.pack === packManifest && layerView.overrides === renderedLayers) return layerView;
+  const slots = packManifest.layer_contract.layers;
+  const edited = slots.map(layer => {
+    if (!Object.hasOwn(renderedLayers, layer.layer_id)) return layer;
+    const fields = renderedLayers[layer.layer_id];
+    return {...layer, base: {...layer.base, ...fields}, auto_pivot: layer.auto_pivot && !Object.hasOwn(fields, "pivot")};
+  });
+  edited.sort((a, b) => a.base.z_index - b.base.z_index
+    || layerPolicy.order.indexOf(a.role) - layerPolicy.order.indexOf(b.role));
+  layerView = {pack: packManifest, overrides: renderedLayers, slots: edited,
+    byRole: new Map(edited.map(layer => [layer.role, layer]))};
+  return layerView;
+}
+
+function editLayer(layer, fields, preview = false) {
+  if (editorPack !== packManifest || !activePackId()) return;
+  const change = {pack_id: activePackId(), layer_edits: {[layer.layer_id]: fields}};
+  if (preview) {
+    layerDraft = change;
+    previewLayers();
+  } else {
+    updateStyle(change);
+  }
+}
+
+function moveLayer(layer, direction) {
+  const slots = [...effectiveLayers().slots].reverse();
+  const index = slots.findIndex(slot => slot.layer_id === layer.layer_id);
+  const neighbor = index + direction;
+  if (index < 0 || neighbor < 0 || neighbor >= slots.length) return;
+  let indices = slots.map(slot => slot.base.z_index);
+  if (new Set(indices).size !== indices.length) {
+    const top = Math.min(layerPolicy.z_range[1], Math.max(indices[0], layerPolicy.z_range[0] + slots.length - 1));
+    indices = indices.map((_, i) => top - i);
+  }
+  [slots[index], slots[neighbor]] = [slots[neighbor], slots[index]];
+  const edits = Object.fromEntries(slots.flatMap((slot, i) => slot.base.z_index === indices[i]
+    ? [] : [[slot.layer_id, {z_index: indices[i]}]]));
+  updateStyle({pack_id: activePackId(), layer_edits: edits});
+}
+
+function layerButton(label, action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.textContent = label;
+  button.onclick = action;
+  return button;
+}
+
+function createLayerRow(layer) {
+  const item = document.createElement("li");
+  const fields = document.createElement("fieldset");
+  const legend = document.createElement("legend");
+  legend.textContent = layer.layer_id === layer.role ? layer.layer_id : `${layer.layer_id} · ${layer.role}`;
+  const current = () => effectiveLayers().byRole.get(layer.role).base;
+  const visibility = document.createElement("label");
+  const visible = document.createElement("input");
+  visible.type = "checkbox";
+  visible.onchange = () => editLayer(layer, {visible: visible.checked});
+  visibility.append(visible, " Visible");
+  const controls = document.createElement("div");
+  controls.className = "layer-actions";
+  const up = layerButton("Subir", () => moveLayer(layer, -1));
+  const down = layerButton("Bajar", () => moveLayer(layer, 1));
+  const reset = layerButton("Restaurar capa", () => editLayer(layer, null));
+  const order = document.createElement("span");
+  controls.append(up, down, reset, order);
+  const status = document.createElement("p");
+  status.className = "layer-status";
+  fields.append(legend, visibility, controls, status);
+  const geometry = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = "Geometría";
+  geometry.append(summary);
+  fields.append(geometry);
+  const sliders = [];
+  for (const [key, axis, name] of [["anchor", 0, "Anclaje X"], ["anchor", 1, "Anclaje Y"],
+    ["pivot", 0, "Pivote X"], ["pivot", 1, "Pivote Y"], ["scale", null, "Escala base"]]) {
+    const label = document.createElement("label");
+    label.className = "slider";
+    const input = document.createElement("input");
+    const value = document.createElement("span");
+    value.setAttribute("aria-hidden", "true");
+    const [min, max] = axis === null ? layerPolicy.scale_range : [0, 1];
+    Object.assign(input, {type: "range", min, max, step: .01});
+    const edited = () => ({[key]: axis === null ? Number(input.value)
+      : current()[key].map((coordinate, i) => i === axis ? Number(input.value) : coordinate)});
+    input.oninput = () => {
+      value.textContent = input.value;
+      editLayer(layer, edited(), true);
+    };
+    input.onchange = () => editLayer(layer, edited());
+    label.append(name, value, input);
+    geometry.append(label);
+    sliders.push({input, value, read: base => axis === null ? base[key] : base[key][axis]});
+  }
+  item.append(fields);
+  return {item, visible, up, down, reset, order, status, sliders};
+}
+
+function updateLayerStatus(slots) {
+  const budget = layerBudget();
+  for (const {layer_id, role, base} of slots) {
+    const row = layerRows.get(layer_id);
+    if (!row) continue;
+    const flags = frameLayerLimits.get(role);
+    let message = "";
+    if (base.visible) {
+      if (budget.omitted.includes(role) || flags?.has("omitted")) message = "Omitida por el presupuesto";
+      else if (flags?.has("baked")) message = "Sustituida en la composición precompuesta";
+      else if (budget.frozen.includes(role) || flags?.has("frozen")) message = "Animación congelada por el presupuesto";
+    }
+    row.status.hidden = !message;
+    if (row.status.textContent !== message) row.status.textContent = message;
+  }
+}
+
+function renderLayerEditor() {
+  if (dockMode) return;
+  const editor = $("layer-editor");
+  editor.hidden = packManifest?.render_mode !== "layered";
+  if (editorPack !== packManifest || editor.hidden) {
+    editorPack = packManifest;
+    editorOrder = "";
+    layerRows = new Map();
+    frameLayerLimits = new Map();
+    $("layer-list").replaceChildren();
+  }
+  if (editor.hidden) return;
+  const budget = layerBudget();
+  $("layer-budget").textContent = `${profile()} · hasta ${budget.max_active} capas activas / ${budget.max_animated} animadas por composición`;
+  const slots = [...effectiveLayers().slots].reverse();
+  const order = slots.map(layer => layer.layer_id).join(" ");
+  if (order !== editorOrder) {
+    const focus = document.activeElement;
+    for (const layer of slots) {
+      if (!layerRows.has(layer.layer_id)) layerRows.set(layer.layer_id, createLayerRow(layer));
+    }
+    $("layer-list").replaceChildren(...slots.map(layer => layerRows.get(layer.layer_id).item));
+    if (focus && $("layer-list").contains(focus)) focus.focus();
+    editorOrder = order;
+  }
+  slots.forEach(({layer_id, base}, index) => {
+    const row = layerRows.get(layer_id);
+    row.visible.checked = base.visible;
+    row.up.disabled = index === 0;
+    row.down.disabled = index === slots.length - 1;
+    row.reset.disabled = !Object.hasOwn(renderedLayers, layer_id);
+    row.order.textContent = `z ${base.z_index}`;
+    for (const {input, value, read} of row.sliders) {
+      input.value = read(base);
+      value.textContent = input.value;
+    }
+  });
+  $("reset-layers").disabled = !Object.keys(renderedLayers).length;
+  updateLayerStatus(slots);
+}
 
 function option(value, name = value) {
   const entry = document.createElement("option");
@@ -205,7 +738,7 @@ function option(value, name = value) {
   return entry;
 }
 
-for (const [field, [min, max]] of Object.entries(styleSliders)) {
+if (!dockMode) for (const [field, [min, max]] of Object.entries(styleSliders)) {
   const label = document.createElement("label");
   label.className = "slider";
   label.append(styleLabels[field]);
@@ -214,15 +747,105 @@ for (const [field, [min, max]] of Object.entries(styleSliders)) {
   const input = document.createElement("input");
   Object.assign(input, {id: field, type: "range", min, max, step: .01});
   output.setAttribute("for", field);
-  input.oninput = () => { output.value = input.value; };
+  input.oninput = () => {
+    output.value = input.value;
+    style = {...style, [field]: Number(input.value)};
+  };
   label.append(output, input);
   $("style-sliders").append(label);
 }
 
+// Use only URLs in the server's validated manifest and the matching pack namespace.
+function renderGallery(packs) {
+  const key = JSON.stringify(packs);
+  if (key !== packGalleryKey) {
+    packGalleryKey = key;
+    packCards = new Map();
+    $("pack-gallery").replaceChildren(...packs.map(pack => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "pack-card";
+      const preview = document.createElement("span");
+      preview.className = "pack-preview";
+      const layers = pack.layers || {};
+      const urls = pack.render_mode === "layered"
+        ? ["base", "sclera", "iris", "iris_left", "iris_right", "eyelids",
+          "eyelid_upper", "eyelid_lower", "brows", "highlights"].map(name => layers[name])
+        : [pack.sprites?.neutral];
+      const prefix = "/api/packs/" + encodeURIComponent(pack.pack_id) + "/sprites/";
+      for (const url of urls) {
+        if (!safePackUrl(url, prefix)) continue;
+        const image = document.createElement("img");
+        image.alt = "";
+        image.loading = "lazy";
+        image.onerror = () => { image.hidden = true; };
+        image.src = url;
+        preview.append(image);
+      }
+      const title = document.createElement("span");
+      title.textContent = pack.name;
+      const version = document.createElement("small");
+      version.textContent = pack.render_mode === "layered" ? "v2 capas" : "v1 sprite";
+      button.append(preview, title, version);
+      button.onclick = () => updateStyle({render_mode: "pack", pack_id: pack.pack_id});
+      packCards.set(pack.pack_id, button);
+      return button;
+    }));
+  }
+  for (const [id, button] of packCards) {
+    button.setAttribute("aria-pressed", String(style.render_mode === "pack" && style.pack_id === id));
+  }
+}
+
+function packNotice(message = "") {
+  if (dockMode) return;
+  const element = $("pack-render-status");
+  if (element.textContent !== message) element.textContent = message;
+  element.hidden = !message;
+}
+
+function showPackDiagnostics(diagnostics) {
+  const element = $("packs-diagnostics");
+  const messages = [];
+  if (diagnostics?.directory_status === "packs_directory_missing") messages.push("Carpeta de packs no encontrada.");
+  if (diagnostics?.directory_status === "packs_directory_unreadable") messages.push("Carpeta de packs no accesible.");
+  if (diagnostics?.invalid_count) messages.push(
+    diagnostics.invalid_count + " pack(s) inválido(s). " + diagnostics.valid_count + " válido(s)."
+    + " (" + (diagnostics.codes || []).join(", ") + ")");
+  element.textContent = messages.join(" ");
+  element.hidden = !messages.length;
+}
+
 function applyStyle(data, refreshPack) {
   const previousId = style.render_mode === "pack" ? style.pack_id : null;
+  const previousProfile = profile();
+  const previousMonitor = style.show_fps;
   style = data.style;
+  confirmedLayers = data.layer_overrides || {};
+  if (layerDraft?.pack_id !== activePackId()) layerDraft = null;
+  previewLayers();
+  if (previousMonitor !== style.show_fps || previousProfile !== profile()) {
+    resetFpsMonitor();
+    $("fps-monitor").hidden = !style.show_fps;
+    $("fps-monitor").textContent = style.show_fps ? "Midiendo FPS…" : "";
+  }
+  if (previousProfile !== profile()) {
+    frameLayerLimits = new Map();
+    nextFrame = previousDraw = null;
+    resetBehavior();
+    resetPointer();
+    pointer.x = pointer.y = 0;
+  }
+  if (!dockMode) {
+  const descriptions = {
+    desktop: "Hasta 60 FPS · capas completas y seguimiento del puntero.",
+    embedded: "Hasta 30 FPS · simulación visual 5 V / ESP32-S3, no certificación de hardware real.",
+    lite: "Hasta 15 FPS · fondo negro, alto contraste y efectos reducidos."
+  };
+  $("profile-note").textContent = descriptions[profile()];
   availablePacks = data.packs;
+  renderGallery(availablePacks);
+  showPackDiagnostics(data.packs_diagnostics);
   $("presets").replaceChildren(...data.presets.map(preset => {
     const button = document.createElement("button");
     button.textContent = preset;
@@ -234,7 +857,9 @@ function applyStyle(data, refreshPack) {
   $("eyewear").replaceChildren(...data.eyewear_styles.map(value => option(value)));
   $("headwear").replaceChildren(...data.headwear_styles.map(value => option(value)));
   $("pack_id").replaceChildren(
-    option("", "Seleccionar pack"), ...availablePacks.map(pack => option(pack.pack_id, pack.name))
+    option("", "Seleccionar pack"), ...availablePacks.map(pack => option(
+      pack.pack_id, pack.name + (pack.render_mode === "layered" ? " · v2 capas" : " · v1 sprite")
+    ))
   );
   $("pack_id").options[0].disabled = true;
   $("pack_id").disabled = availablePacks.length === 0;
@@ -253,38 +878,141 @@ function applyStyle(data, refreshPack) {
     else input.value = style[field];
     if (field in styleSliders) $(field + "-value").value = input.value;
   }
+  renderNamedProfiles(data.named_profiles || []);
+  }
   const id = style.render_mode === "pack" ? style.pack_id : null;
   if (id !== previousId || refreshPack) {
     packManifest = null;
+    packNotice();
     const generation = ++packGeneration;
-    if (id) loadPack(id, generation);
+    if (id) {
+      packNotice("Cargando pack; vista procedural temporal.");
+      loadPack(id, generation);
+    }
   }
+  renderLayerEditor();
 }
 
+// History contains confirmed styles only: slider previews never become entries.
+class StyleHistory {
+  constructor(limit = 30) { this.limit = limit; this.entries = []; this.index = -1; }
+  record(value) {
+    const snapshot = {...value};
+    if (this.index >= 0 && JSON.stringify(this.entries[this.index]) === JSON.stringify(snapshot)) return;
+    this.entries.splice(this.index + 1);
+    this.entries.push(snapshot);
+    if (this.entries.length > this.limit) this.entries.shift();
+    this.index = this.entries.length - 1;
+  }
+  peek(direction) { return this.entries[this.index + direction]; }
+  accept(direction) { if (this.peek(direction)) this.index += direction; }
+}
+const styleHistory = new StyleHistory();
+let committedStyle = null;
+let namedProfileKey = null;
+function historyButtons() {
+  $("style-undo").disabled = !styleHistory.peek(-1);
+  $("style-redo").disabled = !styleHistory.peek(1);
+}
+function acceptStyle(data, refreshPack = false, record = true) {
+  applyStyle(data, refreshPack);
+  committedStyle = styleSnapshot(data);
+  if (record) styleHistory.record(committedStyle);
+  historyButtons();
+}
+function styleSnapshot(data) {
+  return {...data.style, layer_overrides: data.layer_overrides || {}};
+}
+async function styleRequest(path, value) {
+  const response = await fetch(styleEndpoint + path, {cache: "no-store", ...(value === undefined ? {} : {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(value)
+  })});
+  if (!response.ok) throw new Error("Style request failed");
+  return response.json();
+}
 function updateStyle(change) {
+  const layerChange = change?.layer_edits || change?.reset_layers;
+  if (layerChange) {
+    layerDraft = null;
+    pendingLayers.push(change);
+    previewLayers();
+    renderLayerEditor();
+  }
   styleWrites = styleWrites.then(async () => {
     $("style-status").textContent = "";
     try {
-      const options = change ? {
-        method: "POST",
-        headers: {"Content-Type": "application/json"},
-        body: JSON.stringify(change)
-      } : {};
-      const response = await fetch(styleEndpoint, {cache: "no-store", ...options});
-      if (!response.ok) throw new Error("Style request failed");
-      const data = await response.json();
-      applyStyle(data, !change);
+      let data;
+      try {
+        data = await styleRequest("", change);
+      } finally {
+        if (layerChange) pendingLayers.shift();
+      }
+      acceptStyle(data, !change);
       if (change?.render_mode === "pack" && style.render_mode === "eyes") {
         $("style-status").textContent = "Pack no disponible. Se muestran los ojos.";
       }
     } catch {
+      if (committedStyle) {
+        const {layer_overrides, ...confirmedStyle} = committedStyle;
+        style = confirmedStyle;
+        confirmedLayers = layer_overrides;
+      }
+      previewLayers();
+      renderLayerEditor();
       $("style-status").textContent = "No se pudo actualizar el estilo.";
     }
   });
 }
-
+function moveStyleHistory(direction) {
+  styleWrites = styleWrites.then(async () => {
+    const next = styleHistory.peek(direction);
+    if (!next) return;
+    try {
+      const data = await styleRequest("", next);
+      acceptStyle(data, false, false);
+      styleHistory.accept(direction);
+      // A pack may have disappeared since the snapshot was recorded.
+      if (JSON.stringify(committedStyle) !== JSON.stringify(next)) {
+        styleHistory.entries[styleHistory.index] = committedStyle;
+      }
+      historyButtons();
+      $("style-status").textContent = "";
+    } catch {
+      $("style-status").textContent = "No se pudo restaurar el estilo.";
+    }
+  });
+}
+function renderNamedProfiles(names) {
+  const select = $("named-profiles");
+  const key = style.render_mode === "pack" ? style.pack_id : "__procedural__";
+  const previous = key === namedProfileKey ? select.value : "";
+  if (namedProfileKey !== key) $("named-name").value = "";
+  namedProfileKey = key;
+  select.replaceChildren(option("", "Seleccionar perfil"), ...names.map(name => option(name)));
+  select.value = names.includes(previous) ? previous : "";
+  select.disabled = !names.length;
+  $("named-apply").disabled = $("named-delete").disabled = !select.value;
+}
+if (!dockMode) {
+$("style-undo").onclick = () => moveStyleHistory(-1);
+$("style-redo").onclick = () => moveStyleHistory(1);
+document.addEventListener("keydown", event => {
+  if (!event.ctrlKey || event.altKey || event.metaKey || event.defaultPrevented) return;
+  const target = event.target;
+  if (target?.isContentEditable || target?.tagName === "TEXTAREA" ||
+      (target?.tagName === "INPUT" && !["range", "color", "checkbox", "radio", "button"].includes(target.type))) return;
+  const key = event.key.toLowerCase();
+  const direction = key === "y" || (key === "z" && event.shiftKey) ? 1 : key === "z" ? -1 : 0;
+  const section = $("style-title").closest("section");
+  if (!direction || section.closest("[hidden]") || !styleHistory.peek(direction)) return;
+  event.preventDefault();
+  moveStyleHistory(direction);
+});
 for (const field of styleFields) {
   $(field).disabled = true;
+  if (field.endsWith("_color")) {
+    $(field).oninput = ({target: input}) => { style = {...style, [field]: input.value}; };
+  }
   $(field).onchange = ({target: input}) => {
     let value = input.value;
     if (input.type === "checkbox") value = input.checked;
@@ -298,50 +1026,631 @@ $("render_mode").onchange = event => updateStyle(event.target.value === "pack" ?
   render_mode: "pack", pack_id: $("pack_id").value || availablePacks[0].pack_id
 } : {render_mode: "eyes"});
 $("refresh-style").onclick = () => updateStyle();
+$("reset-pack-style").onclick = () => updateStyle({reset_pack_style: true});
+$("reset-layers").onclick = () => updateStyle({pack_id: activePackId(), reset_layers: true});
+const profileLimit = 128 * 1024;
+function profileAction(action) {
+  styleWrites = styleWrites.then(async () => {
+    const status = $("avatar-profile-status");
+    status.textContent = "";
+    try {
+      await action(status);
+    } catch {
+      status.textContent = "No se pudo procesar el perfil. Comprueba el archivo y los permisos.";
+    }
+  });
+}
+$("export-profile").onclick = () => profileAction(async status => {
+  const response = await fetch(styleEndpoint + "/profile/export", {cache: "no-store"});
+  if (!response.ok) throw new Error("Profile export failed");
+  const blob = await response.blob();
+  if (blob.size > profileLimit) throw new Error("Profile size");
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = "avatar-studio-profile.json";
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  status.textContent = "Perfil exportado.";
+});
+$("named-profiles").onchange = () => {
+  const name = $("named-profiles").value;
+  $("named-apply").disabled = $("named-delete").disabled = !name;
+  if (name) $("named-name").value = name;
+};
+for (const action of ["save", "apply", "delete"]) {
+  $("named-" + action).onclick = () => {
+    const name = action === "save" ? $("named-name").value : $("named-profiles").value;
+    const pack_id = style.render_mode === "pack" ? style.pack_id : "__procedural__";
+    profileAction(async status => {
+      const data = await styleRequest("/profile/" + action, {name, pack_id});
+      acceptStyle(data, false, action === "apply");
+      if (action === "save") {
+        $("named-profiles").value = name;
+        $("named-profiles").onchange();
+      }
+      status.textContent = {save: "Perfil guardado.", apply: "Perfil aplicado.", delete: "Perfil eliminado."}[action];
+    });
+  };
+}
+let pendingImport = null, previewGeneration = 0;
+function clearImportPreview() {
+  pendingImport = null;
+  $("import-preview").hidden = true;
+}
+$("import-profile").onclick = () => $("profile-file").click();
+$("profile-file").onchange = event => {
+  const file = event.target.files[0];
+  event.target.value = "";
+  if (!file) return;
+  const generation = ++previewGeneration;
+  clearImportPreview();
+  profileAction(async status => {
+    if (!file.size || file.size > profileLimit) throw new Error("Profile size");
+    const response = await fetch(styleEndpoint + "/profile/preview", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: file
+    });
+    if (!response.ok) throw new Error("Profile preview failed");
+    const data = await response.json();
+    if (generation !== previewGeneration) return;
+    pendingImport = file;
+    $("import-summary").textContent = "Modo: " + data.render_mode +
+      (data.pack_id ? " · Pack: " + data.pack_id : "") + " · " +
+      data.pack_overrides + " ajustes de pack · " + data.named_profiles + " perfiles guardados · " +
+      data.layer_overrides + " capas ajustadas en packs · " + data.named_layer_overrides + " en perfiles guardados.";
+    $("import-present").textContent = "Packs disponibles: " + (data.present_packs.join(", ") || "ninguno");
+    $("import-warnings").textContent = data.warnings.length
+      ? "Packs no instalados: " + data.warnings.join(", ") : "";
+    $("import-preview").hidden = false;
+    status.textContent = "Vista previa lista. La configuración no ha cambiado.";
+  });
+};
+$("cancel-import").onclick = () => {
+  previewGeneration++;
+  clearImportPreview();
+  $("avatar-profile-status").textContent = "Importación cancelada.";
+};
+$("confirm-import").onclick = () => {
+  const file = pendingImport;
+  if (!file) return;
+  clearImportPreview();
+  profileAction(async status => {
+    const response = await fetch(styleEndpoint + "/profile/import", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: file
+    });
+    if (!response.ok) throw new Error("Profile import failed");
+    const data = await response.json();
+    acceptStyle(data, true);
+    status.textContent = data.warnings?.length
+      ? "Perfil importado. Packs no instalados: " + data.warnings.join(", ")
+      : "Perfil importado.";
+  });
+};
+$("open-companion").onclick = () => window.open("/companion", "_blank",
+  "popup,width=360,height=390,noopener,noreferrer");
+historyButtons();
 updateStyle();
+}
 
 async function loadPack(id, generation) {
   try {
     const response = await fetch("/api/packs/" + encodeURIComponent(id), {cache: "no-store"});
     if (!response.ok) throw new Error("Pack unavailable");
     const manifest = await response.json();
-    if (generation === packGeneration) packManifest = {...manifest, images: new Map()};
+    if (generation !== packGeneration) return;
+    if (manifest.layer_contract?.version !== layerPolicy.version) throw new Error("Unsupported layer contract");
+    packManifest = {...manifest, prefix: "/api/packs/" + encodeURIComponent(id) + "/sprites/",
+      layerByRole: new Map(manifest.layer_contract.layers.map(layer => [layer.role, layer])),
+      images: new Map(), readySince: new Map(), tints: new Map()};
+    // Preload the base and every declared override once per active pack.
+    for (const map of [manifest.sprites, manifest.speaking_sprites, manifest.layers,
+      ...Object.values(manifest.emotion_overrides || {})]) {
+      for (const url of Object.values(map || {})) loadedSprite(url);
+    }
+    renderLayerEditor();
   } catch {
     if (generation === packGeneration) {
-      $("style-status").textContent = "Pack no disponible. Se muestran los ojos.";
+      packNotice("Pack no disponible. Se muestran ojos procedurales.");
     }
   }
 }
 
+function safePackUrl(url, prefix = packManifest?.prefix) {
+  if (!prefix || typeof url !== "string" || !url.startsWith(prefix)) return false;
+  const path = url.slice(prefix.length);
+  try {
+    const segments = path.split("/").map(decodeURIComponent);
+    return segments.every(segment => segment && segment !== "." && segment !== ".."
+      && !/[\\/:<>|?*\x00-\x1f]/.test(segment))
+      && !/[?#]/.test(path) && /\.(png|svg)$/i.test(segments.at(-1));
+  } catch { return false; }
+}
+
 function loadedSprite(url) {
-  if (!url) return null;
+  if (!url || !safePackUrl(url)) return null;
   const images = packManifest.images;
   if (!images.has(url)) {
     const image = new Image();
-    image.src = url;
     images.set(url, image);
+    image.src = url;
   }
   const image = images.get(url);
   return image.complete && image.naturalWidth && image.naturalHeight ? image : null;
 }
 
-function drawPack(t) {
-  if (!packManifest) return false;
+function drawFlatPack(t, opening = null) {
+  const layer = packManifest.layerByRole.get("sprite");
+  if (!layer) return false;
+  if (!layer.base.visible) return true;
   const {sprites, speaking_sprites: speakingSprites} = packManifest;
   const emotion = contract.emotion;
   const resting = loadedSprite(sprites[emotion]) || loadedSprite(sprites.neutral);
-  const mouth = contract.speaking
-    ? loadedSprite(speakingSprites[emotion])
+  const mouth = (opening === null ? contract.speaking : opening >= .08)
+    ? loadedSprite(speakingSprites[emotion]) ||
+      (opening !== null ? loadedSprite(speakingSprites.neutral) : null)
     : null;
-  const image = mouth && (!resting || (!reducedMotion.matches && Math.sin(t * 23) > 0))
-    ? mouth : resting;
+  const image = mouth && (opening !== null || !resting || reducedMotion.matches || profile() === "lite"
+    || Math.sin(t * 23) > 0) ? mouth : resting;
   if (!image) return false;
   const scale = Math.min(224 / image.naturalWidth, 224 / image.naturalHeight);
   const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
-  const bounce = !reducedMotion.matches && contract.speaking && !mouth
-    ? Math.abs(Math.sin(t * 14)) * 4 : 0;
-  ctx.drawImage(image, (240 - w) / 2, (240 - h) / 2 - bounce, w, h);
+  const bounce = opening === null && !reducedMotion.matches && contract.speaking && !mouth
+    && profile() !== "lite" ? Math.abs(Math.sin(t * 14)) * 4 : 0;
+  transformLayer(ctx, layer, () => ctx.drawImage(image, (240 - w) / 2, (240 - h) / 2, w, h),
+    {dy: -bounce});
   return true;
+}
+
+// All v2 artwork is registered to the same transparent 240 × 240 artboard.
+// Offscreen surfaces are created lazily and reused, never allocated per frame.
+let variantSurface, blendSurface, irisSurface, mouthSurface;
+const mouthBounds = new WeakMap();
+function surface() {
+  const element = document.createElement("canvas");
+  element.width = element.height = 240;
+  return element.getContext("2d");
+}
+
+function layerImage(context, image) {
+  if (image) context.drawImage(image, 0, 0, 240, 240);
+}
+
+// Bounded LRU, scoped to the active pack. Preserve alpha and Rec.709 luminance.
+function tintedLayer(image, color) {
+  if (!image || !style.pack_tint_enabled) return image;
+  const cache = packManifest.tints ||= new Map();
+  const key = image.src + ":" + color;
+  if (cache.has(key)) {
+    const hit = cache.get(key);
+    cache.delete(key); cache.set(key, hit);
+    return hit;
+  }
+  const output = surface();
+  try {
+    layerImage(output, image);
+    const pixels = output.getImageData(0, 0, 240, 240);
+    const data = pixels.data;
+    const rgb = [1, 3, 5].map(i => parseInt(color.slice(i, i + 2), 16));
+    const luminance = (r, g, b) => .2126 * r + .7152 * g + .0722 * b;
+    const target = luminance(...rgb);
+    for (let i = 0; i < data.length; i += 4) {
+      if (!data[i + 3]) continue;
+      const light = luminance(data[i], data[i + 1], data[i + 2]);
+      for (let channel = 0; channel < 3; channel++) {
+        data[i + channel] = light <= target && target > 0
+          ? rgb[channel] * light / target
+          : target < 255 ? mix(rgb[channel], 255, (light - target) / (255 - target)) : light;
+      }
+    }
+    output.putImageData(pixels, 0, 0);
+  } catch {
+    // Cache failures as well; never retry pixel reads on every frame.
+    cache.set(key, image);
+    if (cache.size > 24) cache.delete(cache.keys().next().value);
+    return image;
+  }
+  cache.set(key, output.canvas);
+  if (cache.size > 24) cache.delete(cache.keys().next().value);
+  return output.canvas;
+}
+
+const packSpacing = () => Math.max(-10, Math.min(10, (style.eye_spacing - 1) * 25));
+
+function layerMotion(behavior, inactive, state = {[contract.operational_state]: 1}) {
+  const [pleasure, arousal, dominance] = currentPad;
+  const {max_iris_shift_px: iris, max_brow_shift_px: brow, max_brow_tilt_deg: tilt} =
+    packManifest.motion;
+  const thinking = state.thinking || 0;
+  const listening = behavior.attention;
+  const error = state.error || 0;
+  const work = (state.generating || 0) + (state.executing || 0);
+  const done = state.completed || 0;
+  const surprised = Math.max(emotionWeight("surprised"), emotionWeight("alert"));
+  const curious = emotionWeight("curious") - emotionWeight("confused");
+  const smile = emotionWeight("happy") + .75 * emotionWeight("empathetic");
+  const droop = .78 * emotionWeight("sleepy") + .55 * emotionWeight("sad")
+    + .40 * emotionWeight("concerned");
+  const focus = .65 * emotionWeight("focused") + .50 * emotionWeight("serious");
+  const tension = focus + .50 * error;
+  const limit = (value, max) => Math.max(-max, Math.min(max, value));
+  const follow = !reducedMotion.matches && profile() === "desktop" ? state.idle || 0 : 0;
+  const horizontal = behavior.x + pointer.x * follow;
+  const vertical = behavior.y + pointer.y * follow;
+  const magnitude = Math.max(1, Math.hypot(horizontal, vertical));
+  const dx = iris * horizontal / magnitude;
+  const dy = iris * vertical / magnitude;
+  const browY = limit(brow * (.50 * dominance - .35 * arousal - .15 * pleasure
+    - .45 * surprised - .16 * listening + .4 * tension + .25 * droop - .23 * error), brow);
+  const browTilt = limit(tilt * (.65 * dominance - .25 * pleasure - .65 * error + .55 * focus - .45 * droop), tilt);
+  const browOffsets = [-.75, .60].map(offset => limit(browY + brow * offset * curious, brow));
+  const browAngles = [1, -1].map(sign =>
+    limit(sign * browTilt + tilt * .45 * curious, tilt) * Math.PI / 180);
+  return {
+    // Packs may bake iris and pupil into one asset; scale both together.
+    dx, dy, scale: 1 + .08 * arousal - .38 * surprised,
+    bob: behavior.bob,
+    centerY: 120 + Math.min(10, 12 * droop - 9 * smile) - listening,
+    lidAngles: [1, -1].map(sign => limit(sign * (droop * 12 - tension * 8), tilt)
+      * Math.PI / 180),
+    browY, browTilt: browTilt * Math.PI / 180, browOffsets, browAngles,
+    open: behavior.blink.map((value, side) => Math.max(.035, Math.min(1.35,
+      (1 - value) * (1 - inactive) * (1 + .22 * arousal + .09 * pleasure
+        + .42 * surprised + .12 * listening - .15 * thinking - .26 * error - .12 * work + .10 * done
+        - .48 * smile - .72 * droop - .64 * focus
+        + (side === 0 ? .36 : -.36) * curious))))
+  };
+}
+
+function clipHalf(context, side) {
+  context.beginPath();
+  context.rect(side * 120, 0, 120, 240);
+  context.clip();
+}
+
+const layerPixels = point => point.map(value => value * layerPolicy.artboard);
+
+function transformLayer(context, layer, draw, offset = {}) {
+  if (!layer) { draw(); return; }
+  const {base} = layer;
+  const [px, py] = layerPixels(base.pivot);
+  const [ax, ay] = layerPixels(base.anchor);
+  const {dx = 0, dy = 0, scaleX = 1, scaleY = 1, angle = 0} = offset;
+  const [motionX, motionY] = (layer.auto_pivot && offset.pivot) || [px, py];
+  const cx = ax + (motionX - px) * base.scale;
+  const cy = ay + (motionY - py) * base.scale;
+  const posed = dx || dy || angle || scaleX !== 1 || scaleY !== 1;
+  const edited = ax !== px || ay !== py || base.scale !== 1;
+  if (!posed && !edited) { draw(); return; }
+  context.save();
+  if (posed) {
+    context.translate(cx + dx, cy + dy);
+    if (angle) context.rotate(angle);
+    if (scaleX !== 1 || scaleY !== 1) context.scale(scaleX, scaleY);
+    context.translate(-cx, -cy);
+  }
+  if (edited) {
+    context.translate(ax, ay);
+    if (base.scale !== 1) context.scale(base.scale, base.scale);
+    context.translate(-px, -py);
+  }
+  draw();
+  context.restore();
+}
+
+const visibleLayer = role => effectiveLayers().byRole.get(role)?.base.visible;
+
+function variantLayers(override) {
+  const layers = Object.fromEntries(Object.entries(packManifest.layers)
+    .filter(([role]) => visibleLayer(role)));
+  if (!override) return layers;
+  const ready = Object.fromEntries(Object.entries(override)
+    .filter(([role, url]) => role !== "sprite" && visibleLayer(role) && loadedSprite(url)));
+  if (ready.iris) {
+    delete layers.iris_left;
+    delete layers.iris_right;
+  }
+  if (ready.eyelids) {
+    delete layers.eyelid_upper;
+    delete layers.eyelid_lower;
+  } else if (ready.eyelid_upper || ready.eyelid_lower) {
+    delete layers.eyelids;
+  }
+  return {...layers, ...ready};
+}
+
+function visibleMouthBounds(image) {
+  if (!image) return null;
+  if (mouthBounds.has(image)) return mouthBounds.get(image);
+  let bounds = null;
+  try {
+    mouthSurface ||= surface();
+    mouthSurface.clearRect(0, 0, 240, 240);
+    layerImage(mouthSurface, image);
+    const {data} = mouthSurface.getImageData(0, 0, 240, 240);
+    let left = 240, right = -1, top = 240, bottom = -1;
+    for (let i = 3; i < data.length; i += 4) {
+      if (data[i] < 32) continue;
+      const pixel = (i - 3) / 4;
+      const x = pixel % 240, y = Math.floor(pixel / 240);
+      left = Math.min(left, x);
+      right = Math.max(right, x);
+      top = Math.min(top, y);
+      bottom = y;
+    }
+    if (right - left >= 7 && bottom > top) bounds = {height: bottom - top + 1, centerY: (top + bottom) / 2};
+  } catch { /* An unreadable layer uses the procedural mouth. */ }
+  mouthBounds.set(image, bounds);
+  return bounds;
+}
+
+function layerMouth(assets, t, amplitude) {
+  if (!mouthVisible()) return null;
+  const resting = {role: "mouth", image: assets.mouth};
+  const speaking = {role: "speaking_mouth", image: assets.speaking_mouth};
+  if (amplitude === null) {
+    if (!contract.speaking || !speaking.image) return resting.image ? resting : null;
+    const scaleY = reducedMotion.matches || profile() === "lite"
+      ? 1 : .86 + .14 * Math.abs(Math.sin(t * 14));
+    return {...speaking, offset: {scaleY}};
+  }
+  const selected = amplitude ? speaking : resting;
+  if (visibleLayer(selected.role) === false) return resting.image ? resting : null;
+  if (!amplitude && resting.image) return resting;
+  const bounds = amplitude && speaking.image !== resting.image && visibleMouthBounds(speaking.image);
+  if (!bounds) return {role: selected.role, procedural: true};
+  // The authored pivot wins; legacy art uses its measured vertical center.
+  const peakHeight = Math.max(20, Math.min(36, 1.4 * bounds.height));
+  return {...speaking, offset: {
+    scaleY: mix(3, peakHeight, amplitude) / bounds.height,
+    pivot: [120, bounds.centerY],
+  }};
+}
+
+function drawEyeLayer(context, layer, image, mask, motion, assets, frozen) {
+  const {role} = layer;
+  const iris = role === "iris" || role === "iris_left" || role === "iris_right";
+  const masked = iris || role === "highlights";
+  const brow = role === "brows";
+  for (let side = 0; side < 2; side++) {
+    const irisRole = side === 0 ? "iris_left" : "iris_right";
+    if (iris && (role === "iris" ? assets[irisRole] : role !== irisRole)) continue;
+    const x = side === 0 ? 60 : 180;
+    const color = side === 0 ? style.left_color : style.right_color;
+    const source = iris ? tintedLayer(image, color) : image;
+    context.save();
+    if (!frozen) shiftEyeLayers(context, motion.bob);
+    clipHalf(context, side);
+    context.translate((side === 0 ? -1 : 1) * packSpacing(), 0);
+    clipHalf(context, side);
+    if (!brow && !frozen) {
+      // One shared eye-line transform keeps the silhouette, moving art and mask aligned.
+      context.translate(x, motion.centerY);
+      context.rotate(motion.lidAngles[side]);
+      context.scale(1, motion.open[side]);
+      context.translate(-x, -120);
+    }
+    let offset;
+    if (masked && !frozen) {
+      offset = {dx: motion.dx, dy: motion.dy, scaleX: motion.scale, scaleY: motion.scale, pivot: [x, 120]};
+    } else if (brow && !frozen) {
+      offset = {dy: motion.browOffsets[side], angle: motion.browAngles[side], pivot: [x, 78]};
+    }
+    const draw = target => transformLayer(target, layer, () => layerImage(target, source), offset);
+    if (masked && mask) {
+      irisSurface ||= surface();
+      irisSurface.clearRect(0, 0, 240, 240);
+      irisSurface.save();
+      // Clip the source half before gaze, including when using a combined iris.
+      clipHalf(irisSurface, side);
+      draw(irisSurface);
+      irisSurface.globalCompositeOperation = "destination-in";
+      transformLayer(irisSurface, mask.layer, () => layerImage(irisSurface, mask.image));
+      irisSurface.restore();
+      if (profile() === "desktop") {
+        context.shadowColor = emotionWeight("happy") + emotionWeight("empathetic") > .15
+          ? "#FFD6A0" : color;
+        context.shadowBlur = 7 * visualGlow();
+      }
+      context.drawImage(irisSurface.canvas, 0, 0);
+    } else {
+      draw(context);
+    }
+    context.restore();
+  }
+}
+
+const budgetPriority = ["base", "sclera", "mouth", "speaking_mouth", "status_indicator", "sprite", "lite_sprite",
+  "iris_left", "iris_right", "iris", "eyelids", "eyelid_upper", "eyelid_lower", "brows", "highlights", "effects"];
+
+function markLayerLimit(limits, role, status) {
+  if (!limits) return;
+  if (!limits.has(role)) limits.set(role, new Set());
+  limits.get(role).add(status);
+}
+
+function capLayerPlan(plan, budget, limits) {
+  const frozen = new Set(budget.frozen);
+  const animated = ({role}) => layerPolicy.animated_roles.includes(role) && !frozen.has(role);
+  if (plan.length <= budget.max_active && plan.filter(animated).length <= budget.max_animated) {
+    return {plan, frozen};
+  }
+  // Visibility edits can expose extra slots. Preserve essential art independent of z-order.
+  const priority = [...plan].sort((a, b) => budgetPriority.indexOf(a.role) - budgetPriority.indexOf(b.role));
+  const active = new Set(priority.slice(0, budget.max_active));
+  for (const {role} of priority.slice(budget.max_active)) markLayerLimit(limits, role, "omitted");
+  for (const {role} of priority.filter(layer => active.has(layer) && animated(layer)).slice(budget.max_animated)) {
+    frozen.add(role);
+    markLayerLimit(limits, role, "frozen");
+  }
+  return {plan: plan.filter(layer => active.has(layer)), frozen};
+}
+
+function drawLayerVariant(context, override, motion, t, amplitude, limits) {
+  const budget = layerBudget();
+  const {slots, byRole} = effectiveLayers();
+  const layers = variantLayers(override);
+  const assets = Object.fromEntries(Object.entries(layers)
+    .filter(([role]) => !budget.omitted.includes(role))
+    .map(([role, url]) => [role, loadedSprite(url)]));
+  // The shared iris only fills the sides that have no loaded split iris.
+  if (assets.iris_left && assets.iris_right) delete assets.iris;
+  const independent = style.pack_tint_enabled || style.eye_spacing !== 1
+    || (!mouthVisible() && Boolean(layers.mouth || layers.speaking_mouth));
+  if (!independent && !budget.omitted.includes("sprite") && visibleLayer("sprite")) {
+    assets.sprite = loadedSprite(override?.sprite);
+  }
+  const precomposed = !independent && (assets.lite_sprite ? "lite_sprite" : assets.sprite && "sprite");
+  const mouth = layerMouth(assets, t, amplitude);
+  const candidates = slots.filter(({role}) => {
+    if (role === "mouth" || role === "speaking_mouth") return role === mouth?.role;
+    if (precomposed) {
+      const included = role === precomposed || (role === "status_indicator" && assets[role]);
+      if (!included && assets[role]) markLayerLimit(limits, role, "baked");
+      return included;
+    }
+    return role !== "lite_sprite" && assets[role];
+  });
+  // A missing mouth role can still use the procedural WAV fallback.
+  if (mouth && !byRole.has(mouth.role)) {
+    const zIndex = layerPolicy.order.indexOf(mouth.role);
+    const next = candidates.findIndex(layer => layer.base.z_index > zIndex
+      || (layer.base.z_index === zIndex && layerPolicy.order.indexOf(layer.role) > zIndex));
+    candidates.splice(next < 0 ? candidates.length : next, 0, {role: mouth.role});
+  }
+  const {plan, frozen} = capLayerPlan(candidates, budget, limits);
+
+  const maskRole = assets.sclera ? "sclera" : "base";
+  const mask = assets[maskRole] && {layer: byRole.get(maskRole), image: assets[maskRole]};
+  const drawMouth = layer => transformLayer(context, layer.base ? layer : null, () => {
+    if (mouth.procedural) drawProceduralMouth(context, t, 0, amplitude);
+    else layerImage(context, mouth.image);
+  }, mouth.offset);
+  for (const layer of plan) {
+    const {role} = layer;
+    if (role === mouth?.role) {
+      drawMouth(layer);
+    } else if (layerPolicy.blink_roles.includes(role) || role === "brows") {
+      drawEyeLayer(context, layer, assets[role], mask, motion, assets, frozen.has(role));
+    } else {
+      context.save();
+      const alert = role === "status_indicator"
+        && (contract.operational_state === "error" || contract.emotion === "alert");
+      if (alert && profile() === "desktop") {
+        context.shadowColor = style.alert_color;
+        context.shadowBlur = 8 * visualGlow();
+      }
+      const image = alert ? tintedLayer(assets[role], style.alert_color) : assets[role];
+      transformLayer(context, layer, () => layerImage(context, image));
+      context.restore();
+    }
+  }
+  return true;
+}
+function overrideProgress(emotion, override, now) {
+  // Wait for preloaded assets to settle (including failures), then blend in.
+  // Assets invisible in this profile must not delay a visible expression.
+  const omitted = layerBudget().omitted;
+  const visible = Object.entries(override).filter(([role]) => visibleLayer(role) && !omitted.includes(role));
+  if (!visible.length || !visible.every(([, url]) => {
+    loadedSprite(url);
+    return packManifest.images.get(url)?.complete;
+  })) return 0;
+  if (reducedMotion.matches) return 1;
+  if (!packManifest.readySince.has(emotion)) packManifest.readySince.set(emotion, now);
+  return ease((now - packManifest.readySince.get(emotion)) / 160);
+}
+
+function drawLayeredPack(now, t, behavior, inactive, state, opening, limits) {
+  const base = packManifest.layers;
+  const required = ["base", "sclera"].filter(visibleLayer).map(role => base[role]).filter(Boolean);
+  if (required.some(url => !loadedSprite(url))) {
+    const failed = required.some(url => {
+      const image = packManifest.images.get(url);
+      return image?.complete && !image.naturalWidth;
+    });
+    packNotice(failed ? "Capa base/sclera no disponible. Se muestran ojos procedurales."
+      : "Cargando capas; vista procedural temporal.");
+    return false;
+  }
+  const failed = [...packManifest.images.values()].some(image => image.complete && !image.naturalWidth);
+  packNotice(failed ? "Una o más capas no cargaron; se usan las capas disponibles." : "");
+  const motion = layerMotion(behavior, inactive, state);
+  const overrides = packManifest.emotion_overrides || {};
+  let variants = [];
+  let baseWeight = 1;
+  for (const [emotion, override] of Object.entries(overrides)) {
+    const emotionWeight = currentVariants[emotion] || 0;
+    if (emotionWeight <= .001) continue;
+    const weight = emotionWeight * overrideProgress(emotion, override, now);
+    if (weight > .001) { variants.push([override, weight]); baseWeight -= weight; }
+  }
+  if (baseWeight > .001) variants.unshift([null, baseWeight]);
+  variants = variants.sort((a, b) => b[1] - a[1]).slice(0, layerBudget().max_compositions);
+  if (!variants.length) return drawLayerVariant(ctx, null, motion, t, opening, limits);
+  if (variants.length === 1) return drawLayerVariant(ctx, variants[0][0], motion, t, opening, limits);
+  if (!variantSurface) variantSurface = surface();
+  if (!blendSurface) blendSurface = surface();
+  blendSurface.clearRect(0, 0, 240, 240);
+  blendSurface.save();
+  // Premultiplied additive mixing avoids darkening opaque artwork mid-fade.
+  blendSurface.globalCompositeOperation = "lighter";
+  const totalWeight = variants.reduce((sum, [, weight]) => sum + weight, 0);
+  let rendered = false;
+  for (const [override, weight] of variants) {
+    variantSurface.clearRect(0, 0, 240, 240);
+    if (!drawLayerVariant(variantSurface, override, motion, t, opening, limits)) continue;
+    rendered = true;
+    blendSurface.globalAlpha = weight / totalWeight;
+    blendSurface.drawImage(variantSurface.canvas, 0, 0);
+  }
+  blendSurface.restore();
+  if (rendered) ctx.drawImage(blendSurface.canvas, 0, 0);
+  return rendered;
+}
+
+function drawPack(now, t, behavior, inactive, state, opening = null) {
+  if (!packManifest) return false;
+  if (packManifest.render_mode !== "layered") {
+    const ready = drawFlatPack(t, opening);
+    packNotice(ready ? "" : "Sprite no disponible. Se muestran ojos procedurales.");
+    return ready;
+  }
+  ctx.save();
+  ctx.translate(120, 120);
+  ctx.scale(style.eye_scale, style.eye_scale);
+  ctx.translate(-120, -120);
+  const limits = !dockMode && editorPack === packManifest ? new Map() : null;
+  const ready = drawLayeredPack(now, t, behavior, inactive, state, opening, limits);
+  if (limits && (limits.size !== frameLayerLimits.size || [...limits].some(([role, flags]) => {
+    const previous = frameLayerLimits.get(role);
+    return flags.size !== previous?.size || [...flags].some(flag => !previous.has(flag));
+  }))) {
+    frameLayerLimits = limits;
+    updateLayerStatus(effectiveLayers().slots);
+  }
+  if (ready) {
+    const spacing = 39 + packSpacing();
+    drawDetails(t, 0, spacing, false, true);
+    drawEyewear(now, t, spacing, 0, 0);
+    drawHeadwear(now, t, 0, 0, 0);
+  }
+  ctx.restore();
+  if (ready && state) {
+    // Explicit operational cues remain readable even on precomposed variants.
+    ctx.save();
+    ctx.translate(0, 52);
+    ctx.lineWidth = 2;
+    ctx.lineCap = "round";
+    for (const [name, draw] of Object.entries(cues)) {
+      if (!(state[name] > .01) || name === "speaking") continue;
+      ctx.globalAlpha = state[name] * .8;
+      draw(profile() === "lite" || reducedMotion.matches ? 0 : t);
+    }
+    ctx.restore();
+  }
+  return ready;
 }
 
 function polygon(points) {
@@ -367,11 +1676,11 @@ function roundedEye(w, h, radius, top, bottom) {
 
 const fullTurn = 2 * Math.PI;
 
-function ellipse(x, y, rx, ry, color) {
-  ctx.beginPath();
-  ctx.ellipse(x, y, rx, ry, 0, 0, fullTurn);
-  ctx.fillStyle = color;
-  ctx.fill();
+function ellipse(x, y, rx, ry, color, context = ctx) {
+  context.beginPath();
+  context.ellipse(x, y, rx, ry, 0, 0, fullTurn);
+  context.fillStyle = color;
+  context.fill();
 }
 
 function star(x, y, radius, color, points = 4) {
@@ -500,10 +1809,11 @@ function chibiEye(w, h, color, side, time, gaze, open, emotion, intensity) {
   ctx.shadowBlur = 0;
   ctx.save();
   ctx.clip();
-  const x = Math.max(-w * .18, Math.min(w * .18, gaze));
+  const x = Math.max(-w * .18, Math.min(w * .18, gaze.x));
+  const y = gaze.y;
   const radius = Math.min(w * .75, h * .67);
   if (expressive && emotion === "surprised") {
-    ellipse(x, 0, radius * .2, radius * .24, "#261A38");
+    ellipse(x, y, radius * .2, radius * .24, "#261A38");
     ctx.lineWidth = 1.8;
     for (const sign of [-1, 1]) {
       stroke([[sign * w * .55, -4], [sign * w * .77, -11]], "#815C9C");
@@ -514,18 +1824,18 @@ function chibiEye(w, h, color, side, time, gaze, open, emotion, intensity) {
     for (let i = 0; i <= 32; i++) {
       const angle = i * Math.PI / 8 + time * direction * 2.5;
       const r = radius * i / 32;
-      ctx.lineTo(x + r * Math.cos(angle), r * Math.sin(angle));
+      ctx.lineTo(x + r * Math.cos(angle), y + r * Math.sin(angle));
     }
     ctx.strokeStyle = "#543468";
     ctx.lineWidth = 2.6;
     ctx.lineCap = ctx.lineJoin = "round";
     ctx.stroke();
   } else if (expressive && emotion === "excited") {
-    star(x, 0, radius, "#362347", 5);
-    star(x, 0, radius * .77, "#FFD87C", 5);
-    ellipse(x - 2, -radius * .22, 1.8, 1.8, "#FFFFFF");
+    star(x, y, radius, "#362347", 5);
+    star(x, y, radius * .77, "#FFD87C", 5);
+    ellipse(x - 2, y - radius * .22, 1.8, 1.8, "#FFFFFF");
   } else {
-    glossyIris(x, 0, radius, radius * 1.08, color, 1);
+    glossyIris(x, y, radius, radius * 1.08, color, 1);
     if (expressive && emotion === "sad") {
       ellipse(direction * w * -.34, h * .53, w * .42, h * .17, "#83DBFEDF");
       ellipse(direction * w * -.49, h * .53, 3, 1.3, "#FFFFFF");
@@ -562,14 +1872,15 @@ function mangaEye(w, h, color, direction, open, gaze) {
 
   ctx.save();
   ctx.clip();
-  const x = gaze * direction * .5 + w * .12;
+  const x = gaze.x * direction * .5 + w * .12;
+  const y = gaze.y - .14 * h;
   const radius = Math.min(w * .32, h * .57);
-  ellipse(x, -.14 * h, radius, radius * 1.17, "#141B2E");
-  ellipse(x, -.14 * h, radius * .82, radius, color);
+  ellipse(x, y, radius, radius * 1.17, "#141B2E");
+  ellipse(x, y, radius * .82, radius, color);
   const pupil = pupilScale();
-  ellipse(x, -.13 * h, radius * .35 * pupil, radius * .63 * pupil, "#0C1221");
+  ellipse(x, y + .01 * h, radius * .35 * pupil, radius * .63 * pupil, "#0C1221");
   const glint = radius * mix(.18, .35, charged);
-  ellipse(x - radius * .26, -.14 * h, glint, glint * .75, "#FFFFFF");
+  ellipse(x - radius * .26, y, glint, glint * .75, "#FFFFFF");
   ctx.restore();
 
   ctx.lineJoin = "round";
@@ -580,7 +1891,7 @@ function mangaEye(w, h, color, direction, open, gaze) {
   if (open > .35) {
     ctx.lineWidth = 5.5;
     ctx.lineCap = "round";
-    ctx.shadowBlur = 9 * charged * style.glow;
+    ctx.shadowBlur = 9 * charged * visualGlow();
     stroke([[-w * .91, outer - 7 - furrow * 4], [-w * .35, ridge - 7],
       [w * .83, inner - 6]], color);
   }
@@ -610,7 +1921,8 @@ function animeEye(w, h, top, bottom, color, direction, open, gaze) {
   ctx.save();
   ctx.clip();
   const rx = Math.min(w * .69, h * .7);
-  glossyIris(gaze * direction * .47, -h * .08, rx, Math.min(h * .78, rx * 1.27), color, direction);
+  glossyIris(gaze.x * direction * .47, gaze.y - h * .08, rx,
+    Math.min(h * .78, rx * 1.27), color, direction);
   ctx.restore();
 
   ctx.beginPath();
@@ -646,7 +1958,7 @@ function eye(x, y, width, height, angle, radius, top, bottom, color, side, open,
   const direction = side === 0 ? 1 : -1;
   ctx.fillStyle = color;
   ctx.shadowColor = color;
-  ctx.shadowBlur = 18 * style.glow * (1 + .24 * currentPad[1]);
+  ctx.shadowBlur = 18 * visualGlow() * (1 + .24 * currentPad[1]);
   ctx.beginPath();
   switch (style.shape) {
     case "circle":
@@ -696,7 +2008,7 @@ function drawAura(t, inactive, emotion, intensity) {
     const color = emotion === "alert" ? style.alert_color : style.right_color;
     ctx.fillStyle = color;
     ctx.shadowColor = color;
-    ctx.shadowBlur = 13 * style.glow;
+    ctx.shadowBlur = 13 * visualGlow();
     for (const [index, x] of [30, 202, 120].entries()) {
       const y = 58 + index * 10 + 4 * Math.sin(t * 5 + index);
       const size = 3 + 3 * Math.abs(Math.sin(t * 4 + index));
@@ -744,8 +2056,8 @@ function rebound(age) {
   return age < 1 ? Math.exp(-6 * age) * Math.cos(20 * age) : 0;
 }
 
-function drawDetails(t, rhythm, spacing) {
-  if (style.show_blush) {
+function drawDetails(t, rhythm, spacing, mouth = true, pack = false, amplitude = null) {
+  if (style.show_blush && (pack || profile() === "desktop")) {
     ctx.save();
     ctx.lineCap = "round";
     ctx.lineWidth = 1.9;
@@ -762,35 +2074,40 @@ function drawDetails(t, rhythm, spacing) {
     }
     ctx.restore();
   }
-  if (!style.show_mouth) return;
+  if (mouth && mouthVisible()) drawProceduralMouth(ctx, t, rhythm, amplitude);
+}
+
+function drawProceduralMouth(context, t, rhythm, amplitude) {
   const color = style.right_color;
-  ctx.lineWidth = 3.5;
-  ctx.lineCap = "round";
-  if (rhythm > .05) {
-    const opening = 2 + rhythm * (2 + 6 * Math.abs(Math.sin(t * 14) * Math.cos(t * 4)));
-    ellipse(120, 192, 11, opening, color);
-    ellipse(120, 192, 8, opening * .57, "#221423");
+  context.save();
+  context.lineWidth = 3.5;
+  context.lineCap = "round";
+  if (amplitude === null ? rhythm > .05 : amplitude > 0) {
+    const opening = amplitude === null
+      ? 2 + rhythm * (2 + 6 * Math.abs(Math.sin(t * 14) * Math.cos(t * 4)))
+      : 2 + 10 * amplitude;
+    ellipse(120, 192, 11, opening, color, context);
+    ellipse(120, 192, 8, opening * .57, "#221423", context);
   } else {
-    const surprise = emotionWeight("surprised") + emotionWeight("alert");
+    const surprise = amplitude === null ? emotionWeight("surprised") + emotionWeight("alert") : 0;
     if (surprise > .002) {
-      ctx.save();
-      ctx.globalAlpha *= surprise;
-      ctx.beginPath();
-      ctx.ellipse(120, 192, 5, 4 + surprise * 4, 0, 0, fullTurn);
-      ctx.strokeStyle = color;
-      ctx.stroke();
-      ctx.restore();
+      context.save();
+      context.globalAlpha *= surprise;
+      context.beginPath();
+      context.ellipse(120, 192, 5, 4 + surprise * 4, 0, 0, fullTurn);
+      context.strokeStyle = color;
+      context.stroke();
+      context.restore();
     }
-    ctx.save();
-    ctx.globalAlpha *= 1 - surprise;
+    context.globalAlpha *= 1 - surprise;
     const curve = currentPad[0] * 16;
-    ctx.beginPath();
-    ctx.moveTo(109, 191);
-    ctx.quadraticCurveTo(120, 191 + curve, 131, 191);
-    ctx.strokeStyle = color;
-    ctx.stroke();
-    ctx.restore();
+    context.beginPath();
+    context.moveTo(109, 191);
+    context.quadraticCurveTo(120, 191 + curve, 131, 191);
+    context.strokeStyle = color;
+    context.stroke();
   }
+  context.restore();
 }
 
 function drawEyewear(now, t, spacing, bob, shine) {
@@ -928,7 +2245,7 @@ function drawHeadwear(now, t, bob, listening, rhythm) {
         ellipse(x, 67, 9, 17, edge);
         ctx.save();
         ctx.shadowColor = color;
-        ctx.shadowBlur = style.glow * 12 * pulse;
+        ctx.shadowBlur = visualGlow() * 12 * pulse;
         ctx.beginPath();
         ctx.ellipse(x, 67, 6, 13.5, 0, 0, fullTurn);
         ctx.strokeStyle = pulse > .1 ? "#FFF0FF" : color;
@@ -1075,9 +2392,10 @@ const cues = {
     const x = 89 + 46 * ((t % 1.3) / 1.3);
     stroke([[x,165],[x + 16,165]]);
   },
-  speaking: t => {
+  speaking: (t, amplitude = null) => {
     for (let i = 0; i < 5; i++) {
-      const h = 2 + 6 * Math.abs(Math.sin(t * 11 + i * .8));
+      const h = amplitude === null ? 2 + 6 * Math.abs(Math.sin(t * 11 + i * .8))
+        : amplitude * (3 + 2 * Math.min(i, 4 - i));
       const x = 104 + i * 8;
       stroke([[x,165 - h],[x,165 + h]]);
     }
@@ -1112,15 +2430,15 @@ let halftonePattern;
 function drawPadBackground(inactive) {
   const [pleasure, arousal] = currentPad;
   const alpha = Math.min(.13, .035 + Math.abs(pleasure) * .05 + Math.max(0, arousal) * .045);
-  if (!style.glow || inactive >= 1) return;
+  if (!visualGlow() || inactive >= 1) return;
   ctx.save();
   const glow = ctx.createRadialGradient(120, 112, 8, 120, 112, 112);
   glow.addColorStop(0, reactiveColor(style.right_color));
   glow.addColorStop(1, style.background_color);
-  ctx.globalAlpha = alpha * Math.min(1, style.glow) * (1 - inactive);
+  ctx.globalAlpha = alpha * Math.min(1, visualGlow()) * (1 - inactive);
   ctx.fillStyle = glow;
   ctx.fillRect(0, 0, 240, 240);
-  if (!reducedMotion.matches && $("pad-halftone").checked) {
+  if (!reducedMotion.matches && (dockMode || $("pad-halftone").checked)) {
     if (!halftonePattern) {
       const tile = document.createElement("canvas");
       tile.width = tile.height = 6;
@@ -1137,38 +2455,49 @@ function drawPadBackground(inactive) {
 }
 
 function render(now) {
-  requestAnimationFrame(render);
-  if (now + .5 < nextFrame) return;
-  const interval = reducedMotion.matches ? 1000 / 15 : frameInterval;
-  nextFrame += interval;
-  if (nextFrame <= now) nextFrame = now + interval;
+  frameRequest = null;
+  startFaceRender();
+  if (!frameDue(now)) return;
+  const dt = previousDraw === null ? 0 : Math.min(100, now - previousDraw);
+  previousDraw = now;
+  let previewOnly = false;
 __BEFORE_FACE__
+  if (previewOnly && !layerPreviewActive()) return;
+  ctx = previewOnly ? layerPreviewContext : faceContext;
+  try {
+    renderFaceFrame(now, dt);
+  } finally {
+    ctx = faceContext;
+  }
+  if (!previewOnly && layerPreviewActive()) layerPreviewContext.drawImage(canvas, 0, 0);
+}
+
+function renderFaceFrame(now, dt) {
+  if (style.show_fps) measureFps(now);
   const {eyes, weights, rhythm, pad, emotions, variants} = sample(now);
   currentPad = pad;
   currentEmotions = Object.fromEntries(emotionNames.map((name, i) => [name, emotions[i]]));
   currentVariants = Object.fromEntries(emotionNames.map((name, i) => [name, variants[i]]));
-  const state = Object.fromEntries(states.map((name, i) => [name, weights[i]]));
   const t = reducedMotion.matches ? 0 : now / 1000;
-  if (now > blinkAt + 180) blinkAt = now + 2400 + Math.random() * 2700;
-  const blink = reducedMotion.matches ? 0
-    : ease((now - blinkAt) / 65) * (1 - ease((now - blinkAt - 65) / 115));
+  const opening = mouthOpening(now);
+  showLipPreview(Boolean(lipTrack && lipTrack.playback_id === lipPreviewId
+    && lipTrack.cursor < lipTrack.duration_ms));
+  const state = Object.fromEntries(states.map((name, i) =>
+    [name, lipPreviewActive ? Number(name === "speaking") : weights[i]]));
+  advancePointer(dt);
+  const behavior = avatarBehavior(now, state);
   const inactive = state.suspended + state.offline;
   const pulse = rhythm * (2 * Math.sin(t * 13) + Math.sin(t * 21));
-  const lookPhase = t % 5.6;
-  const saccade = 2.8 * (ease((lookPhase - 1.8) / .12) - 2 * ease((lookPhase - 3) / .12)
-    + ease((lookPhase - 4.5) / .12));
-  const gaze = 4 * state.listening * Math.sin(t * 3) + 5 * state.thinking * Math.sin(t * 2)
-    + state.idle * saccade;
-  const bob = 1.5 * state.idle * Math.sin(t * 2);
+  const gaze = {x: behavior.x * 11, y: behavior.y * 9};
   const spacing = 39 * style.eye_spacing;
   const faceOpacity = (1 - state.offline) * (1 - .77 * state.suspended);
   ctx.globalAlpha = 1;
-  ctx.fillStyle = style.background_color;
+  ctx.fillStyle = profile() === "lite" ? "#000000" : style.background_color;
   ctx.fillRect(0, 0, 240, 240);
-  if (style.render_mode === "pack" && drawPack(t)) return;
+  if (style.render_mode === "pack" && drawPack(now, t, behavior, inactive, state, opening)) return;
   drawPadBackground(inactive);
   const manga = style.shape === "manga_hero" || style.shape === "anime_shonen";
-  if (manga || style.shape === "comic_eyes" || style.shape === "chibi_meme") {
+  if (profile() === "desktop" && (manga || style.shape === "comic_eyes" || style.shape === "chibi_meme")) {
     for (const emotion of ["excited", "alert", "sleepy", "confused", "concerned"]) {
       const intensity = emotion === "alert" ? Math.max(state.error, emotionWeight(emotion))
         : emotionWeight(emotion);
@@ -1177,36 +2506,78 @@ __BEFORE_FACE__
   }
   // The two closed lids give way to a single low-power line when offline.
   ctx.globalAlpha = faceOpacity;
+  ctx.save();
+  shiftEyeLayers(ctx, behavior.bob);
+  const hasIris = manga || style.shape === "chibi_meme";
   for (let i = 0; i < 2; i++) {
     const [w, h, y, slant, r, top, bottom] = eyes.map(pair => pair[i]);
-    const open = Math.max(0, (1 - inactive) * (1 - blink));
+    const open = Math.max(0, (1 - inactive) * (1 - behavior.blink[i]));
     const width = mix(38, w, 1 - inactive) * style.eye_scale;
-    const height = Math.max(2, mix(2, h + pulse, open) * style.eye_scale);
-    const x = 120 + (i === 0 ? -spacing : spacing) + gaze;
-    const center = 110 + y * (1 - inactive) + bob;
+    const height = Math.max(2, mix(2, h + pulse + 3 * behavior.attention, open) * style.eye_scale);
+    const x = 120 + (i === 0 ? -spacing : spacing) + (hasIris ? 0 : gaze.x);
+    const center = 110 + y * (1 - inactive) - 1.2 * behavior.attention + (hasIris ? 0 : gaze.y);
     let color = i === 0 ? style.left_color : style.right_color;
     if (manga) color = mixColor(color, i === 0 ? style.right_color : style.left_color,
       emotionWeight("excited"));
     color = reactiveColor(mixColor(color, style.alert_color,
       Math.max(emotionWeight("alert"), state.error)));
+    if (profile() === "lite") color = mixColor(color, "#FFFFFF", .55);
     eye(x, center, width, height, slant * (1 - inactive),
       r * style.eye_scale * style.corner_radius / .6, top * open, bottom * open, color, i, open, gaze, t);
   }
+  ctx.restore();
   ctx.globalAlpha = faceOpacity * (1 - inactive);
-  drawDetails(t, rhythm, spacing);
+  const mouthRhythm = contract.speaking || contract.operational_state === "speaking" ? rhythm : 0;
+  drawDetails(t, mouthRhythm, spacing, true, false, opening);
   const shine = Math.max(state.thinking,
     emotionWeight("thinking") + emotionWeight("focused"));
-  drawEyewear(now, t, spacing, bob, shine);
-  drawHeadwear(now, t, bob, state.listening, rhythm);
+  drawEyewear(now, t, spacing, behavior.bob, shine);
+  drawHeadwear(now, t, behavior.bob, state.listening, rhythm);
   ctx.lineWidth = 2;
   ctx.lineCap = "round";
   ctx.globalAlpha = .26 * state.offline;
   stroke([[105,110],[135,110]]);
   for (const [name, draw] of Object.entries(cues)) {
-    const opacity = name === "speaking" ? rhythm * (1 - inactive) : state[name];
+    if (name === "speaking" && mouthVisible()) continue;
+    const opacity = name === "speaking"
+      ? (opening === null ? rhythm : Number(opening > 0)) * (1 - inactive) : state[name];
     if (opacity > 0) {
       ctx.globalAlpha = opacity;
-      draw(t);
+      draw(t, opening);
     }
   }
+}
+
+// Dedicated dock: read-only same-origin polling, without chat or studio controls.
+async function dockPollStyle() {
+  try {
+    if (document.visibilityState !== "hidden") {
+      const data = await styleRequest("");
+      if (JSON.stringify({...style, layer_overrides: confirmedLayers}) !== JSON.stringify(styleSnapshot(data))) {
+        applyStyle(data, false);
+      }
+    }
+  } catch { $("dock-state").textContent = "sin conexión"; }
+  finally { setTimeout(dockPollStyle, 750); }
+}
+async function dockPollExpression() {
+  try {
+    if (document.visibilityState !== "hidden") {
+      const data = await expressionRequest();
+      apply(data);
+      $("dock-state").textContent = data.operational_state;
+    }
+  } catch { $("dock-state").textContent = "sin conexión"; }
+  finally { setTimeout(dockPollExpression, 150); }
+}
+if (dockMode) {
+  $("dock-toggle").onclick = () => {
+    $("dock-details").hidden = !$("dock-details").hidden;
+    $("dock-toggle").setAttribute("aria-pressed", String(!$("dock-details").hidden));
+  };
+  apply(initial);
+  dockPollStyle();
+  dockPollExpression();
+  startLipSync();
+  startFaceRender();
 }

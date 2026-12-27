@@ -9,19 +9,33 @@
 <label class="slider">Transition (ms) <output id="transition_ms-value"></output>
 <input id="transition_ms" type="range" min="100" max="1000" step="1"></label>
 <div class="actions"><label><input id="speaking" type="checkbox"> Speaking</label>
-<button id="fallback">Test invalid emotion</button></div>
+<button id="fallback">Test invalid emotion</button>__LIP_SYNC_DEMO_BUTTON__</div>
+__LIP_SYNC_DEMO_STATUS__
 <p id="status" role="status"></p>
 </section>
 <section><h2>Expression JSON v1.0</h2><pre id="contract"></pre>
 <p>PAD objetivo (P / A / D): <output id="pad-vector"></output></p></section>
 <section aria-labelledby="style-title">
-<h2 id="style-title">Estilo y Character Pack</h2>
+<h2 id="style-title">Avatar Studio</h2>
+<div class="studio-toolbar">
+<button id="style-undo" type="button" disabled>Deshacer</button>
+<button id="style-redo" type="button" disabled>Rehacer</button>
+<button id="open-companion" type="button">Abrir Companion Dock</button>
+</div>
 <div class="buttons" id="presets" role="group" aria-label="Presets"></div>
 <div class="style-grid">
+<label class="wide">Rendimiento <select id="performance_profile" aria-describedby="profile-note">
+<option value="desktop">Desktop · 60 FPS</option>
+<option value="embedded">Embedded · 30 FPS</option>
+<option value="lite">Lite · 15 FPS</option>
+</select></label>
+<p class="wide" id="profile-note" role="status">Hasta 60 FPS · capas completas.</p>
+<label class="wide pack-tint-toggle"><input id="show_fps" type="checkbox"><span>Mostrar monitor FPS</span></label>
 <label>Modo <select id="render_mode" disabled>
 <option value="eyes">Ojos</option><option value="pack">Character Pack</option>
 </select></label>
 <label>Forma <select id="shape"></select></label>
+<label class="wide pack-tint-toggle"><input id="pack_tint_enabled" type="checkbox"><span>Aplicar colores personalizados al pack</span></label>
 <label>Ojo izquierdo <input id="left_color" type="color"></label>
 <label>Ojo derecho <input id="right_color" type="color"></label>
 <label>Alerta <input id="alert_color" type="color"></label>
@@ -33,9 +47,42 @@
 <label>Boca <input id="show_mouth" type="checkbox"></label>
 <label class="wide">Character Pack <select id="pack_id"></select></label>
 </div>
+<div id="pack-gallery" class="pack-gallery" role="group" aria-label="Galería de Character Packs"></div>
+<p id="packs-diagnostics" class="studio-note" role="status" hidden></p>
+<p id="pack-render-status" class="studio-note" role="status" hidden></p>
 <div id="style-sliders"></div>
 <p id="pack-note" hidden></p>
-<div class="actions"><button id="refresh-style">Actualizar packs</button>
+<div id="layer-editor" role="region" aria-labelledby="layer-editor-title" hidden>
+<h3 id="layer-editor-title">Capas del Character Pack</h3>
+<p id="layer-budget" class="layer-budget"></p>
+<div class="layer-workspace">
+<canvas id="layer-preview" width="240" height="240" aria-label="Vista previa del avatar en 240 × 240"></canvas>
+<ol id="layer-list" class="layer-list"></ol>
+</div>
+<button id="reset-layers" type="button">Restaurar todas las capas</button>
+</div>
+<details class="studio-profiles">
+<summary>Perfiles guardados</summary>
+<label>Perfil <select id="named-profiles" disabled></select></label>
+<label>Nombre <input id="named-name" type="text" maxlength="40" autocomplete="off"></label>
+<div class="studio-toolbar">
+<button id="named-save" type="button">Guardar</button>
+<button id="named-apply" type="button" disabled>Aplicar</button>
+<button id="named-delete" type="button" disabled>Eliminar</button>
+</div>
+</details>
+<div class="actions"><button id="reset-pack-style" type="button">Restaurar valores del pack</button>
+<button id="refresh-style" type="button">Actualizar packs</button>
+<button id="export-profile" type="button">Exportar perfil</button>
+<button id="import-profile" type="button">Importar perfil</button>
+<input id="profile-file" type="file" accept=".json,application/json" hidden>
 <span id="style-status" role="status"></span></div>
+<div id="import-preview" class="import-review" hidden>
+<strong>Revisar importación</strong>
+<p id="import-summary"></p><p id="import-present"></p><p id="import-warnings" role="status"></p>
+<div class="studio-toolbar"><button id="confirm-import" type="button">Confirmar importación</button>
+<button id="cancel-import" type="button">Cancelar</button></div>
+</div>
+<p id="avatar-profile-status" class="studio-note" role="status"></p>
 </section>
 </aside>

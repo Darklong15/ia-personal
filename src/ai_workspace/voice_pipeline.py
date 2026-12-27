@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
-from hashlib import sha256
+from dataclasses import dataclass, field, replace
+from hashlib import file_digest, sha256
 from io import BytesIO
+import json
 import math
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import re
+import stat
+from struct import iter_unpack
+import sys
 import tomllib
 from typing import Callable, Protocol
 import wave
@@ -17,6 +22,7 @@ from .voice_emotion import EMOTION_PRESETS, resolve_emotion
 
 
 ZERO_SHA256 = "0" * 64
+V14_PROFILE = "v14_fusion_equilibrada"
 VOICE_EVENT_TYPES = (
     "voice_stt_completed",
     "voice_tts_completed",
@@ -67,6 +73,10 @@ IDENTIDAD_V14 = (
 class VoiceConfigurationError(ValueError):
     """Raised when voice configuration violates the local privacy boundary."""
 
+    def __init__(self, message: str, *, code: str = "invalid_voice_config") -> None:
+        super().__init__(message)
+        self.code = code
+
 
 class VoiceValidationError(ValueError):
     """Raised when a voice request is rejected before engine execution."""
@@ -78,6 +88,12 @@ class VoiceDependencyError(RuntimeError):
 
 class VoicePipelineError(RuntimeError):
     """Raised when a voice engine cannot process audio safely."""
+
+
+class QwenTtsError(VoicePipelineError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +129,7 @@ class QwenVoiceProfile:
         if self.mode == "voice_design" and not self.instruct.strip():
             raise VoiceConfigurationError("voice_design requires instruct")
         if self.mode == "voice_clone" and not self.ref_audio_path.strip():
-            raise VoiceConfigurationError("voice_clone requires ref_audio_path")
+            raise VoiceConfigurationError("voice_clone requires ref_audio_path", code="reference_unavailable")
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,6 +397,144 @@ class PiperTtsEngine:
         return output.getvalue()
 
 
+def checked_local_voice_path(path: Path, *, base: Path | None = None, directory: bool = False) -> Path:
+    """Check an operator-configured path without following links or network paths."""
+    windows = PureWindowsPath(path)
+    if (
+        windows.drive.startswith("\\\\") or str(path).startswith("//")
+        or (windows.anchor and not path.is_absolute()) or ".." in windows.parts
+        or windows.is_reserved() or any(":" in part for part in windows.parts[bool(windows.anchor):])
+    ):
+        raise ValueError("unsafe local voice path")
+    path = (base / path if base is not None else path).absolute()
+    for entry in (*reversed(path.parents), path):
+        info = entry.lstat()
+        if _is_voice_link(info):
+            raise ValueError("linked local voice path")
+    if not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
+        raise ValueError("unexpected local voice file type")
+    return path
+
+
+def _is_voice_link(info: os.stat_result) -> bool:
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def _check_model_files(path: Path) -> None:
+    for entry in path.iterdir():
+        info = entry.lstat()
+        if _is_voice_link(info):
+            raise ValueError("linked model files")
+        if stat.S_ISDIR(info.st_mode):
+            _check_model_files(entry)
+        elif not stat.S_ISREG(info.st_mode):
+            raise ValueError("unexpected model file type")
+
+
+def _check_model_weights(folder: Path) -> None:
+    for filename in ("model.safetensors", "pytorch_model.bin"):
+        index = folder / (filename + ".index.json")
+        if index.is_file():
+            weight_map = json.loads(index.read_text(encoding="utf-8"))["weight_map"]
+            if not isinstance(weight_map, dict) or not weight_map:
+                raise ValueError("invalid model index")
+            for name in weight_map.values():
+                shard = Path(name)
+                if shard.anchor:
+                    raise ValueError("invalid model shard")
+                checked_local_voice_path(shard, base=folder)
+    if not any((folder / filename).is_file() for filename in (
+        "model.safetensors", "model.safetensors.index.json",
+        "pytorch_model.bin", "pytorch_model.bin.index.json",
+    )):
+        raise ValueError("missing model weights")
+
+
+def _read_clone_reference(
+    audio: Path | None, expected_hash: str, transcript: Path | None, text: str,
+) -> str:
+    try:
+        if audio is None or not audio.is_file():
+            raise ValueError
+        with audio.open("rb") as stream:
+            audio_hash = file_digest(stream, "sha256").hexdigest()
+    except (OSError, ValueError):
+        raise QwenTtsError("reference_unavailable", "Qwen3-TTS reference audio is unavailable") from None
+    if expected_hash and audio_hash != expected_hash.lower():
+        raise QwenTtsError("reference_hash_mismatch", "Qwen3-TTS reference audio integrity check failed")
+    if transcript is None:
+        return text
+    if text:
+        raise QwenTtsError("reference_text_conflict", "Qwen3-TTS reference text is ambiguous")
+    try:
+        return transcript.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise QwenTtsError("reference_text_unavailable", "Qwen3-TTS reference text is unavailable") from None
+
+
+def prepare_local_v14(
+    config: VoiceConfig, config_path: Path, workspace_root: Path,
+) -> tuple[VoiceConfig | None, list[str]]:
+    """Resolve the same local assets for chat and voice-status without loading Qwen."""
+    qwen = config.qwen_tts
+    if qwen is None or V14_PROFILE not in qwen.profiles:
+        return None, ["invalid_v14_profile"]
+    profile = qwen.profiles[V14_PROFILE]
+    issues = []
+    if config.dsp is None or not config.dsp.enabled:
+        issues.append("invalid_v14_dsp")
+
+    audio = transcript = None
+    if profile.mode == "voice_clone":
+        try:
+            audio = checked_local_voice_path(Path(profile.ref_audio_path), base=workspace_root)
+        except (OSError, ValueError):
+            issues.append("reference_unavailable")
+        if not profile.ref_audio_sha256 or profile.ref_audio_sha256 == ZERO_SHA256:
+            issues.append("invalid_v14_integrity")
+        if profile.ref_text_path:
+            try:
+                transcript = checked_local_voice_path(Path(profile.ref_text_path), base=workspace_root)
+            except (OSError, ValueError):
+                issues.append("reference_text_unavailable")
+        if audio is not None and "invalid_v14_integrity" not in issues and (
+            not profile.ref_text_path or transcript is not None
+        ):
+            try:
+                _read_clone_reference(audio, profile.ref_audio_sha256, transcript, profile.ref_text)
+            except QwenTtsError as error:
+                issues.append(error.code)
+
+    try:
+        model = checked_local_voice_path(Path(profile.model), base=config_path.parent, directory=True)
+        for filename in ("config.json", "generation_config.json", "speech_tokenizer/config.json"):
+            checked_local_voice_path(model / filename)
+        _check_model_files(model)
+        for folder in (model, model / "speech_tokenizer"):
+            _check_model_weights(folder)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        issues.append("local_voice_model_required")
+    if issues:
+        return None, issues
+    resolved = replace(
+        profile, model=str(model), ref_audio_path=str(audio) if audio else "",
+        ref_text_path=str(transcript) if transcript else "",
+    )
+    return replace(
+        config, tts_backend="qwen_tts",
+        qwen_tts=replace(qwen, profile=V14_PROFILE, profiles=qwen.profiles | {V14_PROFILE: resolved}),
+    ), []
+
+
+def _qwen_runtime_error(error: Exception, device: str, code: str, message: str) -> QwenTtsError:
+    cuda = getattr(sys.modules.get("torch"), "cuda", None)
+    if device.startswith("cuda") and isinstance(error, getattr(cuda, "OutOfMemoryError", ())):
+        return QwenTtsError("cuda_out_of_memory", "Qwen3-TTS ran out of CUDA memory")
+    return QwenTtsError(code, message)
+
+
 class Qwen3TtsEngine:
     """Optional Qwen3-TTS adapter that keeps model work behind synthesis."""
 
@@ -410,6 +564,7 @@ class Qwen3TtsEngine:
         dsp: VoiceDspConfig | None = None,
         model_instance: object | None = None,
         model_loader: Callable[..., object] | None = None,
+        local_files_only: bool = False,
     ) -> None:
         if isinstance(model, str):
             self.model_name = model
@@ -434,6 +589,7 @@ class Qwen3TtsEngine:
         self.ref_text = ref_text
         self.dsp = dsp
         self._model_loader = model_loader
+        self._local_files_only = local_files_only
         self._clone_prompt: object | None = None
 
     def synthesize(
@@ -448,7 +604,6 @@ class Qwen3TtsEngine:
         if not isinstance(text, str) or not text.strip():
             raise VoicePipelineError("Qwen3-TTS text must not be empty")
         try:
-            model = self._load_model()
             resolved_language = self._resolve_language(language or self.language)
             resolved_style = self.instruct if instruct is None else instruct
             if style is not None:
@@ -462,13 +617,14 @@ class Qwen3TtsEngine:
                     raise VoicePipelineError(
                         "Qwen3-TTS style overrides require voice_design mode"
                     )
-                generated = model.generate_voice_clone(
+                prompt = self._get_clone_prompt()
+                generated = self._load_model().generate_voice_clone(
                     text=text,
                     language=resolved_language,
-                    voice_clone_prompt=self._get_clone_prompt(model),
+                    voice_clone_prompt=prompt,
                 )
             else:
-                generated = model.generate_voice_design(
+                generated = self._load_model().generate_voice_design(
                     text=text,
                     language=resolved_language,
                     instruct=resolved_style,
@@ -477,44 +633,34 @@ class Qwen3TtsEngine:
             audio = _float_samples_to_pcm16_wav(samples, sample_rate)
             if self.dsp is not None and self.dsp.enabled:
                 audio = process_v14_dsp(audio, self.dsp)
+            elif self.profile == V14_PROFILE:
+                audio = _ensure_v14_pcm_tail(audio)
             return audio
         except VoicePipelineError:
             raise
-        except Exception:
-            raise VoicePipelineError("Qwen3-TTS synthesis failed") from None
+        except VoiceDependencyError:
+            raise QwenTtsError("dsp_unavailable", "V14 DSP dependencies are unavailable") from None
+        except Exception as error:
+            raise _qwen_runtime_error(
+                error, self.device, "qwen_synthesis_failed", "Qwen3-TTS synthesis failed"
+            ) from None
 
-    def _get_clone_prompt(self, model: object) -> object:
+    def _get_clone_prompt(self) -> object:
         if self._clone_prompt is not None:
             return self._clone_prompt
-        if self.ref_audio_path is None or not self.ref_audio_path.is_file():
-            raise VoicePipelineError("Qwen3-TTS reference audio is unavailable")
-        try:
-            audio_hash = sha256(self.ref_audio_path.read_bytes()).hexdigest()
-        except OSError:
-            raise VoicePipelineError(
-                "Qwen3-TTS reference audio is unavailable"
-            ) from None
-        if self.ref_audio_sha256 and audio_hash != self.ref_audio_sha256:
-            raise VoicePipelineError("Qwen3-TTS reference audio integrity check failed")
-        reference_text = self.ref_text
-        if self.ref_text_path is not None:
-            if reference_text:
-                raise VoicePipelineError("Qwen3-TTS reference text is ambiguous")
-            try:
-                reference_text = self.ref_text_path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                raise VoicePipelineError(
-                    "Qwen3-TTS reference text is unavailable"
-                ) from None
+        reference_text = _read_clone_reference(
+            self.ref_audio_path, self.ref_audio_sha256, self.ref_text_path, self.ref_text,
+        )
+        model = self._load_model()
         try:
             self._clone_prompt = model.create_voice_clone_prompt(
                 ref_audio=str(self.ref_audio_path),
                 ref_text=reference_text or None,
                 x_vector_only_mode=not bool(reference_text),
             )
-        except Exception:
-            raise VoicePipelineError(
-                "Qwen3-TTS clone prompt could not be created"
+        except Exception as error:
+            raise _qwen_runtime_error(
+                error, self.device, "clone_prompt_failed", "Qwen3-TTS clone prompt could not be created"
             ) from None
         return self._clone_prompt
 
@@ -529,16 +675,16 @@ class Qwen3TtsEngine:
                     dtype=self.dtype,
                     attn_implementation=self.attn_implementation,
                 )
-            except Exception:
-                raise VoicePipelineError(
-                    "Qwen3-TTS model could not be loaded"
+            except Exception as error:
+                raise _qwen_runtime_error(
+                    error, self.device, "qwen_model_load_failed", "Qwen3-TTS model could not be loaded"
                 ) from None
             return self._model
         try:
             import torch
             from qwen_tts import Qwen3TTSModel
-        except (ImportError, ModuleNotFoundError):
-            raise VoicePipelineError("Qwen3-TTS backend is unavailable") from None
+        except (ImportError, OSError):
+            raise QwenTtsError("qwen_backend_unavailable", "Qwen3-TTS backend is unavailable") from None
 
         resolved_dtype = getattr(torch, self.dtype, None)
         if resolved_dtype is None:
@@ -549,9 +695,12 @@ class Qwen3TtsEngine:
                 device_map=self.device,
                 dtype=resolved_dtype,
                 attn_implementation=self.attn_implementation,
+                local_files_only=self._local_files_only,
             )
-        except Exception:
-            raise VoicePipelineError("Qwen3-TTS model could not be loaded") from None
+        except Exception as error:
+            raise _qwen_runtime_error(
+                error, self.device, "qwen_model_load_failed", "Qwen3-TTS model could not be loaded"
+            ) from None
         return self._model
 
     @classmethod
@@ -579,6 +728,7 @@ def build_tts_engine(
     piper_model_path: str | Path | None = None,
     qwen_model: object | None = None,
     qwen_model_loader: Callable[..., object] | None = None,
+    local_files_only: bool = False,
 ) -> TtsEngine:
     """Resolve the configured TTS adapter without importing optional backends."""
     if config.tts_backend == "piper":
@@ -604,6 +754,7 @@ def build_tts_engine(
             dsp=config.dsp,
             model_instance=qwen_model,
             model_loader=qwen_model_loader,
+            local_files_only=local_files_only,
         )
     raise VoicePipelineError("configured TTS backend is unavailable")
 
@@ -898,17 +1049,38 @@ def _float_samples_to_pcm16_wav(samples: object, sample_rate: int) -> bytes:
     except (OverflowError, TypeError, ValueError):
         raise VoicePipelineError("Qwen3-TTS returned invalid audio") from None
 
+    return _mono_pcm16_wav(pcm, sample_rate)
+
+
+def _mono_pcm16_wav(pcm: bytes | bytearray, sample_rate: int) -> bytes:
     output = BytesIO()
     with wave.open(output, "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(bytes(pcm))
+        wav_file.setparams((1, 2, sample_rate, 0, "NONE", ""))
+        wav_file.writeframes(pcm)
     return output.getvalue()
 
 
+def _ensure_v14_pcm_tail(audio: bytes) -> bytes:
+    """Top up to 150 ms of quiet PCM for V14 playback with DSP disabled."""
+    with wave.open(BytesIO(audio), "rb") as wav_file:
+        rate = wav_file.getframerate()
+        frames = wav_file.getnframes()
+        minimum_tail = round(rate * .15)
+        wav_file.setpos(max(0, frames - minimum_tail))
+        tail = wav_file.readframes(minimum_tail)
+        quiet_frames = 0
+        # Count quiet source samples below approximately -60 dBFS.
+        for (sample,) in iter_unpack("<h", tail):
+            quiet_frames = quiet_frames + 1 if abs(sample) <= 32 else 0
+        if quiet_frames == minimum_tail:
+            return audio
+        wav_file.rewind()
+        pcm = wav_file.readframes(frames)
+    return _mono_pcm16_wav(pcm + bytes(2 * (minimum_tail - quiet_frames)), rate)
+
+
 def process_v14_dsp(audio_bytes: bytes, config: VoiceDspConfig) -> bytes:
-    """Apply the fixed V14 DSP v1.0.0 chain entirely in memory."""
+    """Apply V14 DSP in memory, preserving the ending and appending PCM silence."""
     if not isinstance(audio_bytes, bytes) or not audio_bytes:
         raise VoicePipelineError("DSP input must be a non-empty PCM16 WAV")
     try:
@@ -938,9 +1110,9 @@ def process_v14_dsp(audio_bytes: bytes, config: VoiceDspConfig) -> bytes:
             "numpy is unavailable; install a voice extra"
         ) from error
 
-    samples = np.frombuffer(raw_samples, dtype="<i2").astype(np.float64)
-    samples = samples.reshape(-1, channels).mean(axis=1) / 32768.0
-    samples -= float(samples.mean())
+    source = np.frombuffer(raw_samples, dtype="<i2").reshape(-1, channels).mean(axis=1)
+    source /= 32768.0
+    samples = source - float(source.mean())
     padding = max(1, round(sample_rate * config.reflective_padding_ms / 1000.0))
     padded = np.pad(samples, (padding, padding), mode="reflect")
 
@@ -984,14 +1156,27 @@ def process_v14_dsp(audio_bytes: bytes, config: VoiceDspConfig) -> bytes:
     if peak > ceiling:
         processed *= ceiling / peak
 
+    # The compressor can still be releasing as the last, quieter syllable plays.
+    # Blend back to the source before that syllable, including when Qwen already
+    # returned trailing silence. Keep the ceiling on both sides of the blend.
+    active = np.flatnonzero(np.abs(source) > 32 / 32768.0)
+    voice_end = int(active[-1]) + 1 if active.size else frame_count
+    protected_frames = max(1, round(sample_rate * config.release_ms / 1000.0))
+    protected_start = max(0, voice_end - protected_frames)
+    blend_frames = min(protected_start, round(sample_rate * config.attack_ms / 1000.0))
+    blend_start = protected_start - blend_frames
+    source_tail = source[blend_start:]
+    tail_peak = float(np.max(np.abs(source_tail)))
+    if tail_peak > ceiling:
+        source_tail = source_tail * (ceiling / tail_peak)
+    weights = np.linspace(0.0, 1.0, blend_frames, endpoint=False)
+    processed[blend_start:protected_start] *= 1.0 - weights
+    processed[blend_start:protected_start] += source_tail[:blend_frames] * weights
+    processed[protected_start:] = source_tail[blend_frames:]
+
     pcm = np.rint(np.clip(processed, -1.0, 1.0) * 32767.0).astype("<i2")
-    output = BytesIO()
-    with wave.open(output, "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(sample_rate)
-        wav_file.writeframes(pcm.tobytes())
-    return output.getvalue()
+    silence = bytes(2 * round(sample_rate * 0.25))
+    return _mono_pcm16_wav(pcm.tobytes() + silence, sample_rate)
 
 
 def _decode_wav_to_16k_mono_float32(audio_bytes: bytes):

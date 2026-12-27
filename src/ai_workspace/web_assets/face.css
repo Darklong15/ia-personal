@@ -18,7 +18,7 @@ section { margin-bottom: 18px; }
 button { color: inherit; background: #1a272d; border: 1px solid #43606b;
   border-radius: 5px; padding: 5px 9px; cursor: pointer; font: inherit; }
 button[aria-pressed="true"] { background: #16464d; border-color: #38F2FF; }
-button:focus-visible, input:focus-visible { outline: 2px solid #38F2FF; }
+button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid #38F2FF; }
 label.slider { display: grid; grid-template-columns: 1fr auto; gap: 4px; margin: 10px 0; }
 label.slider input { grid-column: 1 / -1; margin: 0; width: 100%; }
 input { accent-color: #38F2FF; }
@@ -31,7 +31,52 @@ select { color: inherit; background: #1a272d; border: 1px solid #43606b;
   gap: 8px 12px; margin: 10px 0; }
 .style-grid label { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
 .style-grid .wide { grid-column: 1 / -1; }
+.style-grid label.pack-tint-toggle { justify-content: flex-start; gap: 8px; }
+.pack-tint-toggle input { flex: 0 0 auto; margin: 0; }
 .style-grid input[type="color"] { width: 32px; padding: 0; }
 #pack-note { color: #b9ccd3; }
 #style-status { color: #ffb295; }
 #status { min-height: 1.3em; margin: 8px 0; color: #ffb295; }
+#profile-note { margin: 0; color: #b9ccd3; font-size: .85rem; line-height: 1.4; }
+
+.pack-gallery { display: grid; grid-template-columns: repeat(auto-fill,minmax(105px,1fr)); gap: 8px; }
+.pack-card { display: grid; gap: 4px; text-align: center; overflow-wrap: anywhere; }
+.pack-card small, .studio-note { font-size: .85rem; }
+.pack-preview { position: relative; display: block; aspect-ratio: 1; background: #000; border-radius: 5px; overflow: hidden; }
+.pack-preview img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.studio-note { color: #ffb295; }
+
+#fps-monitor { margin: 6px 0; font-size: .8rem; color: #b9ccd3; font-variant-numeric: tabular-nums; }
+#fps-monitor:not([hidden]) { display: block; }
+#avatar-profile-status:empty { display: none; }
+
+.studio-toolbar { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.studio-toolbar button:disabled { opacity: .5; cursor: default; }
+#layer-editor { margin-block: 16px; }
+#layer-editor-title { font-size: 1rem; margin: 0; }
+.layer-budget { font-size: .85rem; margin: 6px 0; }
+.layer-workspace { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 225px), 1fr));
+  align-items: start; gap: 8px; margin-block: 8px; }
+#layer-preview { width: min(100%, 240px, 35dvh); height: auto; aspect-ratio: 1; border-radius: 8px; }
+.layer-list { display: grid; gap: 8px; list-style: none; margin: 0; padding: 2px 8px 2px 2px;
+  max-height: min(40dvh, 26rem); overflow: auto; }
+.layer-list fieldset { border: 1px solid var(--edge, #43606b); border-radius: 8px; margin: 0; min-width: 0; }
+.layer-list legend { overflow-wrap: anywhere; }
+.layer-list .slider { margin: 4px 0; }
+.layer-list .layer-status { color: var(--warning, #ffcc9f); font-size: .85rem; margin: 4px 0; }
+.layer-list summary { cursor: pointer; margin-top: 6px; }
+.layer-list summary:focus-visible { outline: 2px solid var(--accent, #38F2FF); }
+.layer-list .layer-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.layer-list button:disabled, #reset-layers:disabled { opacity: .5; cursor: default; }
+.studio-profiles, .import-review { border: 1px solid #43606b; border-radius: 8px; padding: 10px; margin: 12px 0; }
+.studio-profiles summary { cursor: pointer; font-weight: 600; }
+.studio-profiles label { display: grid; grid-template-columns: 5em minmax(0,1fr); align-items: center; gap: 6px; margin-top: 10px; }
+.studio-profiles input { min-width: 0; color: inherit; background: #1a272d; border: 1px solid #43606b; border-radius: 5px; padding: 5px; font: inherit; }
+.import-review p { margin: 6px 0; overflow-wrap: anywhere; font-size: .9rem; }
+#import-warnings { color: #ffb295; }
+.companion-dock { background: #101619; }
+.dock-frame { box-sizing: border-box; width: 100vw; height: 100dvh; max-width: none; padding: 0; display: grid; place-items: center; position: relative; }
+.dock-frame canvas { width: min(100vw, 100dvh); height: min(100vw, 100dvh); }
+.dock-overlay { position: absolute; bottom: 6px; right: 6px; text-align: right; }
+.dock-overlay button, #dock-details { background: #101619ee; color: #e6fbff; padding: 4px 8px; font-size: .8rem; border-radius: 5px; }
+#dock-details:not([hidden]) { display: grid; gap: 3px; margin-top: 4px; }

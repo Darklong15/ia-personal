@@ -71,9 +71,9 @@ Audio y transcripciones existen sólo en memoria durante el procesamiento: no
 actives volcados, registros crudos ni archivos temporales que los persistan. Los
 comandos de voz aceptados por la API se limitan a intents de solo lectura.
 
-## Operación local de v0.5.0
+## Operación local de v0.6.0
 
-### Voz neuronal opcional
+### Voz local con Piper y V14
 
 Instala `[voice-gpu]` en un entorno con GPU compatible y modelos preparados
 localmente. Para usar también el micrófono Push-to-Talk, instala `[voice]`,
@@ -82,19 +82,37 @@ que incluye `sounddevice` y `faster-whisper`.
 ```bash
 python -m pip install -e ".[voice-gpu]"
 python -m ai_workspace.cli voice-status
+python -m ai_workspace.cli voice-status --probe-v14
 ```
 
 Conserva la referencia V14 en almacenamiento local fuera de Git. Configura la
 ruta y el SHA-256 esperado de esa copia en la configuración local de voz y
 verifícalos antes de seleccionar `--voice v14`. Una referencia ausente o con
 hash distinto bloquea la clonación. Audio, transcripciones y procesamiento
-DSP se mantienen en RAM. Piper sigue siendo el backend predeterminado.
+DSP se mantienen en RAM. La configuración base usa Piper. Puedes activarlo
+en el chat con `chat-ui --voice piper`.
+
+Para V14, `chat-ui` y `voice-status` usan `.ai-workspace/voice.local.toml`
+si existe. Cuando falta, usan `config/voice.toml`. Para dar prioridad a otro
+TOML, usa `chat-ui --voice-config` o `voice-status --config`. En el perfil
+`v14_fusion_equilibrada`, apunta `model` al directorio local de Qwen3-TTS Base
+en modo `voice_clone`, con los pesos y el subdirectorio `speech_tokenizer`. Las rutas relativas del modelo se resuelven
+desde el TOML y las de la referencia desde la raíz del proyecto.
+
+`voice-status` muestra los bloqueos de configuración en `v14.issues`.
+`--probe-v14` ejecuta una síntesis corta en RAM con el dispositivo configurado
+para comprobar que el modelo arranca y que hay memoria suficiente en ese
+momento. Si `v14.probe` devuelve `ok`, puedes iniciar el chat con `--voice v14`.
+Con DSP habilitado, V14 protege la última sílaba y añade 250 ms de silencio al
+WAV. El lip-sync web toma la amplitud del WAV de Piper o V14 y usa el mismo
+reloj de `AudioContext` que la reproducción.
 
 ### Simulador, chat y archivos locales
 
-Enlaza `face-simulate` y `chat-ui` estrictamente a `127.0.0.1`. Usa puertos
-distintos si corres ambos a la vez. Mantén ambos servicios fuera de túneles,
-proxies inversos y redirecciones de puertos.
+Enlaza `face-simulate` y `chat-ui` estrictamente a `127.0.0.1`. Ambos usan
+`8766` por defecto. Para ejecutarlos a la vez, asigna puertos distintos, por
+ejemplo `8765` al simulador y `8766` al chat. Mantén ambos servicios fuera de
+túneles, proxies inversos y redirecciones de puertos.
 
 ```bash
 python -m ai_workspace.cli face-simulate --host 127.0.0.1 --port 8765
@@ -108,7 +126,13 @@ python -m ai_workspace.cli chat-ui --host 127.0.0.1 --port 8766 --voice off
   con `/memory` en `chat-live`. Usa `/forget` para retirar notas en terminal.
 - Coloca los Character Packs 2D de confianza en `.ai-workspace/face/packs/`
   o señala un directorio local con `--packs-dir`. Mantén los packs fuera de
-  Git y revisa su procedencia antes de cargarlos.
+  Git y revisa su procedencia antes de cargarlos. La instalación local de
+  referencia para este corte tiene cinco packs v2: `anime_violet_v2`,
+  `chibi_spark_v2`, `cosmic_star_v2`, `cyber_hud_v2` y `shonen_v2_demo`.
+  Ejecuta `python -m ai_workspace.cli face-packs validate` para comprobar el
+  inventario y los manifiestos de tu instalación. Avatar Studio permite
+  editar capas v2 desde **Apariencia**. Consulta el
+  [formato de packs y perfiles](character-packs-v2.md).
 - Prepara localmente los modelos de Ollama y, si se usa el micrófono, los
   modelos de transcripción antes de operar offline. Inicia Ollama por separado
   en loopback.

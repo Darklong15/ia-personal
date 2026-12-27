@@ -12,19 +12,26 @@ from pathlib import Path
 import socket
 from socketserver import TCPServer
 from threading import Lock
+from time import perf_counter
 from types import MappingProxyType
-from urllib.parse import quote, unquote
+from urllib.parse import unquote
 
+from .lip_sync import (
+    LIP_SYNC_DEMO_PATH, LIP_SYNC_PATH, LIP_SYNC_PLAYBACK_PATH, LIP_SYNC_WAV_PATH, MAX_TRACK_BYTES,
+    MouthTrack, MouthTrackStore, valid_playback_id,
+)
 from .face_style import (
-    DEFAULT_PACKS_DIR,
     EYE_SHAPES,
     EYEWEAR_STYLES,
     FACE_STYLE_PRESETS,
     HEADWEAR_STYLES,
+    PERFORMANCE_PROFILES,
     STYLE_RANGES,
     CharacterPackRegistry,
+    AvatarStudioState, AvatarStudioStore, MAX_PROFILE_BYTES, neutral_pack_style, _layer_overrides,
     FaceStyleConfig,
     FaceStyleError,
+    layer_render_policy,
 )
 
 from .voice_emotion import (
@@ -38,10 +45,17 @@ from .voice_emotion import (
 DEFAULT_FACE_HOST = "127.0.0.1"
 DEFAULT_FACE_PORT = 8766
 MAX_EXPRESSION_BYTES = 1024
+_MAX_POST_DRAIN_BYTES = 64 * 1024
+_POST_DRAIN_TIMEOUT = 1.0
 _EXPRESSION_PATH = "/api/expression"
 _STYLE_PATH = "/api/style"
+_PROFILE_EXPORT = "/api/style/profile/export"
+_PROFILE_IMPORT = "/api/style/profile/import"
+_PROFILE_PREVIEW = "/api/style/profile/preview"
+_NAMED_PATHS = {"/api/style/profile/" + action: action for action in ("save", "apply", "delete")}
+_STYLE_POSTS = {_STYLE_PATH, _PROFILE_IMPORT, _PROFILE_PREVIEW, *_NAMED_PATHS}
 _PACKS_PATH = "/api/packs/"
-_MAX_STYLE_BYTES = 1024
+_MAX_STYLE_BYTES = 8192
 _DEFAULT_EXPRESSION = create_expression_state(operational_state="idle")
 
 
@@ -101,7 +115,8 @@ class FaceSimulatorConfig:
     port: int = DEFAULT_FACE_PORT
     expression: ExpressionStateContract = _DEFAULT_EXPRESSION
     style: FaceStyleConfig = FACE_STYLE_PRESETS["cyber_cyan"]
-    packs_dir: Path | str = DEFAULT_PACKS_DIR
+    packs_dir: Path | str | None = None
+    state_dir: Path | str | None = None
 
     def __post_init__(self) -> None:
         if type(self.host) is not str or self.host not in ("127.0.0.1", "::1"):
@@ -112,7 +127,9 @@ class FaceSimulatorConfig:
             raise FaceSimulatorError("initial expression is invalid")
         if type(self.style) is not FaceStyleConfig:
             raise FaceSimulatorError("initial style is invalid")
-        if not isinstance(self.packs_dir, (str, Path)):
+        if self.state_dir is not None and not isinstance(self.state_dir, (str, Path)):
+            raise FaceSimulatorError("state directory is invalid")
+        if self.packs_dir is not None and not isinstance(self.packs_dir, (str, Path)):
             raise FaceSimulatorError("packs directory is invalid")
 
     @property
@@ -157,10 +174,13 @@ def _parse_style(body: bytes, current: FaceStyleConfig) -> FaceStyleConfig:
         raise FaceStyleError("invalid style fields")
     preset = data.get("preset")
     baseline = FACE_STYLE_PRESETS.get(preset, current) if type(preset) is str else current
-    style = FaceStyleConfig.from_dict(baseline.to_dict() | data)
+    style = FaceStyleConfig.from_dict(
+        baseline.to_dict() | {"performance_profile": current.performance_profile,
+                              "show_fps": current.show_fps} | data
+    )
     reference = FACE_STYLE_PRESETS.get(style.preset)
     if reference is not None and replace(
-        style, render_mode="eyes", pack_id=None
+        style, render_mode="eyes", pack_id=None, performance_profile="desktop", show_fps=False
     ) != reference:
         style = replace(style, preset="custom")
     return style
@@ -181,12 +201,18 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         self._json(code, {"error": "invalid request"})
 
     def _send(self, status: int, content_type: str, body: bytes) -> None:
+        if self.command == "POST" and status in {400, 403, 413}:
+            self._drain_rejected_post()
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if self.path == _PROFILE_EXPORT and status == 200:
+            self.send_header("Content-Disposition", 'attachment; filename="avatar-studio-profile.json"')
         self.send_header("X-Content-Type-Options", "nosniff")
-        if content_type.startswith("image/"):
+        if content_type.startswith("image/") or self.path.partition("?")[0] in {
+            LIP_SYNC_PATH, LIP_SYNC_DEMO_PATH, LIP_SYNC_PLAYBACK_PATH, LIP_SYNC_WAV_PATH,
+        }:
             self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         if content_type == "image/svg+xml":
             policy = "default-src 'none'; style-src 'unsafe-inline'"
@@ -196,7 +222,7 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
                 "style-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'"
             )
             if content_type.startswith("text/html"):
-                if self.external_page_assets:
+                if self.external_page_assets or self.path == "/companion":
                     policy = (
                         "default-src 'none'; script-src 'self'; style-src 'self'; "
                         "connect-src 'self'; img-src 'self'; frame-ancestors 'none'; "
@@ -212,6 +238,44 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
     def _json(self, status: int, data: dict[str, object]) -> None:
         self._send(status, "application/json", json.dumps(data).encode("ascii"))
 
+    def _read_post_body(self, size: int) -> bytes:
+        self._post_body_read = True
+        return self.rfile.read(size)
+
+    def _drain_rejected_post(self) -> None:
+        headers = getattr(self, "headers", None)
+        if headers is None or getattr(self, "_post_body_read", False) or headers.get_all("Transfer-Encoding") is not None:
+            return
+        lengths = headers.get_all("Content-Length", [])
+        if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
+            return
+        digits = lengths[0].lstrip("0")
+        if not digits or len(digits) > len(str(_MAX_POST_DRAIN_BYTES)):
+            return
+        pending = int(digits)
+        if pending > _MAX_POST_DRAIN_BYTES:
+            return
+        # Read only well-framed bytes. A deadline also bounds slow uploads that
+        # send a few bytes at a time under the normal per-read socket timeout.
+        self._post_body_read = True
+        self.close_connection = True
+        previous_timeout = self.connection.gettimeout()
+        deadline = perf_counter() + _POST_DRAIN_TIMEOUT
+        try:
+            while pending:
+                remaining = deadline - perf_counter()
+                if remaining <= 0:
+                    break
+                self.connection.settimeout(remaining)
+                chunk = self.rfile.read1(min(pending, 8192))
+                if not chunk:
+                    break
+                pending -= len(chunk)
+        except OSError:
+            pass
+        finally:
+            self.connection.settimeout(previous_timeout)
+
     def _valid_authority(self) -> bool:
         # Reject browser requests to aliases, including DNS rebinding.
         authorities = [self.server.authority]
@@ -224,10 +288,31 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             self.send_error(400)
         elif self.path == "/":
             self._send(200, "text/html; charset=utf-8", _HTML)
+        elif self.path == "/companion":
+            self._send(200, "text/html; charset=utf-8", _COMPANION_HTML)
+        elif self.path == "/assets/companion.js":
+            self._send(200, "text/javascript; charset=utf-8", _COMPANION_JS)
+        elif self.path == "/assets/face.css":
+            self._send(200, "text/css; charset=utf-8", _web_asset("face.css").encode("utf-8"))
         elif self.path == _EXPRESSION_PATH:
             self._json(200, self.server.expression.to_dict())
-        elif self.path == _STYLE_PATH:
-            self._send_style(self.server.style)
+        elif self.path.partition("?")[0] == LIP_SYNC_PATH:
+            _, separator, query = self.path.partition("?")
+            known_id = query.removeprefix("playback_id=")
+            origins = self.headers.get_all("Origin")
+            if (origins is not None and origins != [self.server.url]) or (
+                separator and (not query.startswith("playback_id=") or not valid_playback_id(known_id))
+            ):
+                self.send_error(400)
+            else:
+                self._json(200, self.server.mouth_tracks.snapshot(known_id if separator else None))
+        elif self.path in (_STYLE_PATH, _PROFILE_EXPORT):
+            with self.server.style_lock:
+                self.server.refresh_studio()
+                if self.path == _PROFILE_EXPORT:
+                    self._json(200, self.server.studio.to_dict())
+                else:
+                    self._send_style(self.server.style)
         elif self.path.startswith(_PACKS_PATH):
             self._serve_pack(self.path.removeprefix(_PACKS_PATH))
         else:
@@ -237,14 +322,19 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         if not self._valid_authority():
             self.send_error(400)
             return
-        if self.path not in (_EXPRESSION_PATH, _STYLE_PATH):
+        lip_sync = self.path in {LIP_SYNC_PATH, LIP_SYNC_DEMO_PATH}
+        if self.path not in {_EXPRESSION_PATH, *_STYLE_POSTS} and (not lip_sync or self.external_page_assets):
             self.send_error(404)
             return
-        limit = _MAX_STYLE_BYTES if self.path == _STYLE_PATH else MAX_EXPRESSION_BYTES
+        limit = (MAX_PROFILE_BYTES if self.path in (_PROFILE_IMPORT, _PROFILE_PREVIEW) else
+                 MAX_TRACK_BYTES if lip_sync else
+                 _MAX_STYLE_BYTES if self.path in _STYLE_POSTS else MAX_EXPRESSION_BYTES)
         origins = self.headers.get_all("Origin")
         lengths = self.headers.get_all("Content-Length", [])
         if (
-            (origins is not None and origins != [self.server.url])
+            (not lip_sync and origins is not None and origins != [self.server.url])
+            or (self.path in {_PROFILE_IMPORT, _PROFILE_PREVIEW, *_NAMED_PATHS} and origins != [self.server.url])
+            or len(self.headers.get_all("Content-Type", [])) != 1
             or self.headers.get_all("Transfer-Encoding") is not None
             or self.headers.get_content_type() != "application/json"
             or len(lengths) != 1
@@ -255,24 +345,72 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         size = int(lengths[0])
+        if lip_sync and origins != [self.server.url]:
+            self.send_error(400)
+            return
         if not 0 < size <= limit:
             self.send_error(400)
             return
         try:
-            body = self.rfile.read(size)
+            body = self._read_post_body(size)
             if len(body) != size:
                 raise ValueError("incomplete request")
-            if self.path == _STYLE_PATH:
+            if lip_sync:
+                data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+                if type(data) is not dict:
+                    raise ValueError("invalid playback data")
+                if self.path == LIP_SYNC_DEMO_PATH:
+                    if data:
+                        raise ValueError("invalid demo request")
+                    track = self.server.mouth_tracks.demo()
+                    if track is None:
+                        self._json(409, {"error": "playback in progress"})
+                    else:
+                        self._json(200, {"track": track.to_dict() | {"elapsed_ms": 0}})
+                    return
+                elif data.keys() == {"playback_id", "started_at"}:
+                    playback_id, started_at = data["playback_id"], data["started_at"]
+                    if (not valid_playback_id(playback_id) or type(started_at) not in (int, float)
+                        or not 0 <= started_at <= perf_counter()):
+                        raise ValueError("invalid playback clear")
+                    self.server.mouth_tracks.clear(playback_id, started_at=started_at)
+                else:
+                    self.server.mouth_tracks.publish(MouthTrack.from_dict(data))
+                self._json(200, {"ok": True})
+                return
+            if self.path == _PROFILE_PREVIEW:
+                preview = AvatarStudioState.parse(body)
+                self._json(200, preview.preview(self.server.packs))
+                return
+            if self.path in _STYLE_POSTS:
                 with self.server.style_lock:
-                    style = _parse_style(body, self.server.style)
-                    # A valid slug with an unavailable pack degrades to eyes.
-                    # Malformed style fields are rejected during parsing.
-                    style = self.server.packs.effective_style(style)
-                    self.server.style = style
-                self._send_style(style)
+                    self.server.refresh_studio()
+                    if self.path == _PROFILE_IMPORT:
+                        studio = AvatarStudioState.parse(body)
+                        warnings = studio.reconcile(self.server.packs, validate_layers=True)
+                        studio.remember()
+                    elif self.path in _NAMED_PATHS:
+                        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+                        if type(data) is not dict or data.keys() != {"name", "pack_id"}:
+                            raise FaceStyleError("invalid named profile request")
+                        studio = AvatarStudioState.parse(json.dumps(self.server.studio.to_dict()).encode("ascii"))
+                        studio.named_action(_NAMED_PATHS[self.path], data["name"], data["pack_id"],
+                                            self.server.packs.load(studio.style.pack_id))
+                        warnings = []
+                    else:
+                        studio = self.server.updated_studio(body)
+                        warnings = []
+                    self.server.store.save(studio)
+                    self.server.studio = studio
+                    self.server.style = studio.style
+                    payload = self._style_payload(studio.style)
+                    if self.path == _PROFILE_IMPORT:
+                        payload["warnings"] = warnings
+                        payload["profile"] = studio.to_dict()
+                self._json(200, payload)
                 return
             expression = _parse_expression(body)
-        except (ValueError, RecursionError, TimeoutError):
+        except (ValueError, RecursionError, OSError, RuntimeError):
             self.send_error(400)
             return
         # Replacing a single immutable contract also gives GET a coherent snapshot.
@@ -284,16 +422,21 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         self._json(200, self._style_payload(style))
 
     def _style_payload(self, style: FaceStyleConfig) -> dict[str, object]:
-        packs = self.server.packs.list_packs()
-        if style.render_mode == "pack" and all(pack.pack_id != style.pack_id for pack in packs):
+        packs, diagnostics = self.server.packs.studio_snapshot()
+        active_pack = next((pack for pack in packs if pack.pack_id == style.pack_id), None) if style.render_mode == "pack" else None
+        if style.render_mode == "pack" and active_pack is None:
             style = replace(style, render_mode="eyes", pack_id=None)
         return {
             "style": style.to_dict(),
+            "layer_overrides": self.server.studio.layer_overrides(active_pack),
             "presets": list(FACE_STYLE_PRESETS),
             "shapes": EYE_SHAPES,
             "eyewear_styles": EYEWEAR_STYLES,
             "headwear_styles": HEADWEAR_STYLES,
+            "performance_profiles": PERFORMANCE_PROFILES,
             "packs": [pack.to_dict() for pack in packs],
+            "packs_diagnostics": diagnostics,
+            "named_profiles": sorted(self.server.studio.named_profiles.get(self.server.studio.active_profile_key, {})),
         }
 
     def _serve_pack(self, path: str) -> None:
@@ -303,19 +446,7 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
             if pack is None:
                 self.send_error(404)
                 return
-            prefix = f"{_PACKS_PATH}{pack_id}/sprites/"
-            sprites = {emotion: pack.resolve_sprite(emotion) for emotion in EMOTION_CATALOG}
-            speaking = {
-                emotion: pack.resolve_sprite(emotion, speaking=True) for emotion in EMOTION_CATALOG
-            }
-            self._json(200, {
-                "sprites": {emotion: prefix + quote(filename) for emotion, filename in sprites.items()},
-                "speaking_sprites": {
-                    emotion: prefix + quote(filename)
-                    for emotion, filename in speaking.items()
-                    if filename != sprites[emotion]
-                },
-            })
+            self._json(200, pack.manifest_payload())
             return
 
         if len(parts) < 2 or parts[0] != "sprites":
@@ -342,18 +473,70 @@ class FaceSimulatorServer(ThreadingHTTPServer):
 
     request_handler = _FaceRequestHandler
 
-    def __init__(self, config: FaceSimulatorConfig) -> None:
+    def __init__(self, config: FaceSimulatorConfig, *, mouth_tracks: MouthTrackStore | None = None) -> None:
         self.config = config
         self.expression = config.expression
+        self.mouth_tracks = MouthTrackStore() if mouth_tracks is None else mouth_tracks
         self.packs = CharacterPackRegistry(config.packs_dir)
-        self.style = self.packs.effective_style(config.style)
+        self.store = AvatarStudioStore(self.packs, config.state_dir)
         self.style_lock = Lock()
+        self.refresh_studio()
         if config.host == "::1":
             self.address_family = socket.AF_INET6
         try:
             super().__init__((config.host, config.port), self.request_handler)
         except OSError:
             raise FaceSimulatorError("could not bind the local simulator") from None
+
+    def refresh_studio(self) -> None:
+        self.studio = self.store.load(self.config.style)
+        self.studio.reconcile(self.packs)
+        self.style = self.studio.style
+
+    def updated_studio(self, body: bytes) -> AvatarStudioState:
+        data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_fields)
+        if type(data) is not dict:
+            raise FaceStyleError("invalid style fields")
+        current = self.style
+        studio = AvatarStudioState(current, dict(self.studio.overrides), self.studio.named_profiles)
+        if data.keys() in ({"pack_id", "layer_edits"}, {"pack_id", "reset_layers"}):
+            if current.render_mode != "pack" or data["pack_id"] != current.pack_id:
+                raise FaceStyleError("active pack changed")
+            pack = self.packs.load(current.pack_id)
+            if pack is None or pack.render_mode != "layered":
+                raise FaceStyleError("layer editing requires a v2 pack")
+            if "layer_edits" in data:
+                studio.set_layers(pack, data["layer_edits"], patch=True)
+            elif data["reset_layers"] is True:
+                studio.set_layers(pack, {})
+            else:
+                raise FaceStyleError("invalid layer reset")
+        elif data == {"reset_pack_style": True} and type(data["reset_pack_style"]) is bool:
+            studio.style = neutral_pack_style(current, current.pack_id if current.render_mode == "pack" else None)
+        elif data.keys() - {"layer_overrides"} == FaceStyleConfig.__dataclass_fields__.keys():
+            layers = _layer_overrides(data.pop("layer_overrides")) if "layer_overrides" in data else None
+            studio.style = FaceStyleConfig.from_dict(data)
+            if layers is not None:
+                if studio.style.render_mode != "pack" and layers:
+                    raise FaceStyleError("layer editing requires a v2 pack")
+                pack = self.packs.load(studio.style.pack_id) if studio.style.render_mode == "pack" else None
+                if pack is not None:
+                    studio.set_layers(pack, layers)
+        else:
+            # Validate the original request before considering stored defaults.
+            candidate = _parse_style(body, current)
+            if candidate.render_mode == "pack" and candidate.pack_id != (
+                current.pack_id if current.render_mode == "pack" else None
+            ) and candidate.pack_id is not None:
+                baseline = neutral_pack_style(current, candidate.pack_id)
+                saved = dict(studio.overrides.get(candidate.pack_id, {}))
+                saved.pop("layer_overrides", None)
+                baseline = replace(baseline, **saved)
+                candidate = _parse_style(body, baseline)
+            studio.style = candidate
+        studio.reconcile(self.packs)
+        studio.remember()
+        return studio
 
     def server_bind(self) -> None:
         # HTTPServer.server_bind does a reverse hostname lookup via getfqdn().
@@ -396,7 +579,6 @@ __EXTRA_CSS__
 <div class="layout">
 __AVATAR_START__
 __FACE_SCREEN__
-__CANVAS_CONTROLS__
 __FACE_CONTROLS__
 __AVATAR_END__
 </div>
@@ -421,17 +603,33 @@ def render_face_script(
         .replace("__PAD_CATALOG__", json.dumps(dict(EMOTION_PAD)))
         .replace("__DEFAULT_STYLE__", json.dumps(FACE_STYLE_PRESETS["cyber_cyan"].to_dict()))
         .replace("__STYLE_RANGES__", json.dumps(dict(STYLE_RANGES)))
+        .replace("__LAYER_RENDER_POLICY__", json.dumps(layer_render_policy()))
         .replace("__BEFORE_FACE__", before_face)
     )
     if not start:
         return canvas_script
-    return canvas_script + f"\n{script}\napply(initial);\n{start_poll}\nrequestAnimationFrame(render);\n"
+    return canvas_script + f"\n{script}\napply(initial);\n{start_poll}\nstartLipSync();\nstartFaceRender();\n"
+
+
+def render_face_screen() -> str:
+    return _web_asset("face-screen.html").rstrip().replace(
+        "</figcaption>", '</figcaption>\n<output id="fps-monitor" hidden></output>'
+    )
+
+
+def render_face_controls(*, lip_sync_demo: bool = False) -> str:
+    button = ('\n<button type="button" id="lip-sync-demo">Probar sincronización de boca</button>'
+              if lip_sync_demo else "")
+    status = '<output id="lip-sync-demo-status" role="status"></output>' if lip_sync_demo else ""
+    return (_web_asset("face-controls.html").rstrip()
+            .replace("__LIP_SYNC_DEMO_BUTTON__", button)
+            .replace("__LIP_SYNC_DEMO_STATUS__", status))
 
 
 def render_face_page(
     *, css: str = "", avatar_start: str = "", avatar_end: str = "",
     script: str = "", start_poll: str = "poll();", title: str = "Digital eyes",
-    canvas_controls: str = "", before_face: str = "",
+    before_face: str = "",
 ) -> bytes:
     """Compose the standalone canvas and controls using trusted fragments."""
     return (
@@ -440,9 +638,8 @@ def render_face_page(
         .replace("__FACE_CSS__", _web_asset("face.css").rstrip())
         .replace("__EXTRA_CSS__", css)
         .replace("__AVATAR_START__", avatar_start)
-        .replace("__FACE_SCREEN__", _web_asset("face-screen.html").rstrip())
-        .replace("__CANVAS_CONTROLS__", canvas_controls)
-        .replace("__FACE_CONTROLS__", _web_asset("face-controls.html").rstrip())
+        .replace("__FACE_SCREEN__", render_face_screen())
+        .replace("__FACE_CONTROLS__", render_face_controls(lip_sync_demo=True))
         .replace("__AVATAR_END__", avatar_end)
         .replace("__FACE_JS__", render_face_script(
             script=script, start_poll=start_poll, before_face=before_face,
@@ -452,3 +649,24 @@ def render_face_page(
 
 
 _HTML = render_face_page()
+
+
+_COMPANION_HTML = b"""<!doctype html>
+<html lang="es"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Companion Dock | IA Personal</title>
+<link rel="stylesheet" href="/assets/face.css">
+<script defer src="/assets/companion.js"></script></head>
+<body class="companion-dock">
+<main class="dock-frame">
+<canvas width="240" height="240" aria-label="Avatar"></canvas>
+<div class="dock-overlay">
+<button type="button" id="dock-toggle" aria-pressed="false">Estado</button>
+<div id="dock-details" hidden>
+<output id="dock-state" role="status"></output>
+<output id="fps-monitor" hidden></output>
+</div>
+</div>
+</main>
+</body></html>"""
+_COMPANION_JS = render_face_script(start=False).encode("utf-8")
