@@ -8,12 +8,14 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from ai_workspace.cli import main
+from ai_workspace import face_style
 from ai_workspace.approval_records import (
     ApprovalAuthority,
     ApprovalScope,
@@ -24,6 +26,48 @@ from ai_workspace.local_llm_execution import LocalLlmHttpResponse
 
 
 class CliTests(unittest.TestCase):
+    def test_default_face_pack_validation_in_clean_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve()
+            module = project / "src" / "ai_workspace" / "face_style.py"
+            module.parent.mkdir(parents=True)
+            (project / "pyproject.toml").touch()
+            local = project / ".ai-workspace" / "face" / "packs"
+            bundled = project / "examples" / "character-packs"
+            source = Path(__file__).resolve().parents[1] / "examples" / "character-packs"
+            shutil.copytree(source, bundled)
+
+            def validate(*options):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    code = main(["face-packs", "validate", *options])
+                return code, json.loads(output.getvalue())
+
+            with patch.object(face_style, "__file__", str(module)):
+                self.assertFalse((project / ".ai-workspace").exists())
+                code, report = validate()
+                self.assertEqual(0, code)
+                self.assertTrue(report["valid"])
+                self.assertEqual([], report["issues"])
+                self.assertEqual([
+                    "anime_violet_v2", "chibi_spark_v2", "cosmic_star_v2", "cyber_hud_v2", "shonen_v2_demo",
+                ], [pack["pack_id"] for pack in report["packs"]])
+                self.assertEqual({"2.0"}, {pack["schema_version"] for pack in report["packs"]})
+                store = face_style.AvatarStudioStore(face_style.CharacterPackRegistry())
+                self.assertEqual(local.parent / "avatar-studio-state.json", store.path)
+                self.assertFalse((project / ".ai-workspace").exists())
+
+                code, report = validate("--packs-dir", str(local))
+                self.assertEqual(1, code)
+                self.assertFalse(report["valid"])
+                self.assertEqual(["packs_directory_missing"], [issue["code"] for issue in report["issues"]])
+
+                local.parent.mkdir(parents=True)
+                local.touch()
+                code, report = validate()
+                self.assertEqual(2, code)
+                self.assertFalse(report["valid"])
+                self.assertEqual(["packs_directory_unreadable"], [issue["code"] for issue in report["issues"]])
+
     def test_face_pack_validation_json_exit_codes_and_privacy(self) -> None:
         with tempfile.TemporaryDirectory(prefix="private-pack-root-") as folder:
             root = Path(folder)
@@ -64,7 +108,10 @@ class CliTests(unittest.TestCase):
             self.assertEqual(["legacy"], [p["pack_id"] for p in report["packs"]])
             self.assertEqual({"unsafe_svg", "invalid_manifest", "invalid_pack_id"},
                              {i["code"] for i in report["issues"]})
-            self.assertEqual(2, validate(root / "missing")[0])
+            code, report = validate(root / "missing")
+            self.assertEqual(1, code)
+            self.assertFalse(report["valid"])
+            self.assertEqual(["packs_directory_missing"], [issue["code"] for issue in report["issues"]])
 
     def test_voice_status_is_machine_readable_and_private(self) -> None:
         output = io.StringIO()

@@ -1,0 +1,31 @@
+{
+  "schema_version": "2.0",
+  "name": "Cosmic Star V2",
+  "layers": {
+    "sclera": "sclera.svg",
+    "iris_left": "iris-left.svg",
+    "iris_right": "iris-right.svg",
+    "highlights": "highlights.svg",
+    "eyelids": "eyelids.svg",
+    "brows": "brows.svg",
+    "mouth": "mouth.svg",
+    "speaking_mouth": "speaking-mouth.svg",
+    "status_indicator": "status.svg",
+    "effects": "effects.svg",
+    "lite_sprite": "lite.svg"
+  },
+  "emotion_overrides": {
+    "happy": {
+      "layers": { "eyelids": "happy-eyelids.svg", "mouth": "happy-mouth.svg" },
+      "lite_sprite": "lite-happy.svg"
+    },
+    "surprised": {
+      "layers": { "brows": "surprised-brows.svg", "highlights": "surprised-highlights.svg" },
+      "lite_sprite": "lite-surprised.svg"
+    },
+    "thinking": {
+      "layers": { "status_indicator": "thinking-status.svg" }
+    }
+  },
+  "motion": { "max_iris_shift_px": 9, "max_brow_shift_px": 7, "max_brow_tilt_deg": 12 }
+}

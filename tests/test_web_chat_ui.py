@@ -2136,7 +2136,7 @@ class DefaultCharacterPackHttpTests(_HttpClient, unittest.TestCase):
         # An explicit relative path is still relative to the launch directory,
         # including an explicit spelling identical to the default. No fallback.
         missing = run_cli(["face-packs", "validate", "--packs-dir",
-                           ".ai-workspace/face/packs"], expected_code=2)
+                           ".ai-workspace/face/packs"], expected_code=1)
         self.assertFalse(missing["valid"])
         self.assertEqual("packs_directory_missing", missing["issues"][0]["code"])
         self.assertEqual(0, run_cli(["face-simulate", "--dry-run",

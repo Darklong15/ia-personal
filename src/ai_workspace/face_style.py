@@ -88,6 +88,7 @@ MOTION_LIMITS = MappingProxyType({
     "max_brow_tilt_deg": (18, 10),
 })
 DEFAULT_PACKS_DIR = Path(".ai-workspace/face/packs")
+REFERENCE_PACKS_DIR = Path("examples/character-packs")
 MAX_PACK_MANIFEST_BYTES = 16 * 1024
 MAX_SPRITE_BYTES = 512 * 1024
 MAX_PACK_BYTES = 16 * 1024 * 1024
@@ -592,14 +593,14 @@ class CharacterPack:
         return self.sprites.get(emotion, self.sprites["neutral"])
 
 
-def _default_packs_dir() -> Path:
+def _checkout_root() -> Path | None:
     # Source/editable installs share the project root with CLI configuration.
     # A wheel has no associated checkout: keep its local working-directory default.
     module = Path(__file__).resolve()
     root = module.parents[2]
     if module.parent.parent.name == "src" and (root / "pyproject.toml").is_file():
-        return root / DEFAULT_PACKS_DIR
-    return DEFAULT_PACKS_DIR
+        return root
+    return None
 
 
 class CharacterPackRegistry:
@@ -608,7 +609,22 @@ class CharacterPackRegistry:
     def __init__(self, packs_dir: Path | str | None = None) -> None:
         # Omission and an explicit relative override are deliberately distinct.
         # Anchor the chosen directory once, not on each HTTP request.
-        self.packs_dir = Path(_default_packs_dir() if packs_dir is None else packs_dir).absolute()
+        if packs_dir is None:
+            checkout = _checkout_root()
+            local = (checkout or Path.cwd()) / DEFAULT_PACKS_DIR
+        else:
+            checkout = None
+            local = Path(packs_dir).absolute()
+        self.packs_dir = local
+        self.state_dir = local.parent
+        if checkout is not None:
+            try:
+                canonical_unredirected_path(local)
+            except FileNotFoundError:
+                self.packs_dir = checkout / REFERENCE_PACKS_DIR
+            except (OSError, ValueError, RuntimeError):
+                # An unsafe or unreadable local directory must reach validation.
+                pass
 
     def _directory(self, pack_id: str) -> Path:
         root = canonical_unredirected_path(self.packs_dir)
@@ -1032,7 +1048,7 @@ class AvatarStudioStore:
     """An explicitly anchored, atomic local state file; unsafe paths fail closed."""
 
     def __init__(self, packs: CharacterPackRegistry, state_dir: Path | str | None = None) -> None:
-        self.directory = Path(state_dir if state_dir is not None else packs.packs_dir.parent).absolute()
+        self.directory = Path(state_dir if state_dir is not None else packs.state_dir).absolute()
         self.path = self.directory / "avatar-studio-state.json"
 
     def _check_path(self) -> Path:

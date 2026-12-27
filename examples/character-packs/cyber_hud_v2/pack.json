@@ -1,0 +1,31 @@
+{
+  "schema_version": "2.0",
+  "name": "Cyber HUD V2",
+  "layers": {
+    "sclera": "sclera.svg",
+    "iris_left": "iris-left.svg",
+    "iris_right": "iris-right.svg",
+    "highlights": "highlights.svg",
+    "eyelids": "eyelids.svg",
+    "brows": "brows.svg",
+    "mouth": "mouth.svg",
+    "speaking_mouth": "speaking-mouth.svg",
+    "status_indicator": "status.svg",
+    "effects": "effects.svg",
+    "lite_sprite": "lite.svg"
+  },
+  "emotion_overrides": {
+    "alert": {
+      "layers": { "status_indicator": "alert-status.svg" },
+      "lite_sprite": "lite-alert.svg"
+    },
+    "focused": {
+      "layers": { "status_indicator": "focused-status.svg" }
+    },
+    "concerned": {
+      "layers": { "status_indicator": "alert-status.svg" },
+      "lite_sprite": "lite-alert.svg"
+    }
+  },
+  "motion": { "max_iris_shift_px": 10, "max_brow_shift_px": 7, "max_brow_tilt_deg": 14 }
+}

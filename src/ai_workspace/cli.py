@@ -569,7 +569,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     face_simulate.add_argument(
         "--packs-dir", type=Path,
-        help="directorio local de Character Packs (por defecto: .ai-workspace/face/packs del proyecto)",
+        help="directorio de Character Packs (por defecto: packs locales o de referencia del proyecto)",
     )
     face_simulate.add_argument("--avatar-state-dir", type=Path, help="directorio local de estado de Avatar Studio")
     face_simulate.add_argument("--dry-run", action="store_true")
@@ -725,7 +725,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "face-packs":
         result = CharacterPackRegistry(args.packs_dir).validate()
         print(json.dumps(result, indent=2, sort_keys=True))
-        return 0 if result["valid"] else 2
+        if result["valid"]:
+            return 0
+        if any(issue["code"] == "packs_directory_missing" for issue in result["issues"]):
+            return 1
+        return 2
     if args.command == "voice-status":
         return _run_voice_status(args)
     if args.command == "voice-expression":
