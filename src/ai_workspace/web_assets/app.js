@@ -1337,14 +1337,16 @@ function releaseBrowserAudio(playbackId) {
   }).catch(() => {});
 }
 
-function stopBrowserVoice(playback = browserVoice) {
+function stopBrowserVoice(playback = browserVoice, ended = false) {
   if (!playback || browserVoice !== playback) return;
   browserVoice = null;
   clearTimeout(playback.timer);
   playback.request.abort();
   if (playback.source) {
     playback.source.onended = null;
-    try { playback.source.stop(); } catch { /* The source may still be unscheduled. */ }
+    if (!ended) {
+      try { playback.source.stop(); } catch { /* The source may still be unscheduled. */ }
+    }
     playback.source.disconnect();
   }
   stopAudioLipSync(playback.id);
@@ -1380,8 +1382,10 @@ async function playBrowserVoice(data, audioCtx) {
     source.buffer = audio;
     source.connect(audioCtx.destination);
     const startTime = audioCtx.currentTime + .03;
-    startAudioLipSync(data, audioCtx, startTime, () => stopBrowserVoice(playback));
-    source.onended = () => stopBrowserVoice(playback);
+    // The avatar's server-side track can expire before the audio output drains.
+    const retireLipSync = () => stopAudioLipSync(playback.id);
+    startAudioLipSync(data, audioCtx, startTime, retireLipSync);
+    source.onended = () => stopBrowserVoice(playback, true);
     source.start(startTime);
 
     clearTimeout(playback.timer);
@@ -1393,15 +1397,18 @@ async function playBrowserVoice(data, audioCtx) {
         playback.timer = setTimeout(announceStart, 10);
         return;
       }
-      if (elapsed_ms < 0 || audioCtx.state !== "running") return fail();
-      playback.timer = setTimeout(fail, 5000);
+      if (elapsed_ms < 0 || audioCtx.state !== "running") return retireLipSync();
+      playback.timer = setTimeout(retireLipSync, 5000);
       try {
         await api(voicePlaybackEndpoint, {playback_id: playback.id, elapsed_ms}, signal);
         if (!signal.aborted) {
           clearTimeout(playback.timer);
           confirmAudioLipSync(playback.id);
         }
-      } catch { fail(); }
+      } catch {
+        clearTimeout(playback.timer);
+        if (!signal.aborted) retireLipSync();
+      }
     };
     playback.timer = setTimeout(announceStart, 30);
   } catch { fail(); }
