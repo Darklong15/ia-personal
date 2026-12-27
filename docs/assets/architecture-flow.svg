@@ -23,12 +23,12 @@
     </g>
 
     <g fill="none" stroke="#38BDF8" stroke-width="2.5" stroke-linejoin="round">
-      <path d="M212 212V271" marker-end="url(#route-arrow)"/>
-      <path d="M451 212V234H212"/>
+      <path d="M248 212V271" marker-end="url(#route-arrow)"/>
+      <path d="M451 212V234H248"/>
       <path d="M268 320H305M600 320H637M796 362V408" marker-end="url(#route-arrow)"/>
     </g>
-    <path d="M796 212V238H452V271" fill="none" stroke="#10B981" stroke-width="2.5" stroke-dasharray="5 5" stroke-linejoin="round" marker-end="url(#approval-arrow)"/>
-    <text x="635" y="261" fill="#A7F3D0" font-size="15">Aprobaciones firmadas</text>
+    <path d="M796 212V243H452V271" fill="none" stroke="#10B981" stroke-width="2.5" stroke-dasharray="5 5" stroke-linejoin="round" marker-end="url(#approval-arrow)"/>
+    <text x="464" y="262" fill="#A7F3D0" font-size="15">Aprobaciones firmadas</text>
 
     <g fill="#1E293B" stroke="#475569">
       <rect x="40" y="143" width="228" height="69" rx="12"/>
