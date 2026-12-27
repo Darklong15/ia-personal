@@ -5,6 +5,50 @@ y usa [Versionado Semántico](https://semver.org/lang/es/).
 
 ## [Sin publicar]
 
+## [0.6.0] - 2026-12-27
+
+### Añadido
+
+- Chat web con streaming de Ollama, indicador de actividad y cancelación
+  acotada para proveedores remotos. El panel de Desarrollo pasó a un cajón
+  compacto (PR #77).
+- Character Engine v2 con composición de capas, poses por emoción, perfiles
+  de rendimiento `desktop`, `embedded` y `lite`, y validación offline con
+  `face-packs validate`. Se mantiene la compatibilidad con packs v1.0
+  (PRs #78–#80).
+- Motor orgánico PAD con transiciones de expresión, y Avatar Studio con
+  galería, personalización en vivo, ajustes persistentes por pack, perfiles
+  con nombre, deshacer/rehacer, monitor FPS, exportación e importación JSON con
+  vista previa y Companion Dock (PRs #82–#84).
+- D4.3a: contrato de capas 1.0 con identificadores persistentes por rol y
+  presupuestos de composición por perfil. D4.3b: editor visual de capas v2
+  con ajustes en vivo, restauración individual o del pack e integración
+  con perfiles JSON (PRs #88–#89).
+- D5.1: lip-sync a partir de la amplitud del WAV de voz en RAM. El chat web
+  sincroniza audio y boca con el reloj de `AudioContext` y comparte la
+  temporización con el simulador y Companion Dock (PR #86).
+- D5.2: respiración, parpadeo y mirada contextual en modo procedural y en
+  las capas móviles v2, adaptados al perfil de rendimiento y a la preferencia
+  de movimiento reducido (PR #86).
+
+### Corregido
+
+- La ruta predeterminada de Character Packs se resuelve desde la raíz del
+  checkout aunque el comando se ejecute desde otro directorio (PR #80).
+- `chat-ui` y `voice-status` resuelven por defecto
+  `.ai-workspace/voice.local.toml` si existe. `voice-status --probe-v14`
+  comprueba la síntesis real en RAM y devuelve un diagnóstico sanitizado
+  (PR #87).
+- V14 protege el tramo final de voz durante la compresión DSP y añade
+  silencio al WAV para conservar la última sílaba durante la reproducción.
+  El chat recupera el texto y la emoción de respuestas JSON con cierres
+  incompletos o mal formados (PR #90).
+
+### Calidad
+
+- El corte integra 508 pruebas automatizadas. El núcleo conserva
+  `dependencies = []` y el contrato de expresión v1.0.
+
 ## [0.5.0] - 2026-12-24
 
 ### Añadido

@@ -88,7 +88,7 @@ ia-personal/
 | Bitácora encadenada v2 | Trazabilidad de eventos, métricas y hashes con metadatos sanitizados. | Implementado |
 | API interna (`api_server.py`, `network_guard.py`, `remote_approvals.py`) | Consultas de solo lectura y verificación de aprobaciones remotas. Enlace Fail-Safe en loopback o interfaz privada validada, token de dispositivo y protección anti-replay. | Implementado |
 | Voz (`voice_pipeline.py`, `voice_emotion.py`) | STT Push-to-Talk y síntesis en RAM, Piper por defecto, V14 en GPU opcional y contrato v1.0 de 15 emociones y 10 estados operativos. | Implementado |
-| Interfaz visual (`face_simulator.py`, `face_style.py`) | Rostro 240×240 a 60 FPS, estilos y Character Packs 2D locales en loopback. | Implementado |
+| Interfaz visual (`face_simulator.py`, `face_style.py`, `canvas.js`) | Rostro 240×240 en loopback, Character Packs v1/v2, composición por perfil y Avatar Studio. | Implementado |
 | Conversación (`conversation_bridge.py`, `web_chat_ui.py`) | Voz y micrófono opcionales, skills, perfil y notas auditables. `chat-ui` sirve en loopback, integra el cambio en caliente de workspace y el enrutamiento multi-IA gobernado, y expone Brief, Rescue y Organize en solo lectura. | Implementado |
 | Workspaces (`workspace_manager.py`) | Gestiona los workspaces locales de `.ai-workspace/workspaces/<nombre>` para cambiarlos en caliente. | Implementado |
 | Vistas Troko (`troko_views.py`) | Gestiona el estado local sanitizado de Rostro, Pomodoro, Hoy, Hábitos y Recordatorios en 240×240. El rostro sincroniza `speaking` con la reproducción de audio. | Implementado |
@@ -179,7 +179,35 @@ Las pruebas automáticas de CI no dependen de servicios de pago ni credenciales 
 - El modo `--smart` en Brief, Rescue y Organize usa exclusivamente un LLM
   en loopback ($0), con fallback determinista.
 
-### Siguiente hito — Character Engine v2 y rediseño (`v0.5.0`)
+### Fase 5 — AI Workspace y Modo Programador (`v0.5.0`, completada)
+
+- Interfaz modular, lanzador de escritorio y acciones gobernadas.
+- Contexto y diferencias Git en solo lectura, ejecución gobernada de pruebas
+  y revisión de parches con confirmación y reversión.
+
+### Character Engine v2, Avatar Studio y D5 (`v0.6.0`, completados)
+
+- Character Engine v2 compone las capas de los packs locales por pose y por
+  perfil de rendimiento. El contrato de capas 1.0 (D4.3a) define identificadores
+  persistentes y presupuestos de composición. Los packs v1.0 siguen cargando
+  como sprites completos.
+- Avatar Studio comparte el renderizador de `chat-ui` y `face-simulate`.
+  El editor visual (D4.3b) guarda los ajustes de capas v2 en el estado local y
+  en perfiles JSON portables. Conserva la compatibilidad con perfiles previos.
+- D5.1 calcula en RAM una envolvente de amplitud del WAV generado por Piper o
+  V14. En el chat web, `AudioContext` marca el inicio del audio y el avance de
+  la boca. Companion Dock y el simulador consumen la pista y su temporización
+  por loopback.
+- D5.2 aplica respiración, parpadeo y mirada contextual según el estado
+  operativo y el perfil visual. Con movimiento reducido se desactiva el
+  movimiento autónomo y se conserva el lip-sync a menor frecuencia. Se
+  mantiene `ExpressionStateContract` v1.0.
+
+### Siguientes pasos
+
+- Pulido menor de la experiencia de voz local y de Brief.
+- Previsualización y exportación de fotogramas RGB565 de 240×240 para
+  ESP32-S3.
 
 ### Fases posteriores — Hardware y distribución
 
