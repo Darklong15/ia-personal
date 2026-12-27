@@ -5,7 +5,7 @@ from dataclasses import replace
 from http.client import HTTPConnection
 from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -18,8 +18,10 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
 from time import monotonic
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
+import wave
 
 from ai_workspace import FaceSimulatorConfig, FaceSimulatorError, FaceSimulatorServer, WebChatServer, WebChatSession
 from ai_workspace import face_style
@@ -29,11 +31,13 @@ from ai_workspace.conversation_bridge import (
     ConversationBridgeError, LiveConversationBridge, SoundDevicePttRecorder,
 )
 from ai_workspace.local_llm_execution import LocalLlmHttpResponse
+from ai_workspace.voice_pipeline import Qwen3TtsEngine
 from ai_workspace.workspace_manager import WorkspaceManager
 
 from test_conversation_bridge import (
     VOICE_CONFIG, _ServerContext, _pcm_wav, _write_llm_config, _write_skill,
 )
+from test_voice_pipeline import NUMPY_AVAILABLE, write_local_v14_config
 
 
 class FakeChat:
@@ -1302,6 +1306,63 @@ global.fetch = async () => {
         self.api("POST", "/api/mic/start", {})
         turn = self.api("POST", "/api/mic/stop", {})
         self.assertEqual(turn["voice_warning"], warnings["v14"])
+
+    def test_v14_reports_reference_model_and_vram_failures_without_paths(self):
+        bridge = self.server.session.bridge
+        bridge.v14_voice_config = write_local_v14_config(self.root)
+        bridge.offline_voice = True
+        bridge.set_voice_mode("v14")
+
+        class OutOfMemoryError(RuntimeError):
+            pass
+
+        fake_qwen = Mock()
+        fake_qwen.from_pretrained.side_effect = OutOfMemoryError(r"C:\Users\private\model hf_secret")
+        fake_torch = SimpleNamespace(cuda=SimpleNamespace(OutOfMemoryError=OutOfMemoryError), bfloat16=object())
+        with patch.dict(sys.modules, {"torch": fake_torch, "qwen_tts": SimpleNamespace(Qwen3TTSModel=fake_qwen)}):
+            turn = self.chat_stream({"text": "Prueba de voz"})[-1]
+        self.assertEqual("cuda_out_of_memory", turn["voice_error"])
+        self.assertIn("VRAM", turn["voice_warning"])
+        self.assertNotIn("hf_secret", json.dumps(turn))
+        self.assertNotIn("private", json.dumps(turn))
+        self.assertIs(fake_qwen.from_pretrained.call_args.kwargs["local_files_only"], True)
+
+        (bridge.v14_voice_config.parent / "qwen-base/model.safetensors").unlink()
+        # A new session would prepare the model again after a local configuration change.
+        bridge._tts_engines.clear()
+        turn = self.api("POST", "/api/chat", {"text": "Prueba de voz"})
+        self.assertEqual("local_voice_model_required", turn["voice_error"])
+        (self.root / "reference.wav").unlink()
+        turn = self.api("POST", "/api/chat", {"text": "Prueba de voz"})
+        self.assertEqual("reference_unavailable", turn["voice_error"])
+        self.assertNotIn("reference.wav", json.dumps(turn))
+
+    @unittest.skipUnless(NUMPY_AVAILABLE, "numpy is not installed")
+    def test_v14_wav_uses_the_browser_lip_sync_endpoints(self):
+        bridge = self.server.session.bridge
+        bridge.v14_voice_config = write_local_v14_config(self.root)
+        bridge.offline_voice = True
+        bridge.set_voice_mode("v14")
+        qwen = Mock()
+        qwen.generate_voice_clone.return_value = ([0.0, .2, -.2, .1] * 12_000, 24_000)
+        with patch.object(Qwen3TtsEngine, "_load_model", return_value=qwen):
+            turn = self.chat_stream({"text": "Prueba de voz"})[-1]
+        self.assertIsNone(turn["voice_warning"])
+        playback_id = turn["playback"]["playback_id"]
+        url = "/api/lip-sync/wav?playback_id=" + playback_id
+        status, headers, raw = self.request("GET", url)
+        self.assertEqual(200, status)
+        self.assertEqual("audio/wav", headers["Content-Type"])
+        with wave.open(BytesIO(raw)) as audio:
+            self.assertEqual((24_000, 1, 2), (audio.getframerate(), audio.getnchannels(), audio.getsampwidth()))
+        status, _, _ = self.request(
+            "POST", "/api/lip-sync/playback", {"playback_id": playback_id, "elapsed_ms": 0},
+            headers={"Origin": self.server.url},
+        )
+        self.assertEqual(200, status)
+        self.assertTrue(self.api("GET", "/api/expression")["speaking"])
+        qwen.create_voice_clone_prompt.assert_called_once()
+        qwen.generate_voice_design.assert_not_called()
 
     def test_chat_keeps_svg_coordinates_in_reply(self):
         svg = '<svg viewBox="0 0 240 240" width="240"></svg>'

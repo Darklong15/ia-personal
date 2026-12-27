@@ -38,7 +38,10 @@ from .voice_emotion import (
     create_expression_state,
     resolve_emotion,
 )
-from .voice_pipeline import SttEngine, VoiceConfig
+from .voice_pipeline import (
+    QwenTtsError, SttEngine, V14_PROFILE, VoiceConfig, build_tts_engine,
+    checked_local_voice_path, prepare_local_v14,
+)
 from .workspace_manager import WorkspaceContext, WorkspaceError, WorkspaceSettings
 
 
@@ -61,7 +64,6 @@ MAX_NOTE_CHARS = 300
 NOTE_ID = re.compile(r"n-(?:[0-9]{3}|[a-f0-9]{32})")
 PRIVATE_KEY_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 DEFAULT_FACE_TIMEOUT_SECONDS = 1.5
-V14_PROFILE = "v14_fusion_equilibrada"
 MIC_SAMPLE_RATE = 16_000
 MIC_SAMPLE_WIDTH = 2
 PCM_WAV_HEADER_BYTES = 44
@@ -306,6 +308,7 @@ class ConversationTurn:
     face_connected: bool
     voice_played: bool
     playback: dict[str, object] | None = None
+    voice_error: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -1018,10 +1021,9 @@ def _load_voice_config(path: str | Path) -> VoiceConfig:
 
     try:
         return VoiceConfig.from_file(path)
-    except (OSError, ValueError, VoiceConfigurationError) as error:
-        raise ConversationBridgeError(
-            "invalid_voice_config", "voice configuration could not be loaded"
-        ) from error
+    except (OSError, ValueError) as error:
+        code = error.code if isinstance(error, VoiceConfigurationError) else "invalid_voice_config"
+        raise ConversationBridgeError(code, "voice configuration could not be loaded") from error
 
 
 def _ptt_settings(
@@ -1103,6 +1105,7 @@ class LiveConversationBridge:
         profile_path: str | Path | None = None,
         notes_file: str | Path | None = None,
         offline_voice: bool = False,
+        v14_voice_config: str | Path | None = None,
         active_workspace: WorkspaceContext | None = None,
         active_provider: str = "local_llm",
         provider_executors: Mapping[str, Callable[..., str]] | None = None,
@@ -1128,6 +1131,8 @@ class LiveConversationBridge:
         self.face_enabled = bool(face_enabled and face_client is not None)
         self.voice_mode = _validate_voice_mode(voice_mode)
         self.voice_config = Path(voice_config)
+        self.v14_voice_config = self.voice_config if v14_voice_config is None else Path(v14_voice_config)
+        self._voice_workspace_root = root
         self.offline_voice = offline_voice
         self.audio_player = audio_player or _default_audio_player
         self.mouth_tracks = MouthTrackStore()
@@ -1540,10 +1545,10 @@ class LiveConversationBridge:
     def _new_tts_engine(self, mode: str) -> TtsEngine:
         if self.tts_engine_factory is not None:
             return self.tts_engine_factory(mode)
-        config = _load_voice_config(self.voice_config)
         if mode == "piper":
             from .voice_pipeline import PiperTtsEngine
 
+            _load_voice_config(self.voice_config)
             configured = os.environ.get("AI_WORKSPACE_PIPER_MODEL", "").strip()
             model_path = (
                 Path(configured)
@@ -1556,34 +1561,21 @@ class LiveConversationBridge:
                 )
             return PiperTtsEngine(model_path)
         if mode == "v14":
-            from .voice_pipeline import Qwen3TtsEngine
-
-            config = _validate_v14_config(config)
-            qwen = config.qwen_tts
-            selected = qwen.selected
-            model = selected.model
+            path = self.v14_voice_config
             if self.offline_voice:
-                model_dir = self.voice_config.parent / model
-                if model_dir.drive.startswith("\\\\") or not model_dir.is_dir():
-                    raise ConversationBridgeError(
-                        "local_voice_model_required", "V14 requiere un directorio de modelo local."
-                    )
-                model = str(model_dir.resolve())
-            return Qwen3TtsEngine(
-                model,
-                device=qwen.device,
-                dtype=qwen.dtype,
-                attn_implementation=qwen.attn_implementation,
-                language=qwen.language,
-                instruct=selected.instruct,
-                profile=qwen.profile,
-                mode=selected.mode,
-                ref_audio_path=selected.ref_audio_path,
-                ref_audio_sha256=selected.ref_audio_sha256,
-                ref_text_path=selected.ref_text_path,
-                ref_text=selected.ref_text,
-                dsp=config.dsp,
-            )
+                try:
+                    path = checked_local_voice_path(path)
+                except (OSError, ValueError):
+                    raise ConversationBridgeError("invalid_voice_config", "Invalid V14 voice configuration") from None
+                config, issues = prepare_local_v14(
+                    _load_voice_config(path), path, self._voice_workspace_root,
+                )
+                if config is None:
+                    raise ConversationBridgeError(issues[0], "Invalid local V14 voice configuration")
+            else:
+                config = _validate_v14_config(_load_voice_config(path))
+                config = replace(config, tts_backend="qwen_tts")
+            return build_tts_engine(config, local_files_only=self.offline_voice)
         raise ConversationBridgeError(
             "invalid_voice_mode", "voice mode must be off, piper, or v14"
         )
@@ -1605,6 +1597,10 @@ class LiveConversationBridge:
                     "invalid_audio", "voice engine returned invalid audio"
                 )
             return audio
+        except (ConversationBridgeError, QwenTtsError):
+            if self.voice_mode == "v14":
+                raise
+            return None
         except Exception:
             return None
 
@@ -1758,10 +1754,14 @@ class LiveConversationBridge:
         speaking_connected = True
         voice_played = False
         playback = None
+        voice_error = None
         try:
             if self.voice_mode != "off":
                 activity("synthesizing_voice")
-            audio = self._synthesize_voice(parsed.reply, emotion)
+            try:
+                audio = self._synthesize_voice(parsed.reply, emotion)
+            except (ConversationBridgeError, QwenTtsError) as error:
+                audio, voice_error = None, error.code
             envelope = wav_envelope(audio) if audio is not None else None
             check_cancel()
             if self.voice_mode == "off" or (audio is not None and not browser_audio):
@@ -1792,6 +1792,7 @@ class LiveConversationBridge:
             ),
             voice_played=voice_played,
             playback=playback,
+            voice_error=voice_error,
         )
 
 
@@ -1886,6 +1887,7 @@ def build_live_bridge(
     profile_path: str | Path | None = None,
     notes_file: str | Path | None = None,
     offline_voice: bool = False,
+    v14_voice_config: str | Path | None = None,
     provider_executors: Mapping[str, Callable[..., str]] | None = None,
     workspace_policy: Callable[[str], WorkspaceSettings] | None = None,
 ) -> LiveConversationBridge:
@@ -1913,6 +1915,7 @@ def build_live_bridge(
         profile_path=profile_path,
         notes_file=notes_file,
         offline_voice=offline_voice,
+        v14_voice_config=v14_voice_config,
         provider_executors=provider_executors,
         workspace_policy=workspace_policy,
     )

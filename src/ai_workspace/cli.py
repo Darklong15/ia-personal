@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from functools import partial
 from importlib.util import find_spec
+from io import StringIO
 import json
 from pathlib import Path
 import sys
@@ -81,6 +83,7 @@ from .gemini_cli_execution import (
     GeminiCliExecutionBoundary,
     GeminiCliExecutionError,
 )
+from .lip_sync import wav_envelope
 from .local_execution import (
     LocalExecutionBoundary,
     LocalExecutionCatalog,
@@ -123,10 +126,14 @@ from .voice_emotion import (
 )
 from .voice_pipeline import (
     InMemoryVoiceAuditRecorder,
+    QwenTtsError,
     VoiceConfig,
     VoiceConfigurationError,
     VoicePipeline,
     VoiceValidationError,
+    build_tts_engine,
+    checked_local_voice_path,
+    prepare_local_v14,
 )
 
 
@@ -522,7 +529,10 @@ def build_parser() -> argparse.ArgumentParser:
     voice_status = subparsers.add_parser(
         "voice-status", help="valida la configuración de voz local opcional"
     )
-    voice_status.add_argument("--config", type=Path, default=DEFAULT_VOICE_CONFIG)
+    voice_status.add_argument("--config", type=Path)
+    voice_status.add_argument(
+        "--probe-v14", action="store_true", help="sintetiza una frase de prueba en RAM para comprobar V14",
+    )
 
     voice_expression = subparsers.add_parser(
         "voice-expression", help="genera un contrato de expresión de voz sanitizado"
@@ -625,7 +635,7 @@ def build_parser() -> argparse.ArgumentParser:
                          help="directorio local de packs (por defecto: el del proyecto)")
     chat_ui.add_argument("--avatar-state-dir", type=Path, help="directorio local de estado de Avatar Studio")
     chat_ui.add_argument("--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG)
-    chat_ui.add_argument("--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG)
+    chat_ui.add_argument("--voice-config", type=Path)
     launch = subparsers.add_parser("launch", help="inicia IA Personal y detecta Ollama local")
     launch.add_argument("--host", default=DEFAULT_HOST)
     launch.add_argument("--port", type=int, default=DEFAULT_PORT)
@@ -1466,9 +1476,10 @@ def _run_chat_ui(
             host=args.host, port=int(args.port), style=style, packs_dir=args.packs_dir,
             state_dir=getattr(args, "avatar_state_dir", None)
         )
+        v14_config = args.voice_config or _default_v14_config()
         options = dict(
             local_llm_config=args.local_llm_config,
-            voice_config=args.voice_config,
+            voice_config=args.voice_config or DEFAULT_VOICE_CONFIG,
             model_override=None if args.model is None else _model_name(args.model),
             stt_model_override=args.stt_model,
             stt_device_override=args.stt_device,
@@ -1483,6 +1494,8 @@ def _run_chat_ui(
             notes_file=args.notes_file,
         )
         if args.dry_run:
+            if args.voice == "v14":
+                options["voice_config"] = checked_local_voice_path(v14_config)
             result = validate_live_configuration(
                 **options, face_url="http://127.0.0.1:8766"
             )
@@ -1497,6 +1510,7 @@ def _run_chat_ui(
         bridge = build_live_bridge(
             **options,
             offline_voice=True,
+            v14_voice_config=v14_config,
             provider_executors={
                 provider: partial(_chat_remote_turn, provider) for provider in ("gemini_cli", "chatgpt")
             },
@@ -1547,6 +1561,17 @@ def _run_chat_ui(
     return 0
 
 
+def _default_v14_config() -> Path:
+    local = DEFAULT_MEMORY_ROOT / "voice.local.toml"
+    try:
+        checked_local_voice_path(local)
+    except FileNotFoundError:
+        return DEFAULT_VOICE_CONFIG
+    except (OSError, ValueError):
+        pass  # Let the local config check report an inaccessible file.
+    return local
+
+
 def _run_voice_status(args: argparse.Namespace) -> int:
     contract_metadata = {
         "emotion_contract_version": EMOTION_CONTRACT_VERSION,
@@ -1563,13 +1588,15 @@ def _run_voice_status(args: argparse.Namespace) -> int:
         "cuda": _passive_cuda_available(),
     }
     try:
-        config = VoiceConfig.from_file(args.config)
-    except (OSError, VoiceConfigurationError, tomllib.TOMLDecodeError) as error:
+        path = checked_local_voice_path(args.config or _default_v14_config())
+        config = VoiceConfig.from_file(path)
+    except (OSError, ValueError) as error:
+        code = error.code if isinstance(error, VoiceConfigurationError) else "invalid_voice_config"
         print(
             json.dumps(
                 {
                     "valid": False,
-                    "error": str(error),
+                    "error": code,
                     "dependencies": dependencies,
                     "availability": availability,
                     **contract_metadata,
@@ -1580,16 +1607,48 @@ def _run_voice_status(args: argparse.Namespace) -> int:
         )
         return 2
     payload = config.sanitized()
+    for key, public_values in {
+        "language": {"es", "en"},
+        "stt_model": {"tiny", "base", "small", "medium", "large", "large-v2", "large-v3", "turbo"},
+        "stt_device": {"auto", "cpu", "cuda"},
+        "tts_device": {"auto", "cpu", "cuda"},
+        "tts_profile": {None, "jarvis_clasico", "v14_fusion_equilibrada"},
+    }.items():
+        if payload[key] not in public_values:
+            payload[key] = "custom"
+    v14, issues = prepare_local_v14(config, path, ROOT)
+    if not availability["qwen_tts"]:
+        issues.append("qwen_backend_unavailable")
+    if not availability["dsp_numpy"]:
+        issues.append("dsp_unavailable")
+    if config.qwen_tts and config.qwen_tts.device.startswith("cuda") and not availability["cuda"]:
+        issues.append("cuda_unavailable")
+    probe = "not_requested"
+    if args.probe_v14:
+        probe = "blocked" if v14 is None or issues else _probe_local_v14(v14)
     payload.update(
         {
             "valid": True,
             "dependencies": dependencies,
             "availability": availability,
+            "v14": {"issues": issues, "probe": probe},
             **contract_metadata,
         }
     )
     print(json.dumps(payload, indent=2, sort_keys=True))
-    return 0
+    return 2 if args.probe_v14 and probe != "ok" else 0
+
+
+def _probe_local_v14(config: VoiceConfig) -> str:
+    try:
+        # Third-party diagnostics can contain absolute paths. Keep stdout JSON-only.
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            audio = build_tts_engine(config, local_files_only=True).synthesize("Prueba de voz local.")
+        return "ok" if wav_envelope(audio) is not None else "invalid_audio"
+    except QwenTtsError as error:
+        return error.code
+    except Exception:
+        return "qwen_synthesis_failed"
 
 
 def _open_face_browser(url: str) -> None:

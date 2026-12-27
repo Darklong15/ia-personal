@@ -88,6 +88,23 @@ _VOICE_WARNINGS = {
         "prueba Piper en CPU."
     ),
 }
+_V14_VOICE_WARNINGS = {
+    "invalid_voice_config": "Revisa el archivo de configuración local de voz.",
+    "invalid_v14_profile": "Falta el perfil de voz V14 en la configuración local.",
+    "invalid_v14_dsp": "Activa el procesamiento DSP de V14.",
+    "invalid_v14_integrity": "Configura el SHA-256 de la referencia de clonación.",
+    "reference_unavailable": "Falta el WAV local de referencia o no se puede leer de forma segura.",
+    "reference_hash_mismatch": "El SHA-256 del WAV de referencia no coincide con la configuración.",
+    "reference_text_unavailable": "Falta la transcripción local de la referencia o no se puede leer.",
+    "reference_text_conflict": "Configura una sola transcripción para la referencia de clonación.",
+    "local_voice_model_required": "Falta un modelo Qwen3-TTS local completo con su tokenizador de voz.",
+    "qwen_backend_unavailable": "Revisa la instalación del extra [voice-gpu].",
+    "dsp_unavailable": "El DSP requiere NumPy del extra [voice-gpu].",
+    "qwen_model_load_failed": "Qwen3-TTS no pudo cargar el modelo local.",
+    "clone_prompt_failed": "Qwen3-TTS no pudo procesar la referencia de clonación.",
+    "qwen_synthesis_failed": "Qwen3-TTS no pudo sintetizar el audio.",
+    "cuda_out_of_memory": "CUDA agotó la VRAM durante la síntesis o la carga del modelo.",
+}
 _LOCAL_CHAT_ERRORS = {
     "local_llm_unavailable": (
         "No se pudo conectar con Ollama. Verifica que esté en ejecución y accesible "
@@ -573,8 +590,11 @@ class WebChatSession:
     def turn_payload(self, turn: ConversationTurn) -> dict[str, object]:
         expression = self.expression
         voice_warning = None
+        voice_error = turn.voice_error if turn.voice_error in _V14_VOICE_WARNINGS else None
         if not turn.voice_played and turn.playback is None:
             voice_warning = _VOICE_WARNINGS.get(self.bridge.voice_mode)
+            if voice_error is not None:
+                voice_warning = "Falló la voz local con V14 (GPU). " + _V14_VOICE_WARNINGS[voice_error]
         result: dict[str, object] = {
             "reply": _public_text(turn.reply, preserve_coordinates=True),
             "emotion": turn.emotion,
@@ -583,6 +603,8 @@ class WebChatSession:
             "voice_warning": voice_warning,
             "expression": expression.to_dict(),
         }
+        if voice_error is not None:
+            result["voice_error"] = voice_error
         if turn.playback is not None:
             result["playback"] = turn.playback
         return result
