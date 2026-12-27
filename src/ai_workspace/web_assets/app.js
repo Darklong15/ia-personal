@@ -368,7 +368,7 @@ function showPreview(toolResult, {plan}) {
     for (const op of plan.operations) {
       const row = rows.insertRow();
       for (const value of [op.action, op.category, op.size_bytes,
-        op.source.slice(plan.source_dir.length + 1), op.destination.slice(plan.target_root.length + 1)]) {
+        op.source, op.destination]) {
         row.append(element("td", value));
       }
     }

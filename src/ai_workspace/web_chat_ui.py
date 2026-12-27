@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import Future
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from importlib.util import find_spec
 import json
 from pathlib import Path, PureWindowsPath
@@ -1009,6 +1009,7 @@ class _WebChatHandler(_FaceRequestHandler):
             source = self._tool_path(data.get("source"))
             if self.path == "/api/organize/audit":
                 audit = audit_directory(source, max_depth=data.get("max_depth", 3), **llm_options)
+                audit = replace(audit, source_dir=Path(audit.source_dir).name)
                 return {"audit": audit.to_dict(), "formatted": format_audit_report(audit)}
             target = self._tool_path(data.get("target"))
             profile = data.get("profile", "auto")
@@ -1018,7 +1019,13 @@ class _WebChatHandler(_FaceRequestHandler):
                 source, target, profile=profile,
                 clean_project_noise=data.get("clean_project_noise", False), **llm_options,
             )
-            return {"plan": plan.to_dict(), "formatted": plan.to_table(), "read_only": True}
+            preview = plan.to_dict()
+            source_dir, target_root = Path(plan.source_dir), Path(plan.target_root)
+            preview.update(source_dir=source_dir.name, target_root=target_root.name)
+            for operation in preview["operations"]:
+                operation["source"] = Path(operation["source"]).relative_to(source_dir).as_posix()
+                operation["destination"] = Path(operation["destination"]).relative_to(target_root).as_posix()
+            return {"plan": preview, "formatted": plan.to_table(), "read_only": True}
         except DailyBriefError as error:
             raise _RequestError(400, _TOOL_ERRORS.get(str(error), "La solicitud no es válida.")) from None
         except (FileOrganizerError, OSError):

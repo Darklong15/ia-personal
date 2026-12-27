@@ -1016,6 +1016,8 @@ global.fetch = async () => {
         self.assertNotIn("contenido sensible de ejemplo", body.decode())
         result = json.loads(body)
         audit = result["audit"]
+        self.assertEqual(audit["source_dir"], "proyecto")
+        self.assertNotIn(json.dumps(str(self.root.resolve()))[1:-1], body.decode())
         self.assertEqual(audit["max_depth"], 2)
         self.assertEqual(audit["detected_profile"]["profile"], "project")
         self.assertEqual(audit["detected_profile"]["detected_stack"], "astro")
@@ -1063,8 +1065,11 @@ global.fetch = async () => {
         result = json.loads(body)
         self.assertIs(result["read_only"], True)
         operation, = result["plan"]["operations"]
-        self.assertEqual(Path(operation["source"]), source / "informe.pdf")
-        self.assertTrue(Path(operation["destination"]).is_relative_to(target))
+        self.assertEqual(result["plan"]["source_dir"], "origen")
+        self.assertEqual(result["plan"]["target_root"], "destino")
+        self.assertEqual(operation["source"], "informe.pdf")
+        self.assertEqual(operation["destination"], "documents/informe.pdf")
+        self.assertNotIn(json.dumps(str(self.root.resolve()))[1:-1], body.decode())
         self.assertEqual(result["plan"]["skipped_sensitive"], ["privado.pem"])
         self.assertIn("informe.pdf", result["formatted"])
         self.assertEqual(self._tree_snapshot(), before)

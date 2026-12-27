@@ -146,7 +146,7 @@ class CharacterPackTests(unittest.TestCase):
     def setUp(self) -> None:
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.root = Path(folder.name)
+        self.root = Path(folder.name).resolve(strict=True)
         self.pack_dir = self.root / "packs" / "robot_01"
         self.pack_dir.mkdir(parents=True)
         self.registry = CharacterPackRegistry(self.pack_dir.parent)

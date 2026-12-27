@@ -22,6 +22,7 @@ from unicodedata import category
 from urllib.parse import quote
 from xml.etree import ElementTree
 
+from .local_paths import UnsafePathError, canonical_unredirected_path, is_link
 from .voice_emotion import EMOTION_CATALOG
 
 
@@ -610,9 +611,10 @@ class CharacterPackRegistry:
         self.packs_dir = Path(_default_packs_dir() if packs_dir is None else packs_dir).absolute()
 
     def _directory(self, pack_id: str) -> Path:
-        root = self.packs_dir.resolve()
+        root = canonical_unredirected_path(self.packs_dir)
         directory = root / pack_id
-        if directory.resolve(strict=True) != directory or not directory.is_dir():
+        info = directory.lstat()
+        if is_link(info) or not stat.S_ISDIR(info.st_mode) or directory.resolve(strict=True) != directory:
             raise _PackValidationError("unsafe_path", "Pack directory is not a local directory")
         return directory
 
@@ -670,7 +672,7 @@ class CharacterPackRegistry:
 
     def list_packs(self) -> tuple[CharacterPack, ...]:
         try:
-            entries = sorted(path.name for path in self.packs_dir.iterdir())
+            entries = sorted(path.name for path in canonical_unredirected_path(self.packs_dir).iterdir())
         except (OSError, ValueError):
             return ()
         return tuple(pack for pack_id in entries if (pack := self.load(pack_id)) is not None)
@@ -685,7 +687,7 @@ class CharacterPackRegistry:
             issues.append({"pack_id": pack_id, "code": code, "message": message, **details})
 
         try:
-            entries = sorted(self.packs_dir.iterdir())
+            entries = sorted(canonical_unredirected_path(self.packs_dir).iterdir())
         except FileNotFoundError:
             issue(None, "packs_directory_missing", "Packs directory does not exist")
             entries = []
@@ -1033,34 +1035,37 @@ class AvatarStudioStore:
         self.directory = Path(state_dir if state_dir is not None else packs.packs_dir.parent).absolute()
         self.path = self.directory / "avatar-studio-state.json"
 
-    def _check_path(self) -> None:
-        # Reject redirected ancestors and state files, including Windows junctions.
-        if self.directory.resolve() != self.directory or self.path.resolve() != self.path:
-            raise FaceStyleError("unsafe avatar state location")
-        if self.path.is_symlink() or (self.path.exists() and not self.path.is_file()):
+    def _check_path(self) -> Path:
+        try:
+            path = canonical_unredirected_path(self.path, allow_missing=True)
+        except UnsafePathError:
+            raise FaceStyleError("unsafe avatar state location") from None
+        if path.exists() and not path.is_file():
             raise FaceStyleError("unsafe avatar state file")
+        return path
 
     def load(self, fallback: FaceStyleConfig) -> AvatarStudioState:
         try:
-            self._check_path()
-            return AvatarStudioState.parse(_read_limited(self.path, MAX_PROFILE_BYTES))
+            return AvatarStudioState.parse(_read_limited(self._check_path(), MAX_PROFILE_BYTES))
         except (OSError, ValueError, RuntimeError, RecursionError):
             return AvatarStudioState(fallback)
 
     def save(self, state: AvatarStudioState) -> None:
         body = state.serialized()
-        self._check_path()
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self._check_path()
+        path = self._check_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if self._check_path() != path:
+            raise FaceStyleError("unsafe avatar state location")
         temporary = None
         try:
-            with NamedTemporaryFile(dir=self.directory, prefix=".avatar-studio-", delete=False) as stream:
+            with NamedTemporaryFile(dir=path.parent, prefix=".avatar-studio-", delete=False) as stream:
                 temporary = Path(stream.name)
                 stream.write(body)
                 stream.flush()
                 os.fsync(stream.fileno())
-            self._check_path()
-            os.replace(temporary, self.path)
+            if self._check_path() != path:
+                raise FaceStyleError("unsafe avatar state location")
+            os.replace(temporary, path)
         finally:
             if temporary is not None:
                 temporary.unlink(missing_ok=True)

@@ -48,6 +48,7 @@ class CodePatchTests(unittest.TestCase):
             self.proposal(new_content="\ud800")
 
     def test_links_blocked(self):
+        canonical_file = self.file.resolve(strict=True)
         hard = self.root / "hard.py"
         try:
             os.link(self.file, hard)
@@ -57,7 +58,7 @@ class CodePatchTests(unittest.TestCase):
             lstat = Path.lstat
             def fake_lstat(path):
                 info = lstat(path)
-                if path == self.file:
+                if path == canonical_file:
                     return SimpleNamespace(st_mode=info.st_mode, st_nlink=2, st_file_attributes=0)
                 return info
             with patch.object(Path, "lstat", fake_lstat):
@@ -75,7 +76,7 @@ class CodePatchTests(unittest.TestCase):
             lstat = Path.lstat
             def fake_lstat(path):
                 info = lstat(path)
-                if path == self.file:
+                if path == canonical_file:
                     return SimpleNamespace(st_mode=0o120777, st_nlink=1, st_file_attributes=0)
                 return info
             with patch.object(Path, "lstat", fake_lstat):
