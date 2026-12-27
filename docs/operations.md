@@ -90,6 +90,17 @@ verifícalos antes de seleccionar `--voice v14`. Una referencia ausente o con
 hash distinto bloquea la clonación. Audio, transcripciones y procesamiento
 DSP se mantienen en RAM. Piper sigue siendo el backend predeterminado.
 
+Para V14, `chat-ui` y `voice-status` usan `.ai-workspace/voice.local.toml`
+si existe. Puedes seleccionar otro TOML con `chat-ui --voice-config` o
+`voice-status --config`. En el perfil `v14_fusion_equilibrada`, apunta `model`
+al directorio local de Qwen3-TTS Base en modo `voice_clone`, con los pesos y
+el subdirectorio `speech_tokenizer`. Las rutas relativas del modelo se resuelven
+desde el TOML y las de la referencia desde la raíz del proyecto.
+
+`voice-status` muestra los bloqueos de configuración en `v14.issues`. Ejecuta
+`voice-status --probe-v14` para probar una frase en la GPU y comprobar si la
+VRAM disponible en ese momento basta para la síntesis.
+
 ### Simulador, chat y archivos locales
 
 Enlaza `face-simulate` y `chat-ui` estrictamente a `127.0.0.1`. Usa puertos
