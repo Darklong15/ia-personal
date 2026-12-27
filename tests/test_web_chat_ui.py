@@ -2375,7 +2375,10 @@ class WebChatConfigTests(unittest.TestCase):
             target = root / "gemini-entry"
             target.write_text("#!/usr/bin/env node\n", encoding="ascii")
             target.chmod(0o700)
-            launcher.symlink_to(target)
+            try:
+                launcher.symlink_to(target)
+            except (NotImplementedError, PermissionError):
+                self.skipTest("Gemini launcher symlinks are unavailable")
             node = launcher.parent / "node"
             node.write_text("#!/bin/sh\nprintf '1.2.3\\n'\n", encoding="ascii")
             node.chmod(0o700)

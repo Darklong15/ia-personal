@@ -15,6 +15,7 @@ from ai_workspace.context_summaries import summary_from_mapping
 from ai_workspace.execution_audit import ExecutionAuditLedger
 from ai_workspace.local_memory import LocalMemory
 from ai_workspace.network_guard import BindDecision
+from ai_workspace.remote_approvals import NonceRegistry, NonceRegistryError
 
 
 DEVICE_VALUE = "-".join(("offline", "device", "value", "for", "tests"))
@@ -22,6 +23,18 @@ FIXED_NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
 
 class ApiApprovalsBriefTests(unittest.TestCase):
+    def test_failed_nonce_registry_setup_releases_database(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            database = Path(directory) / "nonces.sqlite3"
+            database.write_bytes(b"invalid SQLite database")
+            with self.assertRaisesRegex(NonceRegistryError, "nonce registry is unavailable"):
+                try:
+                    NonceRegistry(database).ensure_ready()
+                except NonceRegistryError:
+                    # Windows cannot remove a database while SQLite still holds it.
+                    database.unlink()
+                    raise
+
     def test_brief_and_search_are_sanitized_and_workspace_isolated(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

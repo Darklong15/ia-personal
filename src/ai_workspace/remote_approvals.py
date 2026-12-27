@@ -53,15 +53,19 @@ class NonceRegistry:
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.path)
-        connection.execute(
-            """
-            CREATE TABLE IF NOT EXISTS consumed_nonces (
-                nonce_hash TEXT PRIMARY KEY CHECK(length(nonce_hash) = 64),
-                expires_at INTEGER NOT NULL
+        try:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS consumed_nonces (
+                    nonce_hash TEXT PRIMARY KEY CHECK(length(nonce_hash) = 64),
+                    expires_at INTEGER NOT NULL
+                )
+                """
             )
-            """
-        )
-        connection.commit()
+            connection.commit()
+        except sqlite3.Error:
+            connection.close()
+            raise
         return connection
 
     def ensure_ready(self) -> None:

@@ -249,11 +249,16 @@ class _FaceRequestHandler(BaseHTTPRequestHandler):
         lengths = headers.get_all("Content-Length", [])
         if len(lengths) != 1 or not lengths[0].isascii() or not lengths[0].isdecimal():
             return
+        max_drain_bytes = _MAX_POST_DRAIN_BYTES
+        if (self.path in {_PROFILE_IMPORT, _PROFILE_PREVIEW}
+                and headers.get_all("Origin") == [self.server.url]):
+            # Drain through the first oversized profile so the client can read its rejection.
+            max_drain_bytes = MAX_PROFILE_BYTES + 1
         digits = lengths[0].lstrip("0")
-        if not digits or len(digits) > len(str(_MAX_POST_DRAIN_BYTES)):
+        if not digits or len(digits) > len(str(max_drain_bytes)):
             return
         pending = int(digits)
-        if pending > _MAX_POST_DRAIN_BYTES:
+        if pending > max_drain_bytes:
             return
         # Read only well-framed bytes. A deadline also bounds slow uploads that
         # send a few bytes at a time under the normal per-read socket timeout.

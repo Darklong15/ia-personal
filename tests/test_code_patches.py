@@ -85,9 +85,18 @@ class CodePatchTests(unittest.TestCase):
         with self.assertRaises(CodeContextError):
             build_patch_proposal(self.root, [{"path": "link.py", "new_content": "x"}])
 
+    def init_git(self, branch):
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+        result = subprocess.run(
+            ["git", "init", "--quiet", "--template=", "-b", branch],
+            cwd=self.root, env=env, capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+
     @unittest.skipUnless(shutil.which("git"), "Git unavailable")
     def test_main_and_unconfirmed_branch(self):
-        subprocess.run(["git", "init", "-b", "main", str(self.root)], check=True, capture_output=True)
+        self.init_git("main")
         with self.assertRaises(CodeContextError):
             self.proposal(new_content="x")
         (self.root / ".git" / "HEAD").write_text("invalid", encoding="utf-8")
@@ -96,7 +105,7 @@ class CodePatchTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("git"), "Git unavailable")
     def test_git_backup_ignored_and_branch_rechecked(self):
-        subprocess.run(["git", "init", "-b", "develob", str(self.root)], check=True, capture_output=True)
+        self.init_git("develob")
         proposal = self.proposal(new_content="changed")
         with self.assertRaises(CodeContextError):
             apply_patch_proposal(proposal)

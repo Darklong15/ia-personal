@@ -41,3 +41,37 @@ jobs:
         run: python scripts/check_repository.py
       - name: Verify installed packages
         run: python -m pip check
+
+  windows-ci:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Install workspace package
+        run: python -m pip install --no-deps -e .
+      - name: Run policy tests
+        run: python -m unittest discover -s tests -v
+      - name: Verify repository policy
+        run: python scripts/check_repository.py
+      - name: Validate Agent Skills
+        run: python -m ai_workspace.cli skills validate
+      - name: Validate providers
+        run: python -m ai_workspace.cli providers validate
+      - name: Validate face packs
+        run: python -m ai_workspace.cli face-packs validate
+      - name: Check web JavaScript syntax
+        run: |
+          foreach ($file in Get-ChildItem -Path src/ai_workspace/web_assets -Filter '*.js' -File -Recurse) {
+            node --check $file.FullName
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Verify installed packages
+        run: python -m pip check
