@@ -616,7 +616,8 @@ class WebChatSession:
     ) -> dict[str, object]:
         if code_context:
             code_context += (
-                '\nSi el usuario solicita editar código, propone exclusivamente archivos existentes '
+                '\nUsa Markdown dentro de reply para explicar el código y cercas con el lenguaje '
+                'para los ejemplos. Si el usuario solicita editar código, propone exclusivamente archivos existentes '
                 'mediante un bloque JSON cercado con {"code_patch":{"title":"...","edits":'
                 '[{"path":"rel/file.py","old_text":"...","new_text":"..."}]}}. '
                 'No afirmes que se aplicó: requiere confirmación humana.'

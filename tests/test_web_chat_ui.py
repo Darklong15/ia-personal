@@ -925,9 +925,86 @@ global.fetch = async () => {
         self.assertEqual(active["brief"]["top_priorities"], ["Preparar lista"])
         self.assertEqual(active["brief"]["troko_snapshot"]["pending_habits"], ["Leer"])
         self.assertEqual([item["name"] for item in explicit["brief"]["workspaces"]], ["primero", "segundo"])
+        self.assertIn("Resumen diario (todos los proyectos)", explicit["formatted"])
         self.assertIn("Revisar informe", explicit["formatted"])
         self.assertEqual(self._tree_snapshot(), before)
         self.tool_transport.send.assert_not_called()
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js unavailable")
+    def test_focus_tools_discard_late_results_and_clear_on_workspace_change(self):
+        script = self.request("GET", "/assets/app.js")[2].decode("utf-8")
+        tools = "const toolPanels = " + script.split("const toolPanels = ", 1)[1].split("function toolList", 1)[0]
+        fields = "function workspaceFields(data)" + script.split("function workspaceFields(data)", 1)[1].split(
+            "function syncRemoteConsent", 1
+        )[0]
+        harness = """
+const assert = require("node:assert/strict");
+const nodes = new Map();
+function $(id) {
+  if (!nodes.has(id)) nodes.set(id, {
+    options: [], selectedOptions: [{textContent: "Local"}], value: "local",
+    textContent: "", children: [], reset() {},
+    append(...children) { this.children.push(...children); },
+    replaceChildren(...children) { this.children = children; }
+  });
+  return nodes.get(id);
+}
+const state = name => ({
+  active_workspace: name && {name}, workspaces: [], active_provider: "local_llm"
+});
+let workspaceState = state("primero");
+const activeRoute = () => ({
+  workspace: workspaceState.active_workspace?.name ?? null, provider: "local_llm"
+});
+const option = () => ({});
+const modelFields = () => {}, syncCodeWorkspaceDisplay = () => {}, clearAttachments = () => {};
+const resetPatchControls = () => {}, resetCodeTests = () => {};
+const codeDrawerOpen = false, trokoState = null;
+const pending = [];
+const api = (path, data, signal) => new Promise((resolve, reject) => {
+  pending.push({path, signal, resolve, reject});
+});
+const render = (result, value) => result.replaceChildren(value);
+""" + tools + fields + """
+(async () => {
+  const oldBrief = runTool("/api/brief", {}, render);
+  const audit = runTool("/api/organize/audit", {}, render);
+  workspaceFields(state("segundo"));
+  assert(pending[0].signal.aborted);
+  assert.deepEqual($("tool-result").children, []);
+  assert.equal($("tool-status").textContent, "");
+
+  const rescue = runTool("/api/rescue", {}, render);
+  pending[0].resolve("brief obsoleto");
+  await oldBrief;
+  assert.deepEqual($("tool-result").children, []);
+  assert.equal($("tool-status").textContent, "Consultando.");
+
+  pending[2].resolve("rescate vigente");
+  await rescue;
+  assert.deepEqual($("tool-result").children, ["rescate vigente"]);
+  workspaceFields(state("segundo"));
+  assert.deepEqual($("tool-result").children, ["rescate vigente"]);
+  workspaceFields(state(null));
+  assert.deepEqual($("tool-result").children, []);
+  assert.equal($("tool-status").textContent, "");
+
+  const oldRescue = runTool("/api/rescue", {}, render);
+  workspaceFields(state("primero"));
+  assert(pending[3].signal.aborted);
+  pending[3].reject(new Error("error obsoleto"));
+  await oldRescue;
+  assert.equal($("tool-status").textContent, "");
+
+  pending[1].resolve("auditoría vigente");
+  await audit;
+  assert.deepEqual($("organize-result").children, ["auditoría vigente"]);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        checked = subprocess.run(
+            ["node", "-"], input=harness.encode("utf-8"), capture_output=True, timeout=10,
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr.decode("utf-8"))
 
     def test_smart_brief_uses_injected_transport_and_falls_back(self):
         self._tool_workspace("primero", "Revisar informe")
@@ -980,7 +1057,7 @@ global.fetch = async () => {
         self.assertEqual(plan["immediate_action"], "Revisar informe")
         self.assertEqual(plan["next_steps"], ["Preparar datos", "Enviar borrador"])
         self.assertEqual(plan["park_for_later"], ["Archivar notas"])
-        self.assertIn("Start now: Revisar informe", result["formatted"])
+        self.assertIn("Empieza ahora: Revisar informe", result["formatted"])
         default = self.api("POST", "/api/rescue")["rescue"]
         self.assertEqual(default["recommended_minutes"], 15)
         self.assertIsNone(default["blocker"])

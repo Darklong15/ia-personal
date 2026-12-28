@@ -529,7 +529,7 @@ def build_parser() -> argparse.ArgumentParser:
     voice_status = subparsers.add_parser(
         "voice-status", help="valida la configuración de voz local opcional"
     )
-    voice_status.add_argument("--config", type=Path)
+    voice_status.add_argument("--voice-config", "--config", dest="config", type=Path)
     voice_status.add_argument(
         "--probe-v14", action="store_true", help="sintetiza una frase de prueba en RAM para comprobar V14",
     )
@@ -588,9 +588,7 @@ def build_parser() -> argparse.ArgumentParser:
     chat_live.add_argument(
         "--local-llm-config", type=Path, default=DEFAULT_LOCAL_LLM_CONFIG
     )
-    chat_live.add_argument(
-        "--voice-config", type=Path, default=DEFAULT_VOICE_CONFIG
-    )
+    chat_live.add_argument("--voice-config", type=Path)
     chat_live.add_argument("--model")
     chat_live.add_argument("--stt-model")
     chat_live.add_argument("--stt-device")
@@ -1274,7 +1272,7 @@ def _run_api_serve(args: argparse.Namespace) -> int:
 def _run_chat_live(args: argparse.Namespace) -> int:
     options = dict(
         local_llm_config=args.local_llm_config,
-        voice_config=args.voice_config,
+        **_desktop_voice_options(args.voice_config),
         model_override=args.model,
         stt_model_override=args.stt_model,
         stt_device_override=args.stt_device,
@@ -1480,10 +1478,9 @@ def _run_chat_ui(
             host=args.host, port=int(args.port), style=style, packs_dir=args.packs_dir,
             state_dir=getattr(args, "avatar_state_dir", None)
         )
-        v14_config = args.voice_config or _default_v14_config()
         options = dict(
             local_llm_config=args.local_llm_config,
-            voice_config=args.voice_config or DEFAULT_VOICE_CONFIG,
+            **_desktop_voice_options(args.voice_config),
             model_override=None if args.model is None else _model_name(args.model),
             stt_model_override=args.stt_model,
             stt_device_override=args.stt_device,
@@ -1498,14 +1495,12 @@ def _run_chat_ui(
             notes_file=args.notes_file,
         )
         if args.dry_run:
-            if args.voice == "v14":
-                options["voice_config"] = checked_local_voice_path(v14_config)
             result = validate_live_configuration(
                 **options, face_url="http://127.0.0.1:8766"
             )
             result["local_llm"]["model"] = _model_name(result["local_llm"]["model"])
             result["web"] = config.to_dict()
-            result["browser_opened"] = result["microphone_opened"] = False
+            result["browser_opened"] = False
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
         manager = WorkspaceManager(DEFAULT_MEMORY_ROOT, ROOT / "docs" / "templates")
@@ -1513,8 +1508,6 @@ def _run_chat_ui(
         options["workspace"] = None
         bridge = build_live_bridge(
             **options,
-            offline_voice=True,
-            v14_voice_config=v14_config,
             provider_executors={
                 provider: partial(_chat_remote_turn, provider) for provider in ("gemini_cli", "chatgpt")
             },
@@ -1557,7 +1550,10 @@ def _run_chat_ui(
         else:
             print(json.dumps({"error": "No se pudo iniciar el chat local."}))
         return 2
-    except (ConversationBridgeError, OSError, KeyError, ValueError):
+    except ConversationBridgeError as error:
+        print(json.dumps({"error": "No se pudo iniciar el chat local.", "error_code": error.code}))
+        return 2
+    except (OSError, KeyError, ValueError):
         print(json.dumps({"error": "No se pudo iniciar el chat local."}))
         return 2
     except KeyboardInterrupt:
@@ -1565,7 +1561,9 @@ def _run_chat_ui(
     return 0
 
 
-def _default_v14_config() -> Path:
+def _resolve_voice_config(explicit: Path | None) -> Path:
+    if explicit is not None:
+        return explicit
     local = DEFAULT_MEMORY_ROOT / "voice.local.toml"
     try:
         checked_local_voice_path(local)
@@ -1574,6 +1572,14 @@ def _default_v14_config() -> Path:
     except (OSError, ValueError):
         pass  # Let the local config check report an inaccessible file.
     return local
+
+
+def _desktop_voice_options(explicit: Path | None) -> dict[str, object]:
+    return {
+        "voice_config": _resolve_voice_config(explicit),
+        "offline_voice": True,
+        "piper_model_path": (explicit or DEFAULT_VOICE_CONFIG).parent / "piper.onnx",
+    }
 
 
 def _run_voice_status(args: argparse.Namespace) -> int:
@@ -1592,7 +1598,7 @@ def _run_voice_status(args: argparse.Namespace) -> int:
         "cuda": _passive_cuda_available(),
     }
     try:
-        path = checked_local_voice_path(args.config or _default_v14_config())
+        path = checked_local_voice_path(_resolve_voice_config(args.config))
         config = VoiceConfig.from_file(path)
     except (OSError, ValueError) as error:
         code = error.code if isinstance(error, VoiceConfigurationError) else "invalid_voice_config"

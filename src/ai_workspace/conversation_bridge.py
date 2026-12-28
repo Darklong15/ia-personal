@@ -635,9 +635,12 @@ def _memory_context(
 
 def _reply_instructions() -> str:
     return (
-        "Responde brevemente y solamente con JSON válido en la forma "
-        '{"emotion":"<catalogo>","reply":"<texto>"}. '
-        f"Emociones permitidas: {', '.join(EMOTION_CATALOG)}. No uses Markdown."
+        "Devuelve solo un objeto JSON válido, sin cercas de código alrededor del objeto, "
+        'con la forma {"emotion":"<catalogo>","reply":"<texto>"}. '
+        f"Emociones permitidas: {', '.join(EMOTION_CATALOG)}. "
+        "Escribe el contenido de reply en español claro y con el detalle que requiera la consulta. "
+        "Dentro de reply puedes usar Markdown, incluidas listas y bloques de código. "
+        "Escapa los saltos de línea y las comillas según las reglas de JSON."
     )
 
 
@@ -1039,14 +1042,16 @@ def _validate_voice_mode(value: str) -> str:
     return value
 
 
-def _load_voice_config(path: str | Path) -> VoiceConfig:
+def _load_voice_config(path: str | Path, *, offline: bool = False) -> VoiceConfig:
     from .voice_pipeline import VoiceConfigurationError
 
     try:
+        if offline:
+            path = checked_local_voice_path(Path(path))
         return VoiceConfig.from_file(path)
     except (OSError, ValueError) as error:
         code = error.code if isinstance(error, VoiceConfigurationError) else "invalid_voice_config"
-        raise ConversationBridgeError(code, "voice configuration could not be loaded") from error
+        raise ConversationBridgeError(code, "No se pudo cargar la configuración de voz.") from None
 
 
 def _ptt_settings(
@@ -1129,6 +1134,7 @@ class LiveConversationBridge:
         notes_file: str | Path | None = None,
         offline_voice: bool = False,
         v14_voice_config: str | Path | None = None,
+        piper_model_path: str | Path | None = None,
         active_workspace: WorkspaceContext | None = None,
         active_provider: str = "local_llm",
         provider_executors: Mapping[str, Callable[..., str]] | None = None,
@@ -1155,6 +1161,7 @@ class LiveConversationBridge:
         self.voice_mode = _validate_voice_mode(voice_mode)
         self.voice_config = Path(voice_config)
         self.v14_voice_config = self.voice_config if v14_voice_config is None else Path(v14_voice_config)
+        self._piper_model_path = None if piper_model_path is None else Path(piper_model_path)
         self._voice_workspace_root = root
         self.offline_voice = offline_voice
         self.audio_player = audio_player or _default_audio_player
@@ -1247,7 +1254,9 @@ class LiveConversationBridge:
             )
         if not isinstance(prompt, str) or not prompt.strip():
             raise ConversationBridgeError("invalid_prompt", "El mensaje está vacío.")
-        system = "\n\n".join(filter(None, (_reply_instructions(), self._workspace_prompt(), code_context)))
+        system = "\n\n".join(filter(None, (
+            _reply_instructions(), self._capabilities_prompt(), self._workspace_prompt(), code_context,
+        )))
         try:
             if cancel is None:
                 return execute(system, prompt.strip())
@@ -1329,10 +1338,13 @@ class LiveConversationBridge:
             "notes_in_prompt": [note.id for note in self._prompt_notes(notes)],
         }
 
+    def _voice_settings(self) -> tuple[VoiceConfig, tuple[str, str]]:
+        config = _load_voice_config(self.voice_config, offline=self.offline_voice)
+        return config, _ptt_settings(config, self._stt_model_override, self._stt_device_override)
+
     def _ptt_available(self) -> bool:
         try:
-            config = _load_voice_config(self.voice_config)
-            _ptt_settings(config, self._stt_model_override, self._stt_device_override)
+            self._voice_settings()
             capture_available = (
                 not isinstance(self.mic_recorder, SoundDevicePttRecorder)
                 or find_spec("sounddevice") is not None
@@ -1344,21 +1356,27 @@ class LiveConversationBridge:
         except (ConversationBridgeError, ImportError, ValueError):
             return False
 
-    def _session_prompt(self) -> str:
+    def _capabilities_prompt(self) -> str:
         face = "sí" if self.face_enabled else "no"
         ptt = "sí" if self._ptt_available() else "no"
         voice = {"off": "off", "piper": "piper (CPU)", "v14": "v14 (GPU)"}[self.voice_mode]
-        sections = [
+        synthesis = "desactivada" if self.voice_mode == "off" else "activada"
+        return (
             "Capacidades de esta sesión.\n"
             f"Rostro digital integrado de 240×240: {face}.\n"
-            f"Modo de voz: {voice}.\n"
+            f"Modo de voz: {voice}. Síntesis de voz: {synthesis}.\n"
             f"Micrófono Push-to-Talk disponible: {ptt} según configuración y dependencias. "
             "El dispositivo se comprueba al iniciar la captura.\n"
-            f"Skill activa: {self.active_skill or 'ninguna'}.\n"
-            "La aplicación local (chat-live o chat-ui) gestiona la síntesis de audio y "
-            "el micrófono Push-to-Talk. El modelo solo genera texto. "
+            "La aplicación local (chat-live o chat-ui) reproduce las respuestas cuando "
+            "la síntesis está activada y recibe audio al pulsar para hablar cuando el "
+            "micrófono está disponible. "
             "Si preguntan por voz, rostro o micrófono, responde según este estado. "
             "El rostro digital se genera sin reconocimiento facial."
+        )
+
+    def _session_prompt(self) -> str:
+        sections = [
+            self._capabilities_prompt() + f"\nSkill activa: {self.active_skill or 'ninguna'}."
         ]
         if self.profile_context:
             sections.append(
@@ -1565,38 +1583,45 @@ class LiveConversationBridge:
         except ConversationBridgeError:
             return False
 
+    def _local_v14_config(self) -> VoiceConfig:
+        try:
+            path = checked_local_voice_path(self.v14_voice_config)
+        except (OSError, ValueError):
+            raise ConversationBridgeError(
+                "invalid_voice_config", "No se pudo cargar la configuración de voz."
+            ) from None
+        config, issues = prepare_local_v14(_load_voice_config(path), path, self._voice_workspace_root)
+        if config is None:
+            raise ConversationBridgeError(issues[0], "La configuración local de V14 no es válida.")
+        return config
+
     def _new_tts_engine(self, mode: str) -> TtsEngine:
         if self.tts_engine_factory is not None:
             return self.tts_engine_factory(mode)
         if mode == "piper":
             from .voice_pipeline import PiperTtsEngine
 
-            _load_voice_config(self.voice_config)
+            _load_voice_config(self.voice_config, offline=self.offline_voice)
             configured = os.environ.get("AI_WORKSPACE_PIPER_MODEL", "").strip()
             model_path = (
                 Path(configured)
                 if configured
-                else self.voice_config.with_name("piper.onnx")
+                else self._piper_model_path or self.voice_config.with_name("piper.onnx")
             )
-            if self.offline_voice and model_path.drive.startswith("\\\\"):
-                raise ConversationBridgeError(
-                    "local_voice_model_required", "Piper requiere un modelo local."
-                )
-            return PiperTtsEngine(model_path)
-        if mode == "v14":
-            path = self.v14_voice_config
             if self.offline_voice:
                 try:
-                    path = checked_local_voice_path(path)
+                    model_path = checked_local_voice_path(model_path)
+                    checked_local_voice_path(model_path.with_suffix(model_path.suffix + ".json"))
                 except (OSError, ValueError):
-                    raise ConversationBridgeError("invalid_voice_config", "Invalid V14 voice configuration") from None
-                config, issues = prepare_local_v14(
-                    _load_voice_config(path), path, self._voice_workspace_root,
-                )
-                if config is None:
-                    raise ConversationBridgeError(issues[0], "Invalid local V14 voice configuration")
+                    raise ConversationBridgeError(
+                        "local_voice_model_required", "Piper requiere un modelo local."
+                    ) from None
+            return PiperTtsEngine(model_path)
+        if mode == "v14":
+            if self.offline_voice:
+                config = self._local_v14_config()
             else:
-                config = _validate_v14_config(_load_voice_config(path))
+                config = _validate_v14_config(_load_voice_config(self.v14_voice_config))
                 config = replace(config, tts_backend="qwen_tts")
             return build_tts_engine(config, local_files_only=self.offline_voice)
         raise ConversationBridgeError(
@@ -1644,10 +1669,7 @@ class LiveConversationBridge:
         """Capture and transcribe one explicitly requested voice turn in RAM."""
         playback_id = self._begin_playback_turn()
         try:
-            config = _load_voice_config(self.voice_config)
-            settings = _ptt_settings(
-                config, self._stt_model_override, self._stt_device_override
-            )
+            config, settings = self._voice_settings()
         except ConversationBridgeError:
             self._emit_for_turn(playback_id, "error", "concerned", speaking=False)
             raise
@@ -1839,6 +1861,8 @@ def validate_live_configuration(
     skill_name: str | None = None,
     profile_path: str | Path | None = None,
     notes_file: str | Path | None = None,
+    offline_voice: bool = False,
+    piper_model_path: str | Path | None = None,
 ) -> dict[str, object]:
     """Validate a live session without sockets, models, or private paths."""
     mode = _validate_voice_mode(voice_mode)
@@ -1860,17 +1884,21 @@ def validate_live_configuration(
         skill_name=skill_name,
         profile_path=profile_path,
         notes_file=notes_file,
+        stt_model_override=stt_model_override,
+        stt_device_override=stt_device_override,
+        offline_voice=offline_voice,
+        piper_model_path=piper_model_path,
     )
     client = bridge.chat_client
-    config = _load_voice_config(voice_config)
-    model, device = _ptt_settings(config, stt_model_override, stt_device_override)
-    if mode == "v14":
+    config, (model, device) = bridge._voice_settings()
+    if mode == "v14" and not offline_voice:
         _validate_v14_config(config)
     return {
         "status": "ready",
         "dry_run": True,
         "sockets_opened": False,
         "models_loaded": False,
+        "microphone_opened": False,
         "local_llm": {
             "loopback": True,
             "model": client.config.model,
@@ -1914,6 +1942,7 @@ def build_live_bridge(
     notes_file: str | Path | None = None,
     offline_voice: bool = False,
     v14_voice_config: str | Path | None = None,
+    piper_model_path: str | Path | None = None,
     provider_executors: Mapping[str, Callable[..., str]] | None = None,
     workspace_policy: Callable[[str], WorkspaceSettings] | None = None,
 ) -> LiveConversationBridge:
@@ -1942,9 +1971,14 @@ def build_live_bridge(
         notes_file=notes_file,
         offline_voice=offline_voice,
         v14_voice_config=v14_voice_config,
+        piper_model_path=piper_model_path,
         provider_executors=provider_executors,
         workspace_policy=workspace_policy,
     )
+    if offline_voice:
+        bridge._voice_settings()
+        if bridge.voice_mode == "v14":
+            bridge._local_v14_config()
     if skill_name is not None:
         bridge.activate_skill(skill_name)
     return bridge

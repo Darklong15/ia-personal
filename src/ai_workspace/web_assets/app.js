@@ -245,37 +245,49 @@ document.addEventListener("keydown", event => {
 });
 
 const toolPanels = {
-  focus: {result: $("tool-result"), status: $("tool-status"), request: 0},
+  focus: {result: $("tool-result"), status: $("tool-status"), request: 0, controller: null},
   organize: {result: $("organize-result"), status: $("organize-status"), request: 0}
 };
 const toolNames = ["brief", "rescue"];
 
+function resetFocusTool() {
+  const panel = toolPanels.focus;
+  panel.request++;
+  panel.controller?.abort();
+  panel.controller = null;
+  panel.status.textContent = "";
+  panel.result.replaceChildren();
+}
+
 for (const name of toolNames) {
   $("tool-" + name).onclick = () => {
-    const panel = toolPanels.focus;
-    panel.request++;
+    resetFocusTool();
     for (const tool of toolNames) {
       $("tool-" + tool).setAttribute("aria-pressed", String(tool === name));
       $(tool + "-form").hidden = tool !== name;
     }
-    panel.status.textContent = "";
-    panel.result.replaceChildren();
   };
 }
 
 async function runTool(path, data, render) {
   const panel = path.startsWith("/api/organize/") ? toolPanels.organize : toolPanels.focus;
-  // A response from an earlier submission must not replace this panel's current result.
   const request = ++panel.request;
+  const controller = panel === toolPanels.focus ? new AbortController() : null;
+  if (controller) {
+    panel.controller?.abort();
+    panel.controller = controller;
+  }
   panel.result.replaceChildren();
   panel.status.textContent = "Consultando.";
   try {
-    const result = await api(path, data);
+    const result = await api(path, data, controller?.signal);
     if (request !== panel.request) return;
     render(panel.result, result);
     panel.status.textContent = "Resultado listo.";
   } catch (error) {
     if (request === panel.request) panel.status.textContent = error.message;
+  } finally {
+    if (controller && request === panel.request) panel.controller = null;
   }
 }
 
@@ -291,7 +303,7 @@ function toolList(toolResult, title, items, tag = "ul") {
 }
 
 function showBrief(toolResult, {brief}) {
-  toolResult.append(element("h3", brief.scope === "all" ? "Brief de todos los workspaces" : "Brief del workspace"));
+  toolResult.append(element("h3", brief.scope === "all" ? "Resumen diario de todos los proyectos" : "Resumen diario del proyecto"));
   for (const workspace of brief.workspaces) {
     const counts = workspace.task_counts;
     toolResult.append(element("p", workspace.name + " · " + counts.open + " abiertas · " + counts.completed + " completadas"));
@@ -304,7 +316,7 @@ function showBrief(toolResult, {brief}) {
   toolList(toolResult, "Recordatorios activos", troko.active_reminders.map(item => item.time + " · " + item.title));
   const timer = troko.pomodoro;
   toolResult.append(element("p", timer
-    ? "Pomodoro · " + timer.state + " · " + trokoTime(timer.remaining_seconds)
+    ? "Pomodoro · " + trokoTimerLabel(timer) + " · " + trokoTime(timer.remaining_seconds)
     : "Pomodoro no disponible."));
   showToolSmart(toolResult, brief);
 }
@@ -313,13 +325,13 @@ function showRescue(toolResult, {rescue}) {
   toolResult.append(element("h3", "Micro-acción inmediata · " + rescue.recommended_minutes + " min"),
     element("strong", rescue.immediate_action));
   toolList(toolResult, "Siguientes pasos", rescue.next_steps, "ol");
-  toolList(toolResult, "Para aparcar", rescue.park_for_later);
+  toolList(toolResult, "Para más adelante", rescue.park_for_later);
   showToolSmart(toolResult, rescue);
 }
 
 function showToolSmart(toolResult, result) {
   if (result.smart_summary) toolResult.append(element("p", result.smart_summary));
-  if (result.smart_fallback) toolResult.append(element("p", "Smart no disponible. Resultado local sin LLM."));
+  if (result.smart_fallback) toolResult.append(element("p", "No se pudo generar el resumen con el modelo local. Se muestran los datos disponibles."));
 }
 
 function showOrganizeProfile(toolResult, detected, profile) {
@@ -1245,6 +1257,7 @@ function workspaceFields(data) {
   }
   if (before.provider !== after.provider) resetPatchControls();
   if (before.workspace !== after.workspace) {
+    resetFocusTool();
     $("repo-form").reset();
     $("messages").replaceChildren();
     $("prompt").value = "";
