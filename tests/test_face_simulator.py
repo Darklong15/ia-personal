@@ -312,6 +312,17 @@ assert.deepEqual(sample(301), target);
                    f"const studioPayload = {studio_payload.decode('utf-8')};\n") + """
 const assert = require("node:assert/strict");
 let editorOnly = false;
+let clock = 0, randomValue = .5;
+globalThis.performance = {now: () => clock};
+Math.random = () => randomValue;
+const timers = new Map();
+let timerId = 0;
+globalThis.setTimeout = (callback, delay) => {
+  const id = ++timerId;
+  timers.set(id, {callback, delay});
+  return id;
+};
+globalThis.clearTimeout = id => timers.delete(id);
 const media = {matches: false, addEventListener(type, callback) { listeners["media-" + type] = callback; }};
 globalThis.matchMedia = () => media;
 let operations = [], listeners = {}, nodes = new Map(), raf = new Map(), sequence = 0;
@@ -613,7 +624,8 @@ base.naturalWidth = 0;
 style.background_color = "#123456";
 const [id, tick] = [...raf][0];
 raf.delete(id);
-tick(1100);
+clock = 1100;
+tick(clock);
 assert(operations.some(op => op[0] === "main" && op[1] === "fillRect"));
 assert(operations.some(op => op[0] === "main" && op[1] === "fill"));
 style.show_fps = false;
@@ -739,7 +751,12 @@ assert.deepEqual(drawNames(), [url("speaking"), url("rest")]);
 style = {...style, render_mode: "eyes", performance_profile: "desktop", shape: "rounded"};
 apply({...initial, operational_state: "speaking", speaking: true});
 acceptLipTrack({...playback, elapsed_ms: 25}, 3000, 3000);
-const frame = now => { nextFrame = null; operations = []; render(now); };
+const frame = now => {
+  clock = now;
+  nextFrame = null;
+  operations = [];
+  render(now);
+};
 const speakingBars = () => operations.filter((op, i) => op[1] === "moveTo"
   && [104, 112, 120, 128, 136].includes(op[2])
   && operations[i + 1]?.[1] === "lineTo" && operations[i + 1][2] === op[2]
@@ -780,9 +797,7 @@ stopAudioLipSync(playback.playback_id);
 acceptLipTrack({...playback, elapsed_ms: 25}, 55000, 55000);
 assert.equal(mouthOpening(55001), .8);
 
-// Use a deterministic clock and random source for autonomous movement.
-const originalRandom = Math.random;
-Math.random = () => .5;
+// Use fixed random inputs for the autonomous movement scenarios.
 style.performance_profile = "desktop";
 currentEmotions = {};
 resetBehavior();
@@ -811,7 +826,7 @@ for (const [name, amplitude] of [["embedded", .65], ["lite", 0]]) {
 }
 style.performance_profile = "desktop";
 resetBehavior();
-Math.random = () => 0;
+randomValue = 0;
 const listeningAt = now => avatarBehavior(now, {listening: 1});
 assert.deepEqual(listeningAt(0).blink, [0, 0]);
 assert.deepEqual(listeningAt(2790).blink, [0, 0]);
@@ -825,7 +840,7 @@ for (const emotion of ["sleepy", "wink", "happy"]) {
   assert.deepEqual(listeningAt(4000).blink, [0, 0]);
   assert.equal(listeningAt(6865).blink[0], 1);
 }
-Math.random = () => .99;
+randomValue = .99;
 resetBehavior();
 listeningAt(0);
 assert.deepEqual(listeningAt(5400).blink, [0, 0]);
@@ -837,34 +852,31 @@ for (const operational_state of ["thinking", "generating", "executing"]) {
 }
 
 // Drive the real render path through state changes with an active audio sample.
-const originalPerformance = globalThis.performance;
-let clock = 60000;
-globalThis.performance = {now: () => clock};
+clock = 60000;
 nextFrame = previousDraw = null;
 resetBehavior();
 style.show_mouth = true;
 apply({...initial, operational_state: "thinking"});
 const activeAudio = {currentTime: 10.031};
 startAudioLipSync(playback, activeAudio, 10, () => assert.fail("Unexpected retirement"));
-const drawAt = time => { clock = time; frame(time); };
 const leftEye = () => operations.find(op => op[0] === "main" && op[1] === "translate"
   && op[2] > 60 && op[2] < 100 && op[3] > 95 && op[3] < 120).slice(2);
-drawAt(60500);
+frame(60500);
 const thinkingEye = leftEye();
 assert(thinkingEye[0] > 120 - 39 && thinkingEye[1] < 110);
 assert.equal(proceduralMouth()[0][5], 10);
 apply({...initial, operational_state: "listening"});
-drawAt(60500);
+frame(60500);
 assert.deepEqual(leftEye(), thinkingEye);
-drawAt(60600);
+frame(60600);
 assert(leftEye()[0] < thinkingEye[0] && leftEye()[0] > 120 - 39);
-drawAt(61000);
+frame(61000);
 const listeningEye = leftEye();
 assert.deepEqual(listeningEye, [120 - 39, 108.8]);
 assert.equal(proceduralMouth()[0][5], 10);
 const speaking = {...initial, operational_state: "speaking", speaking: true};
 apply(speaking);
-drawAt(61500);
+frame(61500);
 assert.deepEqual(leftEye(), [120 - 39, 110]);
 assert.equal(proceduralMouth()[0][5], 10);
 assert.deepEqual(JSON.parse($("contract").textContent), speaking);
@@ -872,8 +884,8 @@ assert.deepEqual(JSON.parse($("contract").textContent), speaking);
 packManifest = layeredManifest;
 style.render_mode = "pack";
 apply({...initial, operational_state: "idle"});
-drawAt(62000);
-drawAt(63000);
+frame(62000);
+frame(63000);
 assert(operations.some(op => op[0] === "main" && op[1] === "scale"
   && op[2] === 1 && op[3] > .98 && op[3] < 1));
 assert(operations.some(op => op[0] === "main" && op[1] === "scale"
@@ -884,19 +896,18 @@ listeners["media-change"]();
 assert.deepEqual(avatarBehavior(63000, {idle: 1}), stillBehavior);
 assert.deepEqual(avatarBehavior(68000, {thinking: 1}), stillBehavior);
 style.render_mode = "eyes";
-drawAt(64000);
+frame(64000);
 const reducedFrame = operations;
-drawAt(68500);
+frame(68500);
 assert.deepEqual(operations, reducedFrame);
 assert.equal(proceduralMouth()[0][5], 10);
 activeAudio.currentTime = 10.06;
-drawAt(68600);
+frame(68600);
 assert.equal(proceduralMouth().length, 0);
 media.matches = false;
 listeners["media-change"]();
 stopAudioLipSync(playback.playback_id);
-globalThis.performance = originalPerformance;
-Math.random = originalRandom;
+randomValue = .5;
 nextFrame = previousDraw = null;
 style.show_mouth = false;
 
@@ -939,10 +950,14 @@ style.show_mouth = false;
   document.visibilityState = "visible";
   listeners.visibilitychange();
   await new Promise(setImmediate);
+  assert.deepEqual([...timers.values()].map(timer => timer.delay), [100]);
   clearTimeout(lipTimer);
   assert.equal(requests, 1);
   assert.equal(lipTrack.playback_id, "e".repeat(32));
+  // The response reports 66 ms. Only advancing the fake clock reaches the 75 ms sample.
   assert.equal(mouthOpening(performance.now()), 0);
+  clock += 9;
+  assert.equal(mouthOpening(performance.now()), .4);
 
   // Real editor handlers share the same confirmed style snapshots as Undo/Redo.
   styleWrites = Promise.resolve();
@@ -980,10 +995,10 @@ style.show_mouth = false;
   assert(operations.some(op => op[1] === "translate" && Math.abs(op[2] - 168) < 1e-8 && op[3] === 216));
   assert(operations.some(op => op[1] === "scale" && Math.abs(op[3] - 11.5 / 6) < 1e-8));
   assert(operations.some(op => op[1] === "rotate" && op[2] !== 0));
-  frame(3120);
+  frame(clock + 20);
   assert(operations.some(op => op[0] === "editor-preview" && op[1] === "drawImage" && op[2] === mockCanvas));
   editorOnly = true;
-  frame(3150);
+  frame(clock + 30);
   assert(operations.some(op => op[0] === "editor-preview" && op[1] === "drawImage" && op[2] === url("base")));
   assert(!operations.some(op => op[0] === "main"));
   editorOnly = false;
