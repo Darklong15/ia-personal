@@ -270,12 +270,16 @@ y sus archivos `-wal` y `-shm`; nunca elimines los Markdown fuente. Reconstruye
 el índice indicando el mismo identificador y la raíz de memoria usados antes:
 
 ```bash
-python -m ai_workspace.cli memory index --workspace personal --project-dir . --memory-root .ai-workspace/memory
-python -m ai_workspace.cli resume --workspace personal --memory-root .ai-workspace/memory
+python -m ai_workspace.cli memory index --workspace personal --project-dir . --memory-root .ai-workspace
+python -m ai_workspace.cli resume --workspace personal --memory-root .ai-workspace
 ```
 
-Cambia `personal`, el directorio del proyecto y la raíz de memoria si tu
-workspace usa otros valores.
+WorkspaceManager, Brief, Rescue y la CLI usan `.ai-workspace/workspaces` por
+defecto. Si el workspace usa otra raíz, pásala con `--memory-root`.
+`resume`, Brief y Rescue consultan los resúmenes heredados en
+`.ai-workspace/memory/workspaces` cuando el índice principal carece de resumen.
+Para buscar o reindexar directamente en ese almacén heredado, usa
+`--memory-root .ai-workspace/memory`.
 
 ### Rotación de claves HMAC y API
 

@@ -2,28 +2,24 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 import re
-import sqlite3
 from threading import Event
 from time import time
 from unicodedata import category
 
-from .context_summaries import ContextSummaryError, REDACTED, sanitize_text, summary_from_mapping
+from .context_summaries import ContextSummaryError, REDACTED, sanitize_text
 from .local_llm_execution import (
     LOOPBACK_HOSTS, LocalLlmConfig, LocalLlmExecutionError, LocalLlmHttpRequest,
     LocalLlmTransport, LocalLlmTransportError, LoopbackHttpTransport,
 )
-from .local_memory import LocalMemory
+from .local_memory import DEFAULT_MEMORY_ROOT, WORKSPACES_DIRECTORY, LocalMemory, LocalMemoryError
 from .troko_views import TrokoStore, _advance, _remaining, _FENCE, _TASK, _PATH
 from .workspace_manager import WorkspaceManager, WorkspaceError, _check_path, _validate_name
 
-DEFAULT_WORKSPACES_ROOT = Path(".ai-workspace/workspaces")
-DEFAULT_MEMORY_ROOT = Path(".ai-workspace/memory")
 DEFAULT_TROKO_FILE = Path(".ai-workspace/troko_state.json")
 DEFAULT_LOCAL_LLM_CONFIG = Path("config/local_llm.toml")
 _MAX_ITEMS = 20
@@ -75,38 +71,19 @@ def _checked_path(path: Path) -> None:
     _check_path(path.absolute(), directory=False)
 
 
-def _latest_summary(path: Path, workspace: str) -> dict | None:
-    """Use an immutable SQLite reader, never LocalMemory's schema-writing connection."""
+def _latest_summary(memory: LocalMemory) -> dict | None:
     try:
-        _checked_path(path)
-        # An immutable database cannot safely observe uncheckpointed transactions.
-        # Do not open hot journals or WAL files: they would require mutable state.
-        for suffix in ("-journal", "-wal", "-shm"):
-            try:
-                path.with_name(path.name + suffix).lstat()
-            except FileNotFoundError:
-                continue
-            return None
-        uri = path.absolute().as_uri() + "?mode=ro&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True)) as connection:
-            row = connection.execute(
-                "SELECT content FROM documents WHERE workspace = ? "
-                "AND source_type = 'summary' ORDER BY indexed_at DESC, id DESC LIMIT 1",
-                (workspace,),
-            ).fetchone()
-        if row is None or len(row[0]) > 1_000_000:
-            return None
-        summary = summary_from_mapping(json.loads(row[0]))
-        if summary.workspace != workspace:
-            return None
-        return {
-            "objective": _safe(summary.objective),
-            "pending_items": _safe_list(summary.pending_items),
-            "open_risks": _safe_list(summary.open_risks),
-            "created_at": _safe(summary.created_at),
-        }
-    except (OSError, ValueError, TypeError, sqlite3.Error, RecursionError):
+        summary = memory.resume()["latest_summary"]
+    except LocalMemoryError:
         return None
+    if summary is None:
+        return None
+    return {
+        "objective": _safe(summary["objective"]),
+        "pending_items": _safe_list(summary["pending_items"]),
+        "open_risks": _safe_list(summary["open_risks"]),
+        "created_at": _safe(summary["created_at"]),
+    }
 
 
 def _tasks(raw: str | None) -> dict:
@@ -141,9 +118,18 @@ def _tasks(raw: str | None) -> dict:
     return {"open_tasks": open_tasks, "completed_tasks": completed_tasks, "task_counts": counts}
 
 
-def _workspaces(workspace: str | None, workspaces_root: Path, memory_root: Path) -> list[dict]:
-    manager = WorkspaceManager(workspaces_root.parent)
-    manager.root = workspaces_root.absolute()
+def _workspaces(
+    workspace: str | None, workspaces_root: Path | None, memory_root: Path | None
+) -> list[dict]:
+    summary_root = None
+    if memory_root is None:
+        if workspaces_root is None:
+            memory_root = DEFAULT_MEMORY_ROOT
+        else:
+            memory_root = workspaces_root.parent
+            if workspaces_root.name != WORKSPACES_DIRECTORY:
+                summary_root = workspaces_root
+    manager = WorkspaceManager(memory_root, workspaces_root=workspaces_root)
     try:
         if workspace is not None:
             try:
@@ -164,11 +150,8 @@ def _workspaces(workspace: str | None, workspaces_root: Path, memory_root: Path)
             raw = manager.read_tasks(item.name)
         except WorkspaceError:
             raw = None
-        memory = LocalMemory(memory_root, item.name)
-        summary = _latest_summary(memory.database_path, item.name)
-        if summary is None:
-            # Existing WorkspaceManager stores its index next to TASKS.md.
-            summary = _latest_summary(manager.root / item.name / "memory.sqlite3", item.name)
+        memory = LocalMemory(manager.memory_root, item.name, workspaces_root=summary_root)
+        summary = _latest_summary(memory)
         result.append({
             "name": _safe(item.name), "tone": _safe(item.tone), "privacy": _safe(item.privacy_level),
             "latest_summary": summary, **_tasks(raw),
@@ -353,14 +336,17 @@ def _enrich(result, payload: dict, config_source, model_override, transport):
 
 def build_daily_brief(
     *, workspace: str | None = None, include_all: bool = False,
-    workspaces_root: str | Path = DEFAULT_WORKSPACES_ROOT, memory_root: str | Path = DEFAULT_MEMORY_ROOT,
+    workspaces_root: str | Path | None = None, memory_root: str | Path | None = None,
     troko_file: str | Path = DEFAULT_TROKO_FILE, smart: bool = False,
     local_llm_config: str | Path | LocalLlmConfig = DEFAULT_LOCAL_LLM_CONFIG,
     model_override: str | None = None, transport: LocalLlmTransport | None = None,
 ) -> DailyBrief:
     _validate_scope(workspace, include_all)
     now = time()
-    projects = _workspaces(workspace, Path(workspaces_root), Path(memory_root))
+    projects = _workspaces(
+        workspace, Path(workspaces_root) if workspaces_root is not None else None,
+        Path(memory_root) if memory_root is not None else None,
+    )
     priorities, risks = _priorities(projects)
     result = DailyBrief(datetime.fromtimestamp(now, timezone.utc).isoformat().replace("+00:00", "Z"),
                         "workspace" if workspace is not None else "all", projects,
@@ -370,7 +356,7 @@ def build_daily_brief(
 
 def build_focus_rescue(
     *, workspace: str | None = None, blocker: str | None = None, minutes: int = 15,
-    workspaces_root: str | Path = DEFAULT_WORKSPACES_ROOT, memory_root: str | Path = DEFAULT_MEMORY_ROOT,
+    workspaces_root: str | Path | None = None, memory_root: str | Path | None = None,
     troko_file: str | Path = DEFAULT_TROKO_FILE, smart: bool = False,
     local_llm_config: str | Path | LocalLlmConfig = DEFAULT_LOCAL_LLM_CONFIG,
     model_override: str | None = None, transport: LocalLlmTransport | None = None,

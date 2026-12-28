@@ -8,9 +8,10 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from ai_workspace.cli import main
-from ai_workspace.context_summaries import LIST_FIELDS, summary_from_mapping
+from ai_workspace.context_summaries import LIST_FIELDS, save_summary, summary_from_mapping
 from ai_workspace.daily_brief import (
     DailyBriefError, build_daily_brief, build_focus_rescue, format_daily_brief,
     format_focus_rescue,
@@ -21,6 +22,7 @@ from ai_workspace.local_llm_execution import (
 )
 from ai_workspace.local_memory import LocalMemory
 from ai_workspace.troko_views import TrokoStore
+from ai_workspace.workspace_manager import WorkspaceManager
 
 
 class FakeLocalLlmTransport:
@@ -123,6 +125,53 @@ class DailyBriefTests(unittest.TestCase):
         self.workspaces.mkdir()
         self.assertEqual(build_daily_brief(**self.options).workspaces, [])
         self.assertTrue(build_focus_rescue(**self.options).immediate_action)
+
+    def test_shared_root_for_manager_memory_and_cli_with_legacy_summary(self):
+        root = self.root / ".ai-workspace"
+        manager = WorkspaceManager(root)
+        manager.create("alpha", "work", "internal", False)
+        value = {field: [] for field in LIST_FIELDS}
+        value.update(workspace="alpha", task_id="legacy", created_at="2026-12-20T12:00:00Z",
+                     objective="Historical objective", pending_items=["Review historical summary"])
+        save_summary(summary_from_mapping(value), root / "memory")
+
+        memory = LocalMemory(root, "alpha")
+        options = dict(workspace="alpha", memory_root=root, troko_file=self.troko)
+        before = self.snapshot()
+        self.assertEqual(memory.workspace_dir, manager.root / "alpha")
+        self.assertEqual(memory.resume()["latest_summary"]["task_id"], "legacy")
+        self.assertEqual(build_daily_brief(**options).workspaces[0]["latest_summary"]["objective"],
+                         "Historical objective")
+        self.assertEqual(build_focus_rescue(blocker="historical summary", **options).immediate_action,
+                         "Review historical summary")
+        self.assertEqual(before, self.snapshot())
+
+        value.update(task_id="current", objective="Canonical objective",
+                     pending_items=["Review current summary"])
+        with patch("ai_workspace.cli.DEFAULT_MEMORY_ROOT", root):
+            input_file = self.root / "summary.json"
+            input_file.write_text(json.dumps(value), encoding="utf-8")
+            for args, key in [
+                (("summary", "save", "--input", str(input_file)), "saved"),
+                (("resume",), "latest_summary"),
+                (("brief", "--json", "--troko-file", str(self.troko)), "workspaces"),
+            ]:
+                output = StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(main([*args, "--workspace", "alpha"]), 0)
+                result = json.loads(output.getvalue())[key]
+                if key == "workspaces":
+                    result = result[0]["latest_summary"]
+                if key == "saved":
+                    self.assertTrue(result)
+                else:
+                    self.assertEqual(result["objective"], "Canonical objective")
+        self.assertEqual(memory.resume()["latest_summary"]["task_id"], "current")
+        self.assertEqual(
+            build_daily_brief(workspace="alpha", workspaces_root=manager.root,
+                              troko_file=self.troko).workspaces[0]["latest_summary"]["objective"],
+            "Canonical objective",
+        )
 
     def test_rescue_with_and_without_blocker(self):
         self.fixture()

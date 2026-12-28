@@ -996,7 +996,7 @@ class _WebChatHandler(_FaceRequestHandler):
                 manager = session.workspace_manager
                 options = dict(
                     workspace=workspace, workspaces_root=manager.root,
-                    memory_root=manager.memory_root / "memory", troko_file=session.troko.path,
+                    memory_root=manager.memory_root, troko_file=session.troko.path,
                     **llm_options,
                 )
                 if is_brief:

@@ -166,12 +166,14 @@ def save_summary(
     from .local_memory import LocalMemory
 
     validated = summary_from_mapping(summary.to_dict())
-    workspace_dir = Path(memory_root) / "workspaces" / validated.workspace
-    summaries_dir = workspace_dir / "summaries"
+    memory = LocalMemory(memory_root, validated.workspace)
     stamp = validated.created_at.replace(":", "").replace("-", "")
-    destination = summaries_dir / f"{validated.task_id}-{stamp}.json"
+    destination = memory.summary_path(f"{validated.task_id}-{stamp}.json")
+    summaries_dir = destination.parent
     summaries_dir.mkdir(parents=True, exist_ok=True)
     temporary = summaries_dir / f".{destination.name}.{uuid4().hex}.tmp"
+    existed = destination.exists()
+    replaced = False
     try:
         with temporary.open("x", encoding="utf-8", newline="\n") as stream:
             json.dump(
@@ -189,12 +191,12 @@ def save_summary(
         except OSError:
             pass
         os.replace(temporary, destination)
-        LocalMemory(memory_root, validated.workspace).index_summary(
-            validated, destination
-        )
+        replaced = True
+        memory.index_summary(validated, destination)
     except Exception:
         temporary.unlink(missing_ok=True)
-        destination.unlink(missing_ok=True)
+        if replaced and not existed:
+            destination.unlink(missing_ok=True)
         raise
     return destination
 

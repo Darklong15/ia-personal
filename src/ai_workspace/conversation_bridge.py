@@ -29,7 +29,7 @@ from .lip_sync import (
     BROWSER_WAV_TTL, LIP_SYNC_PATH, MouthEnvelope, MouthTrack, MouthTrackStore, wav_envelope,
 )
 from .local_llm_execution import LocalLlmConfig, LocalLlmExecutionError
-from .local_memory import LocalMemory, LocalMemoryError
+from .local_memory import DEFAULT_MEMORY_ROOT, LocalMemory, LocalMemoryError
 from .skill_registry import SKILL_NAME, SkillRegistry
 from .voice_emotion import (
     EMOTION_CATALOG,
@@ -1929,7 +1929,7 @@ def build_live_bridge(
     voice_config: str | Path,
     model_override: str | None = None,
     workspace: str | None = None,
-    memory_root: str | Path = ".ai-workspace/memory",
+    memory_root: str | Path = DEFAULT_MEMORY_ROOT,
     voice_mode: str = "off",
     face_url: str = "http://127.0.0.1:8766",
     face_enabled: bool = True,
