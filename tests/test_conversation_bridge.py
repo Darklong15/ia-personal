@@ -341,6 +341,31 @@ class LiveContextTests(unittest.TestCase):
             self.assertIn(text, second)
         self.assertIn("Modo de voz: off.", third)
 
+    def test_prompt_preserves_markdown_and_reports_mic_when_synthesis_is_off(self) -> None:
+        markdown = "### Ejemplo\n\n```python\nprint('hola')\n```"
+        response = json.dumps({"emotion": "neutral", "reply": markdown})
+        self.transport.getresponse.return_value.read.return_value = json.dumps({
+            "choices": [{"message": {"content": response}}],
+        }).encode("utf-8")
+        config = self.root / "configuracion-privada.toml"
+        config.write_bytes(VOICE_CONFIG.read_bytes())
+        bridge = self.bridge(
+            voice_mode="off", voice_config=config, offline_voice=True,
+            mic_recorder=Mock(), stt_engine=Mock(),
+        )
+
+        self.assertEqual(bridge.process_turn("Dame un ejemplo con código.").reply, markdown)
+        system, = self.system_prompts()
+        for text in (
+            "un objeto JSON válido", "en español claro", "Dentro de reply puedes usar Markdown",
+            "bloques de código", "Síntesis de voz: desactivada",
+            "Micrófono Push-to-Talk disponible: sí",
+        ):
+            self.assertIn(text, system)
+        self.assertNotIn("No uses Markdown", system)
+        self.assertNotIn(str(config), system)
+        self.assertNotIn(config.name, system)
+
     def test_skill_transitions_clear_history_only_when_context_changes(self) -> None:
         skills = self.root / ".agents" / "skills"
         _write_skill(skills, "first-skill", "Use the first format.")

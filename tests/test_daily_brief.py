@@ -201,7 +201,9 @@ class DailyBriefTests(unittest.TestCase):
                 self.assertEqual(result.smart_model, "qwen2.5:7b")
                 self.assertEqual(result.smart_summary, response["executive_summary"])
                 self.assertEqual(fake.requests[0].url, self.config.endpoint)
-                self.assertEqual(json.loads(fake.requests[0].body)["model"], "qwen2.5:7b")
+                sent = json.loads(fake.requests[0].body)
+                self.assertEqual(sent["model"], "qwen2.5:7b")
+                self.assertIn("en español y conserva las claves", sent["messages"][0]["content"])
             for fake in (FakeLocalLlmTransport("bad json"), FakeLocalLlmTransport(
                     error=LocalLlmTransportError("fake_failure", retryable=True)),
                     FakeLocalLlmTransport(error=LocalLlmTransportError("timeout", retryable=True, timed_out=True))):
@@ -214,6 +216,29 @@ class DailyBriefTests(unittest.TestCase):
                              transport=FakeLocalLlmTransport(json.dumps(unsafe)), **self.options)
             self.assertTrue(result.smart_fallback)
         self.assertEqual(before, self.snapshot())
+
+    def test_spanish_format_and_deterministic_fallback_for_empty_workspace(self):
+        self.project("vacio", "")
+        transport = FakeLocalLlmTransport("invalid")
+        options = dict(workspace="vacio", smart=True, local_llm_config=self.config,
+                       transport=transport, **self.options)
+        brief = build_daily_brief(**options)
+        plan = build_focus_rescue(**options)
+        blocked = build_focus_rescue(blocker="Falta una decisión", **options)
+
+        self.assertEqual(brief.scope, "workspace")
+        self.assertEqual(brief.smart_reason, "invalid_local_llm_json")
+        self.assertEqual(plan.immediate_action, "Anota una tarea pequeña y concreta para empezar.")
+        self.assertEqual(blocked.immediate_action, "Identifica una acción pequeña para avanzar con el bloqueo.")
+        formatted_brief = format_daily_brief(brief)
+        formatted_rescue = format_focus_rescue(blocked)
+        self.assertIn("Resumen diario (un proyecto)", formatted_brief)
+        self.assertIn("Sin prioridades", formatted_brief)
+        self.assertIn("Hábitos pendientes: Ninguno", formatted_brief)
+        self.assertIn("Rescate de enfoque", formatted_rescue)
+        self.assertIn("Bloqueo: Falta una decisión", formatted_rescue)
+        for output in (formatted_brief, formatted_rescue):
+            self.assertIn("No se pudo generar el resumen con el modelo local", output)
 
     def cli(self, *args):
         out, err = StringIO(), StringIO()

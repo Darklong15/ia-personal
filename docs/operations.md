@@ -71,7 +71,7 @@ Audio y transcripciones existen sólo en memoria durante el procesamiento: no
 actives volcados, registros crudos ni archivos temporales que los persistan. Los
 comandos de voz aceptados por la API se limitan a intents de solo lectura.
 
-## Operación local de v0.6.0
+## Operación local de v0.6.1
 
 ### Voz local con Piper y V14
 
@@ -92,9 +92,18 @@ hash distinto bloquea la clonación. Audio, transcripciones y procesamiento
 DSP se mantienen en RAM. La configuración base usa Piper. Puedes activarlo
 en el chat con `chat-ui --voice piper`.
 
-Para V14, `chat-ui` y `voice-status` usan `.ai-workspace/voice.local.toml`
-si existe. Cuando falta, usan `config/voice.toml`. Para dar prioridad a otro
-TOML, usa `chat-ui --voice-config` o `voice-status --config`. En el perfil
+`chat-live`, `chat-ui` y `voice-status` usan `.ai-workspace/voice.local.toml`
+si existe y `config/voice.toml` cuando falta. `--voice-config` tiene
+prioridad en los tres comandos. `voice-status` también acepta `--config`.
+Si el TOML elegido es inválido o inaccesible, el comando informa el error
+sin probar el otro archivo. Los dos chats funcionan con modelos de voz
+locales y `--dry-run` valida la configuración sin cargar modelos ni abrir
+dispositivos. `--voice off` desactiva la síntesis y permite usar el
+micrófono Push-to-Talk si sus dependencias y su modelo local están disponibles.
+
+Piper usa `AI_WORKSPACE_PIPER_MODEL` si está definida. Por defecto busca
+`piper.onnx` junto a `config/voice.toml` o junto al TOML indicado explícitamente.
+En el perfil
 `v14_fusion_equilibrada`, apunta `model` al directorio local de Qwen3-TTS Base
 en modo `voice_clone`, con los pesos y el subdirectorio `speech_tokenizer`. Las rutas relativas del modelo se resuelven
 desde el TOML y las de la referencia desde la raíz del proyecto.

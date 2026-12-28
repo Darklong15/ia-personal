@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from ai_workspace.cli import main
-from ai_workspace import face_style
+from ai_workspace import cli, face_style
 from ai_workspace.approval_records import (
     ApprovalAuthority,
     ApprovalScope,
@@ -23,6 +23,7 @@ from ai_workspace.approval_records import (
 )
 from ai_workspace.gemini_cli_execution import GeminiCliCommand
 from ai_workspace.local_llm_execution import LocalLlmHttpResponse
+from test_voice_pipeline import write_local_v14_config
 
 
 class CliTests(unittest.TestCase):
@@ -112,6 +113,99 @@ class CliTests(unittest.TestCase):
             self.assertEqual(1, code)
             self.assertFalse(report["valid"])
             self.assertEqual(["packs_directory_missing"], [issue["code"] for issue in report["issues"]])
+
+    def test_desktop_commands_share_local_voice_config_and_explicit_priority(self) -> None:
+        def run(command, *options):
+            args = [command, *options]
+            if command != "voice-status":
+                args.append("--dry-run")
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                code = main(args)
+            self.assertNotIn(str(root), output.getvalue())
+            self.assertNotIn("secreto-de-prueba", output.getvalue())
+            return code, json.loads(output.getvalue())
+
+        def model(report):
+            return report["stt"]["model"] if "stt" in report else report["stt_model"]
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            local = root / "voice.local.toml"
+            explicit = root / "explicit.toml"
+            source = cli.DEFAULT_VOICE_CONFIG.read_text(encoding="utf-8")
+            explicit.write_text(source.replace('stt_model = "small"', 'stt_model = "base"'), encoding="utf-8")
+            with patch.object(cli, "DEFAULT_MEMORY_ROOT", root):
+                for command in ("chat-live", "chat-ui", "voice-status"):
+                    with self.subTest(command=command):
+                        local.unlink(missing_ok=True)
+                        code, report = run(command)
+                        self.assertEqual((code, model(report)), (0, "small"))
+                        local.write_text(source.replace('stt_model = "small"', 'stt_model = "tiny"'), encoding="utf-8")
+                        code, report = run(command)
+                        self.assertEqual((code, model(report)), (0, "tiny"))
+                        local.write_text("[secreto-de-prueba", encoding="utf-8")
+                        code, report = run(command)
+                        self.assertEqual(code, 2)
+                        self.assertEqual(report.get("error_code", report["error"]), "invalid_voice_config")
+                        code, report = run(command, "--voice-config", str(explicit))
+                        self.assertEqual((code, model(report)), (0, "base"))
+                        code, report = run(command, "--voice-config", str(root / "missing.toml"))
+                        self.assertEqual(code, 2)
+                        self.assertEqual(report.get("error_code", report["error"]), "invalid_voice_config")
+
+    def test_desktop_v14_dry_run_checks_local_assets_without_loading_models(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            config = write_local_v14_config(root)
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch.object(cli, "ROOT", root))
+                stack.enter_context(patch.object(cli, "DEFAULT_MEMORY_ROOT", config.parent))
+                for target in (
+                    "socket.socket", "ai_workspace.conversation_bridge.build_tts_engine",
+                    "ai_workspace.voice_pipeline.FasterWhisperEngine",
+                    "ai_workspace.voice_pipeline.PiperTtsEngine",
+                    "ai_workspace.conversation_bridge.SoundDevicePttRecorder.record",
+                ):
+                    stack.enter_context(patch(target, side_effect=AssertionError(target)))
+
+                for expected in (0, 2):
+                    for command in ("chat-live", "chat-ui"):
+                        with self.subTest(command=command, expected=expected), contextlib.redirect_stdout(io.StringIO()) as output:
+                            code = main([command, "--voice", "v14", "--voice-config", str(config), "--dry-run"])
+                            self.assertEqual(code, expected, output.getvalue())
+                            self.assertNotIn(str(root), output.getvalue())
+                            report = json.loads(output.getvalue())
+                            if expected == 0:
+                                self.assertFalse(report["models_loaded"])
+                                self.assertFalse(report["microphone_opened"])
+                            else:
+                                self.assertEqual(report["error_code"], "local_voice_model_required")
+                    if expected == 0:
+                        (config.parent / "qwen-base" / "model.safetensors").unlink()
+
+                for command in ("chat-live", "chat-ui"):
+                    for mode in ("off", "piper"):
+                        with self.subTest(command=command, mode=mode), contextlib.redirect_stdout(io.StringIO()) as output:
+                            code = main([command, "--voice", mode, "--voice-config", str(config), "--dry-run"])
+                            self.assertEqual(code, 0, output.getvalue())
+                            self.assertEqual(json.loads(output.getvalue())["voice"]["mode"], mode)
+
+    def test_invalid_voice_config_blocks_interactive_and_web_startup(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "voice.local.toml").mkdir()
+            with (
+                patch.object(cli, "DEFAULT_MEMORY_ROOT", root),
+                patch.object(cli, "run_interactive_session") as interactive,
+                patch.object(cli, "WebChatServer") as server,
+            ):
+                for command in ("chat-live", "chat-ui"):
+                    with self.subTest(command=command), contextlib.redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(main([command]), 2)
+                        self.assertEqual(json.loads(output.getvalue())["error_code"], "invalid_voice_config")
+                        self.assertNotIn(str(root), output.getvalue())
+                interactive.assert_not_called()
+                server.assert_not_called()
 
     def test_voice_status_is_machine_readable_and_private(self) -> None:
         output = io.StringIO()
