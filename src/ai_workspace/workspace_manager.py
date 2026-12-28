@@ -15,7 +15,10 @@ from uuid import uuid4
 
 from .code_context import CodeContextError, normalize_repo_path
 from .context_summaries import sanitize_text
-from .local_memory import MARKDOWN_FILES, LocalMemory, LocalMemoryError
+from .local_memory import (
+    DEFAULT_MEMORY_ROOT, MARKDOWN_FILES, WORKSPACES_DIRECTORY, LocalMemory, LocalMemoryError,
+)
+from .local_paths import UnsafePathError, canonical_unredirected_path
 
 
 NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,47}")
@@ -109,11 +112,15 @@ class WorkspaceManager:
 
     def __init__(
         self,
-        memory_root: str | Path = ".ai-workspace",
+        memory_root: str | Path = DEFAULT_MEMORY_ROOT,
         templates_dir: str | Path | None = None,
+        *,
+        workspaces_root: str | Path | None = None,
     ) -> None:
         self.memory_root = Path(memory_root).absolute()
-        self.root = self.memory_root / "workspaces"
+        self.root = Path(workspaces_root).absolute() if workspaces_root is not None else (
+            self.memory_root / WORKSPACES_DIRECTORY
+        )
         self._task_lock = Lock()
         self.templates_dir = (
             Path(__file__).resolve().parents[2] / "docs" / "templates"
@@ -122,16 +129,22 @@ class WorkspaceManager:
 
     def _workspace_dir(self, name: str) -> Path:
         _validate_name(name)
-        path = self.root / name
-        for parent in (*reversed(path.parents), path):
-            _check_path(parent, directory=True)
+        path = self._canonical_directory(self.root / name)
+        _check_path(path, directory=True)
         return path
+
+    @staticmethod
+    def _canonical_directory(path: Path, *, allow_missing: bool = False) -> Path:
+        try:
+            return canonical_unredirected_path(path, allow_missing=allow_missing)
+        except UnsafePathError:
+            raise WorkspaceError("unsafe_workspace_path") from None
 
     def list_workspaces(self) -> list[WorkspaceSettings]:
         try:
-            for parent in (*reversed(self.root.parents), self.root):
-                _check_path(parent, directory=True)
-            names = sorted(entry.name for entry in self.root.iterdir())
+            root = self._canonical_directory(self.root)
+            _check_path(root, directory=True)
+            names = sorted(entry.name for entry in root.iterdir())
         except FileNotFoundError:
             return []
         except OSError:
@@ -301,7 +314,6 @@ class WorkspaceManager:
     ) -> WorkspaceSettings:
         settings = WorkspaceSettings(name, tone, privacy_level, allow_remote)
         repo = self._repo_metadata(repo_path) if repo_path is not None else None
-        destination = self.root / name
         replacements = {
             "<nombre-del-proyecto>": settings.name,
             "<personal | academic | business>": settings.tone,
@@ -310,12 +322,12 @@ class WorkspaceManager:
             "<ruta-o-url-fuera-de-git>": "sin configurar",
         }
         try:
-            for parent in (*reversed(self.root.parents), self.root):
-                parent.mkdir(exist_ok=True)
-                _check_path(parent, directory=True)
+            root = self._canonical_directory(self.root, allow_missing=True)
+            root.mkdir(parents=True, exist_ok=True)
+            destination = root / name
             if destination.exists() or destination.is_symlink():
                 raise WorkspaceError("workspace_exists")
-            with TemporaryDirectory(prefix=".new-", dir=self.root) as temporary:
+            with TemporaryDirectory(prefix=".new-", dir=root) as temporary:
                 staging_root = Path(temporary)
                 memory = LocalMemory(staging_root, name)
                 staging = memory.workspace_dir
@@ -344,14 +356,7 @@ class WorkspaceManager:
     def reindex(self, name: str) -> list[dict[str, str]]:
         try:
             path = self._workspace_dir(name)
-            for filename in MARKDOWN_FILES:
-                _check_path(path / filename, directory=False)
-            memory = LocalMemory(self.memory_root, name)
-            for suffix in ("", "-journal", "-shm", "-wal"):
-                try:
-                    _check_path(path / (memory.database_path.name + suffix), directory=False)
-                except FileNotFoundError:
-                    pass
+            memory = LocalMemory(self.memory_root, name, workspaces_root=self.root)
             return memory.index_project_files(path)
         except (OSError, LocalMemoryError):
             raise WorkspaceError("workspace_reindex_failed") from None

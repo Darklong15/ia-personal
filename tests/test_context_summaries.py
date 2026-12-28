@@ -4,6 +4,8 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import sqlite3
+import stat
 import tempfile
 import unittest
 
@@ -16,7 +18,7 @@ from ai_workspace.context_summaries import (
     should_summarize,
     summary_from_mapping,
 )
-from ai_workspace.local_memory import LocalMemory, MARKDOWN_FILES
+from ai_workspace.local_memory import LocalMemory, LocalMemoryError, MARKDOWN_FILES
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -148,6 +150,69 @@ class ContextSummaryTests(unittest.TestCase):
 
         self.assertNotIn(secret.encode(), database_bytes)
         self.assertEqual(1, len(hits))
+
+    def test_read_only_queries_do_not_create_an_index_or_initialize_schema(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "memory # prueba"
+            memory = LocalMemory(root, "personal")
+            self.assertEqual(memory.search("SQLite"), [])
+            self.assertEqual(memory.resume(), {
+                "workspace": "personal", "latest_summary": None, "indexed_files": [],
+            })
+            self.assertFalse(root.exists())
+
+            database = memory.database_path
+            database.parent.mkdir(parents=True)
+            database.touch()
+            with self.assertRaises(LocalMemoryError):
+                memory.search("SQLite")
+            with self.assertRaises(LocalMemoryError):
+                memory.resume()
+            self.assertEqual(database.read_bytes(), b"")
+            self.assertEqual(list(database.parent.iterdir()), [database])
+
+            save_summary(summary_from_mapping(_summary()), root)
+            expected = database.read_bytes(), database.stat().st_mtime_ns
+            database.chmod(stat.S_IREAD)
+            try:
+                with contextlib.closing(memory._connect(create=False)) as connection:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "readonly"):
+                        connection.execute("CREATE TABLE unexpected (id INTEGER)")
+                self.assertEqual(memory.search("SQLite")[0]["task_id"], "task-001")
+                self.assertEqual(memory.resume()["latest_summary"]["task_id"], "task-001")
+                self.assertEqual((database.read_bytes(), database.stat().st_mtime_ns), expected)
+                self.assertEqual({p.name for p in database.parent.iterdir()}, {
+                    "memory.sqlite3", "summaries",
+                })
+            finally:
+                database.chmod(stat.S_IREAD | stat.S_IWRITE)
+
+    def test_reindex_with_no_markdown_purges_missing_summary_sources(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            obsolete = save_summary(summary_from_mapping(_summary()), root)
+            retained = save_summary(summary_from_mapping(_summary(task_id="task-002")), root)
+            unrelated = save_summary(summary_from_mapping(_summary("business")), root)
+            obsolete.unlink()
+            memory = LocalMemory(root, "personal")
+            with contextlib.closing(sqlite3.connect(memory.database_path)) as connection, connection:
+                connection.execute("ALTER TABLE documents DROP COLUMN file_backed")
+            original = memory.database_path.read_bytes()
+            self.assertEqual(len(memory.search("SQLite")), 2)
+            self.assertEqual(memory.database_path.read_bytes(), original)
+            self.assertEqual(memory.index_markdown(root), [])
+            self.assertEqual([hit["source_path"] for hit in memory.search("SQLite")], [
+                f"summaries/{retained.name}",
+            ])
+            self.assertEqual(memory.resume()["latest_summary"]["task_id"], "task-002")
+            self.assertEqual(
+                LocalMemory(root, "business").search("SQLite")[0]["source_path"],
+                f"summaries/{unrelated.name}",
+            )
+            inline = summary_from_mapping(_summary(task_id="inline"))
+            memory.index_summary(inline, "inline.json")
+            memory.index_markdown(root)
+            self.assertEqual(memory.resume()["latest_summary"]["task_id"], "inline")
 
     def test_complete_cli_flow(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

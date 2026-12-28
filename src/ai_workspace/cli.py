@@ -96,7 +96,7 @@ from .local_llm_execution import (
     LocalLlmExecutionError,
 )
 from .context_summaries import ContextSummaryError, load_summary, save_summary
-from .local_memory import LocalMemory, LocalMemoryError
+from .local_memory import DEFAULT_MEMORY_ROOT, LocalMemory, LocalMemoryError
 from .policy import AutomaticPolicy, BudgetUsage, MODE_VALUES, TaskProfile
 from .provider_adapters import (
     AdapterBoundaryError,
@@ -147,10 +147,8 @@ DEFAULT_GEMINI_CONFIG = ROOT / "config" / "gemini_cli.toml"
 DEFAULT_CHATGPT_CONFIG = ROOT / "config" / "chatgpt.toml"
 DEFAULT_LOCAL_LLM_CONFIG = ROOT / "config" / "local_llm.toml"
 DEFAULT_CACHE_DIR = ROOT / ".ai-workspace" / "cache"
-DEFAULT_MEMORY_ROOT = ROOT / ".ai-workspace"
 DEFAULT_API_CONFIG = ROOT / "config" / "api_server.toml"
 DEFAULT_VOICE_CONFIG = ROOT / "config" / "voice.toml"
-DEFAULT_CHAT_MEMORY_ROOT = ROOT / ".ai-workspace" / "memory"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -470,8 +468,8 @@ def build_parser() -> argparse.ArgumentParser:
     rescue = subparsers.add_parser("rescue", help="read-only focus rescue plan")
     for command in (brief, rescue):
         command.add_argument("--workspace")
-        command.add_argument("--workspaces-root", type=Path, default=Path(".ai-workspace/workspaces"))
-        command.add_argument("--memory-root", type=Path, default=Path(".ai-workspace/memory"))
+        command.add_argument("--workspaces-root", type=Path)
+        command.add_argument("--memory-root", type=Path)
         command.add_argument("--troko-file", type=Path, default=Path(".ai-workspace/troko_state.json"))
         command.add_argument("--smart", action="store_true")
         command.add_argument("--local-llm-config", type=Path, default=Path("config/local_llm.toml"))
@@ -604,7 +602,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--notes-file", type=Path, help="notas locales (por defecto .ai-workspace/chat_memory.json)"
     )
     chat_live.add_argument(
-        "--memory-root", type=Path, default=DEFAULT_CHAT_MEMORY_ROOT
+        "--memory-root", type=Path, default=DEFAULT_MEMORY_ROOT
     )
     chat_live.add_argument(
         "--voice", choices=("off", "piper", "v14"), default="off"
@@ -1485,7 +1483,7 @@ def _run_chat_ui(
             stt_model_override=args.stt_model,
             stt_device_override=args.stt_device,
             workspace=args.workspace,
-            memory_root=DEFAULT_CHAT_MEMORY_ROOT,
+            memory_root=DEFAULT_MEMORY_ROOT,
             voice_mode=args.voice,
             face_enabled=True,
             workspace_root=ROOT,
@@ -1802,7 +1800,9 @@ def _run_voice_simulate(args: argparse.Namespace) -> int:
 def _run_daily_planning(args: argparse.Namespace) -> int:
     options = dict(
         workspace=args.workspace, workspaces_root=args.workspaces_root,
-        memory_root=args.memory_root, troko_file=args.troko_file, smart=args.smart,
+        memory_root=(DEFAULT_MEMORY_ROOT if args.memory_root is None and args.workspaces_root is None
+                     else args.memory_root),
+        troko_file=args.troko_file, smart=args.smart,
         local_llm_config=args.local_llm_config, model_override=args.model,
     )
     try:

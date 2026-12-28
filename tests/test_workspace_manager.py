@@ -1,6 +1,8 @@
+from contextlib import closing
 from dataclasses import asdict
 import json
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -103,3 +105,47 @@ class WorkspaceManagerTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkspaceError, "^workspace_reindex_failed$"):
             self.manager.reindex(info.name)
         self.assertEqual(LocalMemory(self.root, info.name).search("pruebalote"), [])
+
+    def test_reindex_purges_deleted_markdown_only_in_the_selected_workspace(self):
+        for name in ("actual", "otro"):
+            self.manager.create(name, "work", "internal", False)
+            (self.manager.root / name / "TASKS.md").write_text("# HitoLince", encoding="utf-8")
+            self.manager.reindex(name)
+
+        current = LocalMemory(self.root, "actual")
+        other = LocalMemory(self.root, "otro")
+        self.assertEqual(current.database_path.parent, self.manager.root / "actual")
+        self.assertEqual(len(current.search("HitoLince")), 1)
+        (current.workspace_dir / "TASKS.md").unlink()
+
+        self.assertEqual(len(self.manager.reindex("actual")), 3)
+        self.assertEqual(current.search("HitoLince"), [])
+        self.assertNotIn("TASKS.md", current.resume()["indexed_files"])
+        self.assertEqual(other.search("HitoLince")[0]["source_path"], "TASKS.md")
+
+        for filename in current.resume()["indexed_files"]:
+            (current.workspace_dir / filename).unlink()
+        self.assertEqual(self.manager.reindex("actual"), [])
+        self.assertEqual(current.resume()["indexed_files"], [])
+
+    def test_sqlite_write_failure_rolls_back_purge_and_updates(self):
+        self.manager.create("demo", "work", "internal", False)
+        memory = LocalMemory(self.root, "demo")
+        project = memory.workspace_dir
+        (project / "TASKS.md").write_text("# HitoLince", encoding="utf-8")
+        self.manager.reindex("demo")
+        (project / "TASKS.md").unlink()
+        (project / "DECISIONS.md").write_text("# CambioTemporal", encoding="utf-8")
+        with closing(sqlite3.connect(memory.database_path)) as connection, connection:
+            connection.execute("""
+                CREATE TRIGGER fail_reindex BEFORE UPDATE ON documents
+                WHEN new.source_path = 'LESSONS.md' BEGIN
+                    SELECT RAISE(ABORT, 'test index write failure');
+                END
+            """)
+
+        with self.assertRaisesRegex(WorkspaceError, "^workspace_reindex_failed$"):
+            self.manager.reindex("demo")
+        self.assertEqual(memory.search("HitoLince")[0]["source_path"], "TASKS.md")
+        self.assertEqual(memory.search("CambioTemporal"), [])
+        self.assertEqual(memory.resume()["indexed_files"], sorted(MARKDOWN_FILES))
