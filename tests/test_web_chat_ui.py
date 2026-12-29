@@ -132,9 +132,69 @@ class WebChatHttpTests(_HttpClient, unittest.TestCase):
             target=self.server.serve_forever, kwargs={"poll_interval": .02}, daemon=True,
         )
         worker.start()
+        self.worker = worker
         self.addCleanup(worker.join, 2)
         self.addCleanup(self.server.shutdown)
         self.addCleanup(session.close)
+
+    def test_explicit_shutdown_validates_origin_and_instance_and_cancels_capture(self):
+        health = self.api("GET", "/api/instance")
+        self.assertEqual({"service": "ia-personal", "instance_id": self.server.instance.instance_id}, health)
+        payload = {"instance_id": health["instance_id"]}
+        for data, headers in (
+            (payload, {}),
+            (payload, {"Origin": "http://localhost:1234"}),
+            (payload, {"Origin": self.server.url, "Sec-Fetch-Site": "cross-site"}),
+            ({"instance_id": "0" * 32}, {"Origin": self.server.url}),
+        ):
+            with self.subTest(data=data, headers=headers):
+                status, _, _ = self.request("POST", "/api/shutdown", data, headers=headers)
+                self.assertEqual(403, status)
+                self.assertTrue(self.worker.is_alive())
+        self.assertTrue(self.api("POST", "/api/mic/start", {})["recording"])
+        capture = self.server.session._capture
+        status, _, response = self.request(
+            "POST", "/api/shutdown", payload, headers={"Origin": self.server.url},
+        )
+        self.assertEqual(200, status)
+        self.assertEqual({"stopping": True}, json.loads(response))
+        self.worker.join(2)
+        self.assertFalse(self.worker.is_alive())
+        self.server.server_close()
+        self.assertTrue(capture.done.is_set())
+        self.assertTrue(capture.cancel.is_set())
+        self.stt.transcribe.assert_not_called()
+
+    def test_explicit_shutdown_cancels_active_chat_stream(self):
+        started, cancelled = Event(), Event()
+
+        def stream_chat(prompt, *, on_fragment, cancel):
+            started.set()
+            if cancel.wait(3):
+                cancelled.set()
+            return '{"reply":"Respuesta","emotion":"neutral"}'
+
+        self.chat.stream_chat = stream_chat
+        responses = []
+        worker = Thread(target=lambda: responses.append(self.request(
+            "POST", "/api/chat/stream", {"text": "Hola"}, headers={"Origin": self.server.url},
+        )), daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(started.wait(2))
+            status, _, _ = self.request(
+                "POST", "/api/shutdown", {"instance_id": self.server.instance.instance_id},
+                headers={"Origin": self.server.url},
+            )
+            self.assertEqual(200, status)
+            self.worker.join(2)
+            self.assertFalse(self.worker.is_alive())
+            self.server.server_close()
+            self.assertTrue(cancelled.wait(1))
+        finally:
+            worker.join(4)
+        self.assertFalse(worker.is_alive())
+        self.assertEqual(200, responses[0][0])
 
     def test_offline_html_and_javascript_syntax(self):
         status, headers, html = self.request("GET", "/")
@@ -2518,8 +2578,6 @@ class WebChatConfigTests(unittest.TestCase):
         for host in ("0.0.0.0", "192.0.2.10", "::", "localhost"):
             with self.subTest(host=host), self.assertRaises(FaceSimulatorError):
                 FaceSimulatorConfig(host=host)
-        with self.assertRaises(FaceSimulatorError):
-            WebChatServer(FaceSimulatorConfig(host="::1"), Mock())
 
     def test_cli_dry_run_is_deterministic_without_private_paths_or_side_effects(self):
         with TemporaryDirectory() as temp:

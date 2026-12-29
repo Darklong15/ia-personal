@@ -4,18 +4,25 @@ import contextlib
 from datetime import datetime, timezone
 from decimal import Decimal
 from hashlib import sha256
+from http.client import HTTPConnection
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import signal
+import socket
 import sys
 import tempfile
+from threading import Event, Thread
+from time import monotonic, sleep
 import unittest
 from unittest.mock import patch
+from uuid import uuid4
 
 from ai_workspace.cli import main
 from ai_workspace import cli, face_style
+from ai_workspace.desktop_instance import DesktopInstance, DesktopRegistry
 from ai_workspace.approval_records import (
     ApprovalAuthority,
     ApprovalScope,
@@ -27,6 +34,104 @@ from test_voice_pipeline import write_local_v14_config
 
 
 class CliTests(unittest.TestCase):
+    def test_launch_dry_run_does_not_inspect_or_create_instance_state(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            cli, "DEFAULT_MEMORY_ROOT", Path(temp) / ".ai-workspace",
+        ), patch.object(cli, "DesktopRegistry") as registry, patch(
+            "socket.socket", side_effect=AssertionError("unexpected socket"),
+        ), patch("subprocess.Popen", side_effect=AssertionError("unexpected process")):
+            outputs = []
+            for _ in range(2):
+                with contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(0, main(["launch", "--dry-run", "--port", "8767"]))
+                outputs.append(output.getvalue())
+            self.assertEqual(*outputs)
+            self.assertEqual("http://127.0.0.1:8767", json.loads(outputs[0])["url"])
+            self.assertEqual([], list(Path(temp).iterdir()))
+            registry.assert_not_called()
+
+    def test_desktop_replaces_stale_record_reuses_chat_and_cleans_up_after_post(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(
+            cli, "DEFAULT_MEMORY_ROOT", Path(temp),
+        ), contextlib.redirect_stdout(io.StringIO()) as output:
+            registry = DesktopRegistry(Path(temp))
+            with socket.socket() as bound:
+                bound.bind(("127.0.0.1", 0))
+                stale = DesktopInstance("127.0.0.1", bound.getsockname()[1], uuid4().hex)
+            with registry.locked():
+                registry.publish(stale)
+            servers = []
+            started = Event()
+            results = []
+            build = cli._build_desktop_server
+
+            def capture_server(*args):
+                server = build(*args)
+                servers.append(server)
+                started.set()
+                return server
+
+            with patch.object(cli, "_build_desktop_server", side_effect=capture_server) as factory:
+                worker = Thread(target=lambda: results.append(
+                    main(["chat-ui", "--no-browser", "--port", "0"])
+                ), daemon=True)
+                worker.start()
+                try:
+                    self.assertTrue(started.wait(5))
+                    server = servers[0]
+                    deadline = monotonic() + 5
+                    while not registry.path.exists() and monotonic() < deadline:
+                        sleep(.01)
+                    self.assertTrue(registry.path.exists())
+                    with patch.object(cli, "_desktop_launch_plan") as plan, patch.object(
+                        cli, "open_app_window",
+                    ) as browser:
+                        self.assertEqual(0, main(["launch", "--json", "--port", "54321"]))
+                    plan.assert_not_called()
+                    browser.assert_called_once_with(server.url)
+                    factory.assert_called_once()
+                    reused = json.loads(output.getvalue().splitlines()[-1])
+                    self.assertTrue(reused["reused"])
+                    self.assertEqual(server.url, reused["url"])
+                    self.assertNotEqual(stale.instance_id, server.instance.instance_id)
+                    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=3)
+                    try:
+                        connection.request(
+                            "POST", "/api/shutdown", json.dumps({"instance_id": server.instance.instance_id}),
+                            headers={"Origin": server.url, "Content-Type": "application/json"},
+                        )
+                        with connection.getresponse() as response:
+                            self.assertEqual(200, response.status)
+                            self.assertEqual({"stopping": True}, json.load(response))
+                    finally:
+                        connection.close()
+                    worker.join(5)
+                    self.assertFalse(worker.is_alive())
+                    self.assertEqual([0], results)
+                    self.assertFalse(registry.path.exists())
+                    self.assertFalse(server.instance.is_running())
+                finally:
+                    if worker.is_alive() and servers:
+                        servers[0].request_stop()
+                        worker.join(5)
+
+    def test_desktop_signals_and_keyboard_interrupt_remove_instance(self):
+        def interrupt(server):
+            if signum is None:
+                raise KeyboardInterrupt
+            signal.raise_signal(signum)
+            service_actions(server)
+
+        service_actions = cli.WebChatServer.service_actions
+        handlers = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
+        for signum in (*handlers, None):
+            with self.subTest(signum=signum), tempfile.TemporaryDirectory() as temp, patch.object(
+                cli, "DEFAULT_MEMORY_ROOT", Path(temp),
+            ), patch.object(cli.WebChatServer, "service_actions", interrupt), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(0, main(["chat-ui", "--no-browser", "--port", "0"]))
+                self.assertFalse(DesktopRegistry(Path(temp)).path.exists())
+                self.assertEqual(handlers, {signum: signal.getsignal(signum) for signum in handlers})
+
     def test_default_face_pack_validation_in_clean_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             project = Path(folder).resolve()

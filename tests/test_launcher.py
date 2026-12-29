@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
@@ -11,8 +12,10 @@ import tempfile
 from threading import Thread
 import unittest
 from unittest.mock import MagicMock, Mock, patch
+from uuid import uuid4
 
 from ai_workspace.cli import main
+from ai_workspace.desktop_instance import DesktopInstance, DesktopRegistry, INSTANCE_PATH
 from ai_workspace.launcher import (
     LauncherError,
     OllamaStatus,
@@ -254,9 +257,9 @@ class AppWindowTests(unittest.TestCase):
 
     def test_invalid_urls_do_not_discover_launch_or_fallback(self):
         for url in (
-            "http://localhost:8766", "http://127.0.0.2:8766", "http://[::1]:8766",
+            "http://localhost:8766", "http://127.0.0.2:8766", "http://[::]:8766",
             "http://example.invalid:8766", "https://127.0.0.1:8766",
-            "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:65536",
+            "http://127.0.0.1:0", "http://127.0.0.1:65536",
             "http://127.0.0.1:8766@elsewhere.invalid", "http://127.0.0.1:8766/path",
             "http://127.0.0.1:8766?test=1", "http://127.0.0.1:8766#fragment",
             "http://127.0.0.1:8766\n", " http://127.0.0.1:8766",
@@ -265,6 +268,10 @@ class AppWindowTests(unittest.TestCase):
                 self.open(url)
         for mocked in (self.finder, self.popen, self.fallback):
             mocked.assert_not_called()
+
+    def test_ipv6_literal_app_window(self):
+        self.open("http://[::1]:8766")
+        self.assertEqual([str(self.exe), "--app=http://[::1]:8766"], self.popen.call_args.args[0])
 
     def test_discovery_prefers_edge_and_ignores_relative_path(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -341,8 +348,7 @@ class LaunchPlanTests(unittest.TestCase):
         self.assertEqual("qwen2.5:7b", plan["selected_model"])
         self.assertEqual("piper", plan["voice"])
         self.assertEqual("app", plan["window_mode"])
-        probe.assert_called_once()
-        for mocked in (which, popen, server, browser, sockets):
+        for mocked in (probe, which, popen, server, browser, sockets):
             mocked.assert_not_called()
 
     def test_explicit_window_modes_in_dry_run_json(self):
@@ -367,8 +373,12 @@ class LaunchPlanTests(unittest.TestCase):
             (["chat-ui"], "tab"),
         ):
             server = MagicMock()
-            server.__enter__.return_value.url = "http://127.0.0.1:8766"
-            with self.subTest(arguments=arguments), contextlib.redirect_stdout(io.StringIO()), patch(
+            instance = DesktopInstance("127.0.0.1", 8766, uuid4().hex)
+            server.instance = instance
+            server.url = instance.url
+            with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as temp, patch(
+                "ai_workspace.cli.DEFAULT_MEMORY_ROOT", Path(temp),
+            ), contextlib.redirect_stdout(io.StringIO()), patch(
                 "ai_workspace.launcher.probe_ollama", return_value=(True, ["llama3.2"]),
             ), patch("ai_workspace.launcher.check_port_available", return_value=True), patch(
                 "ai_workspace.cli.WebChatServer", return_value=server,
@@ -386,27 +396,37 @@ class LaunchPlanTests(unittest.TestCase):
                     thread.return_value.start.assert_called_once()
 
     def test_normal_launch_delegates_to_chat_ui_with_selected_model_and_port(self):
-        with patch("ai_workspace.launcher.probe_ollama", return_value=(True, ["llama3.2:latest"])), patch(
+        server = MagicMock()
+        server.instance = DesktopInstance("127.0.0.1", 8767, uuid4().hex)
+        server.url = server.instance.url
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "ai_workspace.cli.DEFAULT_MEMORY_ROOT", Path(temp),
+        ), contextlib.redirect_stdout(output), patch(
+            "ai_workspace.launcher.probe_ollama", return_value=(True, ["llama3.2:latest"]),
+        ), patch(
             "ai_workspace.launcher.check_port_available", side_effect=[False, True],
-        ), patch("ai_workspace.cli._run_chat_ui", return_value=0) as chat, patch(
+        ), patch("ai_workspace.cli.WebChatServer", return_value=server) as chat, patch(
             "ai_workspace.launcher.subprocess.Popen",
         ) as popen:
-            code = main(["launch", "--model", "llama3.2", "--voice", "v14", "--no-browser", "--no-auto-ollama"])
-        self.assertEqual(0, code)
-        args = chat.call_args.args[0]
-        self.assertEqual("chat-ui", args.command)
-        self.assertEqual("127.0.0.1", args.host)
-        self.assertEqual(8767, int(args.port))
-        self.assertEqual("llama3.2:latest", args.model)
-        self.assertEqual("v14", args.voice)
-        self.assertTrue(args.no_browser)
-        self.assertTrue(chat.call_args.kwargs["launch_plan"]["ollama_ready"])
+            code = main(["launch", "--model", "llama3.2", "--no-browser", "--no-auto-ollama", "--json"])
+        self.assertEqual(0, code, output.getvalue())
+        config, session = chat.call_args.args
+        self.assertEqual("127.0.0.1", config.host)
+        self.assertEqual(8767, config.port)
+        self.assertEqual("llama3.2:latest", session.model)
+        self.assertEqual("off", session.bridge.voice_mode)
+        self.assertTrue(json.loads(output.getvalue())["ollama_ready"])
         popen.assert_not_called()
 
     def test_normal_launch_without_ollama_builds_existing_chat_without_browser(self):
         output = io.StringIO()
         server = MagicMock()
-        with contextlib.redirect_stdout(output), patch(
+        server.instance = DesktopInstance("127.0.0.1", 8766, uuid4().hex)
+        server.url = server.instance.url
+        with tempfile.TemporaryDirectory() as temp, patch(
+            "ai_workspace.cli.DEFAULT_MEMORY_ROOT", Path(temp),
+        ), contextlib.redirect_stdout(output), patch(
             "ai_workspace.launcher.probe_ollama", return_value=(False, []),
         ), patch("ai_workspace.launcher.check_port_available", return_value=True), patch(
             "ai_workspace.cli.WebChatServer", return_value=server,
@@ -418,12 +438,33 @@ class LaunchPlanTests(unittest.TestCase):
         factory.assert_called_once()
         self.assertEqual("127.0.0.1", factory.call_args.args[0].host)
         self.assertEqual("qwen2.5:7b", factory.call_args.args[1].model)
-        server.__enter__.return_value.serve_forever.assert_called_once()
+        server.serve_forever.assert_called_once()
         browser.assert_not_called()
         popen.assert_not_called()
         plan = json.loads(output.getvalue())
         self.assertFalse(plan["ollama_ready"])
         self.assertFalse(plan["model_installed"])
+
+    def test_foreign_http_service_is_neither_reused_nor_stopped(self):
+        stale_id = uuid4().hex
+        body = json.dumps({"service": "another-service", "instance_id": stale_id}).encode()
+        with tempfile.TemporaryDirectory() as temp, fake_ollama(body) as (port, requests):
+            registry = DesktopRegistry(Path(temp))
+            with registry.locked():
+                registry.publish(DesktopInstance("127.0.0.1", port, stale_id))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output), patch("ai_workspace.cli.DEFAULT_MEMORY_ROOT", Path(temp)):
+                self.assertEqual(2, main(["chat-ui", "--port", str(port), "--no-browser"]))
+            self.assertEqual("port_in_use", json.loads(output.getvalue())["error"])
+            self.assertFalse(registry.path.exists())
+            self.assertEqual([INSTANCE_PATH], requests)
+            connection = HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                connection.request("GET", "/still-running")
+                with connection.getresponse() as response:
+                    self.assertEqual(body, response.read())
+            finally:
+                connection.close()
 
     def test_invalid_host_is_sanitized_in_cli(self):
         output = io.StringIO()

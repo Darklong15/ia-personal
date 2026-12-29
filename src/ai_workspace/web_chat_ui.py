@@ -7,12 +7,15 @@ from concurrent.futures import Future
 from dataclasses import asdict, dataclass, field, replace
 from importlib.util import find_spec
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 import select
+import signal
 import socket
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread, main_thread
 from typing import Callable
+from uuid import uuid4
 
 from .chat_actions import ChatAction, ChatActionError, PendingActionStore, detect_chat_action, execute_chat_action
 from .code_context import CodeContextError, MAX_ATTACHMENTS, build_code_context_block, list_repo_files
@@ -37,9 +40,9 @@ from .daily_brief import (
     format_daily_brief,
     format_focus_rescue,
 )
+from .desktop_instance import DesktopInstance, INSTANCE_PATH, INSTANCE_SERVICE
 from .face_simulator import (
     FaceSimulatorConfig,
-    FaceSimulatorError,
     FaceSimulatorServer,
     _FaceRequestHandler,
     _STYLE_POSTS,
@@ -248,6 +251,7 @@ class _Capture:
     stop: Event = field(default_factory=Event)
     submitted: Event = field(default_factory=Event)
     cancel: Event = field(default_factory=Event)
+    done: Event = field(default_factory=Event)
     result: Future[dict[str, object]] = field(default_factory=Future)
 
 
@@ -276,7 +280,7 @@ class WebChatSession:
         self._code_test_epoch = 0
         self._capture_lock = Lock()
         self._capture: _Capture | None = None
-        self._closed = False
+        self._closed = Event()
         self.sounddevice_available = _available("sounddevice")
         self.faster_whisper_available = _available("faster_whisper")
         bridge.face_client = self
@@ -287,6 +291,8 @@ class WebChatSession:
         # watcher sees EOF. Give only that stream a bounded cancellation grace;
         # never unlock another handler's operation or queue a live turn.
         with self._stream_lock:
+            if self._closed.is_set():
+                return False
             if self.operation.acquire(blocking=False):
                 self._active_stream = stream
                 return True
@@ -299,7 +305,7 @@ class WebChatSession:
         if not done.wait(2):
             return False
         with self._stream_lock:
-            if not self.operation.acquire(blocking=False):
+            if self._closed.is_set() or not self.operation.acquire(blocking=False):
                 return False
             self._active_stream = stream
             return True
@@ -645,7 +651,7 @@ class WebChatSession:
 
     def start_mic(self, *, route: object = None, selection: object = None) -> dict[str, bool]:
         with self._capture_lock:
-            if self._closed or not self.operation.acquire(blocking=False):
+            if self._closed.is_set() or not self.operation.acquire(blocking=False):
                 raise _RequestError(409, "Ya hay una operación en curso.")
             try:
                 if route is not None:
@@ -696,6 +702,7 @@ class WebChatSession:
             capture.stop.set()
             self.operation.release()
             capture.ready.set()
+            capture.done.set()
 
     def stop_mic(self) -> dict[str, object]:
         with self._capture_lock:
@@ -712,17 +719,28 @@ class WebChatSession:
                     self._capture = None
 
     def close(self) -> None:
+        with self._capture_lock:
+            if self._closed.is_set():
+                return
+            self._closed.set()
+            capture = self._capture
+            self._capture = None
+            if capture is not None:
+                capture.cancel.set()
+                capture.stop.set()
+        with self._stream_lock:
+            active_turn = self._active_stream
+            if active_turn is not None:
+                active_turn[0].set()
+        self.bridge.cancel_browser_voice()
         self.actions.clear()
         self.patches.invalidate()
-        with self._capture_lock:
-            self._closed = True
-            if self._capture is not None:
-                self._capture.cancel.set()
-                self._capture.stop.set()
-        with self._stream_lock:
-            if self._active_stream is not None:
-                self._active_stream[0].set()
-        self.bridge.cancel_browser_voice()
+        # Only one chat or capture can own the operation lock. Allow its
+        # cooperative cancellation to close the device/upstream connection.
+        if capture is not None:
+            capture.done.wait(1)
+        if active_turn is not None:
+            active_turn[1].wait(1)
 
 
 class _WebChatHandler(_FaceRequestHandler):
@@ -829,8 +847,11 @@ class _WebChatHandler(_FaceRequestHandler):
     def do_GET(self) -> None:
         if not self._valid_authority():
             self.send_error(400)
+        elif self.path == INSTANCE_PATH:
+            self._json(200, {"service": INSTANCE_SERVICE, "instance_id": self.server.instance.instance_id})
         elif self.path == "/":
-            self._send(200, "text/html; charset=utf-8", _HTML)
+            page = _HTML.replace(b"__DESKTOP_INSTANCE_ID__", self.server.instance.instance_id.encode("ascii"))
+            self._send(200, "text/html; charset=utf-8", page)
         elif self.path in _WEB_ROUTES:
             content_type, body = _WEB_ROUTES[self.path]
             self._send(200, content_type, body)
@@ -899,6 +920,9 @@ class _WebChatHandler(_FaceRequestHandler):
         if not self._valid_authority():
             self.send_error(400)
             return
+        if self.path == "/api/shutdown":
+            self._run(self._shutdown_post)
+            return
         if self.path == "/api/chat/stream":
             if self.headers.get_all("Origin") != [self.server.url]:
                 self.send_error(400)
@@ -945,6 +969,18 @@ class _WebChatHandler(_FaceRequestHandler):
             self.send_error(404)
             return
         self._run(self._post)
+
+    def _shutdown_post(self) -> None:
+        if (self.headers.get_all("Origin") != [self.server.url]
+                or self.headers.get_all("Sec-Fetch-Site") not in (None, ["same-origin"])):
+            raise _RequestError(403, "Origen no permitido.")
+        data = self._read_object(max_bytes=128)
+        if data != {"instance_id": self.server.instance.instance_id}:
+            raise _RequestError(403, "La instancia del servidor cambió.")
+        try:
+            self._json(200, {"stopping": True})
+        finally:
+            self.server.request_stop()
 
     @staticmethod
     def _tool_path(value: object) -> str:
@@ -1151,7 +1187,8 @@ class _WebChatHandler(_FaceRequestHandler):
             return session.start_mic(route=route, selection=selection)
         if self.path == "/api/mic/stop":
             return session.stop_mic()
-        if not session.acquire_chat_operation():
+        turn = (Event(), Event()) if self.path == "/api/chat" else None
+        if not session.acquire_chat_operation(turn):
             raise _RequestError(409, "Ya hay una operación en curso.")
         try:
             if self.path == "/api/workspaces":
@@ -1190,7 +1227,7 @@ class _WebChatHandler(_FaceRequestHandler):
                 prompt, action, context = self._prepare_chat(data, route, selection)
                 if action is not None:
                     return self._chat_action_payload(action)
-                return session.text_turn(prompt, code_context=context)
+                return session.text_turn(prompt, code_context=context, cancel=turn[0])
             if self.path in {"/api/actions/confirm", "/api/actions/cancel"}:
                 action_id = self._required_text(data, "action_id")
                 if self.path.endswith("/confirm"):
@@ -1202,7 +1239,10 @@ class _WebChatHandler(_FaceRequestHandler):
                 return {"note": note}
             return {"removed": session.bridge.notes_store.forget(self._required_text(data, "id"))}
         finally:
-            session.operation.release()
+            if turn is not None:
+                session.finish_stream(turn[1])
+            else:
+                session.operation.release()
 
     @staticmethod
     def _required_text(data: dict[str, object], key: str) -> str:
@@ -1213,20 +1253,55 @@ class _WebChatHandler(_FaceRequestHandler):
         return value.strip()
 
 
+class _StopServing(Exception):
+    pass
+
+
 class WebChatServer(FaceSimulatorServer):
     """Serve the chat UI and simulator API from one literal loopback address."""
 
     request_handler = _WebChatHandler
+    allow_reuse_address = os.name != "nt"
+    allow_reuse_port = False
 
     def __init__(
         self, config: FaceSimulatorConfig, session: WebChatSession, *,
         transport: LocalLlmTransport | None = None,
     ) -> None:
-        if config.host != "127.0.0.1":
-            raise FaceSimulatorError("chat-ui requires 127.0.0.1")
         self.session = session
         self.transport = transport
+        self._stopping = Event()
         super().__init__(config, mouth_tracks=session.bridge.mouth_tracks)
+        self.instance = DesktopInstance(config.host, self.server_port, uuid4().hex)
+
+    def server_bind(self) -> None:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def request_stop(self) -> None:
+        self._stopping.set()
+
+    def service_actions(self) -> None:
+        if self._stopping.is_set():
+            raise _StopServing
+
+    def serve_forever(self, poll_interval: float = .1) -> None:
+        previous = {}
+
+        def stop_on_signal(signum, frame):
+            self.request_stop()
+
+        try:
+            if current_thread() is main_thread():
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    previous[signum] = signal.signal(signum, stop_on_signal)
+            super().serve_forever(poll_interval)
+        except (_StopServing, KeyboardInterrupt):
+            pass
+        finally:
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
 
     @property
     def expression(self) -> ExpressionStateContract:
@@ -1242,8 +1317,10 @@ class WebChatServer(FaceSimulatorServer):
         pass
 
     def server_close(self) -> None:
-        self.session.close()
-        super().server_close()
+        try:
+            self.session.close()
+        finally:
+            super().server_close()
 
 
 # The request path is matched exactly; no untrusted input reaches resource lookup.

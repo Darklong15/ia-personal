@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from functools import partial
@@ -114,7 +114,10 @@ from .face_simulator import (
     FaceSimulatorServer,
 )
 from .face_style import CharacterPackRegistry, FACE_STYLE_PRESETS, FaceStyleError
-from .launcher import DEFAULT_HOST, DEFAULT_PORT, LauncherError, open_app_window, prepare_launch_plan
+from .launcher import (
+    DEFAULT_HOST, DEFAULT_PORT, LauncherError, open_app_window, prepare_launch_plan, validate_desktop_address,
+)
+from .desktop_instance import DesktopRegistry
 from .web_chat_ui import WebChatServer, WebChatSession
 from .workspace_manager import WorkspaceError, WorkspaceManager
 from .voice_emotion import (
@@ -1426,16 +1429,32 @@ def _run_workspaces(args: argparse.Namespace) -> int:
     return 0
 
 
+def _desktop_launch_plan(args: argparse.Namespace) -> tuple[dict, int]:
+    llm_config = LocalLlmConfig.from_file(DEFAULT_LOCAL_LLM_CONFIG, workspace_root=ROOT)
+    if llm_config.host != DEFAULT_HOST:
+        raise LauncherError("invalid_host", "Configura Ollama en 127.0.0.1.")
+    plan = prepare_launch_plan(
+        host=args.host, port=args.port, model=args.model, voice=args.voice,
+        auto_start=not args.no_auto_ollama, dry_run=args.dry_run,
+        ollama_port=llm_config.port,
+    )
+    plan["window_mode"] = args.window_mode
+    return plan, llm_config.port
+
+
 def _run_launch(args: argparse.Namespace) -> int:
     try:
-        llm_config = LocalLlmConfig.from_file(DEFAULT_LOCAL_LLM_CONFIG, workspace_root=ROOT)
-        if llm_config.host != DEFAULT_HOST:
-            raise LauncherError("invalid_host", "Configura Ollama en 127.0.0.1.")
-        plan = prepare_launch_plan(
-            host=args.host, port=args.port, model=args.model, voice=args.voice,
-            auto_start=not args.no_auto_ollama, dry_run=args.dry_run,
-            ollama_port=llm_config.port,
-        )
+        if args.dry_run:
+            plan, _ = _desktop_launch_plan(args)
+            print(json.dumps(plan, indent=2, ensure_ascii=False))
+            return 0
+        validate_desktop_address(args.host, args.port)
+        chat_args = build_parser().parse_args([
+            "chat-ui", "--host", args.host, "--port", str(args.port),
+            "--voice", args.voice,
+            *(["--no-browser"] if args.no_browser else []),
+        ])
+        return _run_chat_ui(chat_args, launch_args=args)
     except LauncherError as error:
         if args.json or args.dry_run:
             print(json.dumps({"error": error.code, "message": str(error)}, ensure_ascii=False))
@@ -1447,24 +1466,47 @@ def _run_launch(args: argparse.Namespace) -> int:
         return 2
     except KeyboardInterrupt:
         return 0
-    plan["window_mode"] = args.window_mode
-    if args.dry_run:
-        print(json.dumps(plan, indent=2, ensure_ascii=False))
-        return 0
 
-    chat_args = build_parser().parse_args([
-        "chat-ui", "--host", plan["host"], "--port", str(plan["port"]),
-        "--model", plan["selected_model"], "--voice", plan["voice"],
-        *(["--no-browser"] if args.no_browser else []),
-    ])
-    return _run_chat_ui(
-        chat_args, launch_plan=plan, launch_json=args.json, launch_llm_port=llm_config.port,
+
+def _open_desktop_browser(url: str, launch_args: argparse.Namespace | None, *, background: bool) -> None:
+    opener = open_app_window if launch_args is not None and launch_args.window_mode == "app" else _open_face_browser
+    if background:
+        from threading import Thread
+
+        Thread(target=opener, args=(url,), daemon=True).start()
+    else:
+        opener(url)
+
+
+def _build_desktop_server(
+    config: FaceSimulatorConfig, options: dict[str, object], workspace: str | None,
+    launch_llm_port: int | None = None,
+) -> WebChatServer:
+    manager = WorkspaceManager(DEFAULT_MEMORY_ROOT, ROOT / "docs" / "templates")
+    # Managed context follows workspace selection rather than the original local client.
+    bridge = build_live_bridge(
+        **(options | {"workspace": None}),
+        provider_executors={
+            provider: partial(_chat_remote_turn, provider) for provider in ("gemini_cli", "chatgpt")
+        },
+        workspace_policy=manager.read_settings,
     )
+    if launch_llm_port is not None and (
+        bridge.chat_client.config.host != DEFAULT_HOST
+        or bridge.chat_client.config.port != launch_llm_port
+    ):
+        raise ValueError("local LLM address changed")
+    if workspace is not None:
+        bridge.set_workspace(manager.read_context(workspace))
+    session = WebChatSession(
+        bridge, model=bridge.chat_client.config.model, expression=config.expression,
+        workspace_manager=manager,
+    )
+    return WebChatServer(config, session)
 
 
 def _run_chat_ui(
-    args: argparse.Namespace, *, launch_plan: dict[str, object] | None = None,
-    launch_json: bool = False, launch_llm_port: int | None = None,
+    args: argparse.Namespace, *, launch_args: argparse.Namespace | None = None,
 ) -> int:
     from .web_chat_ui import _model_name
 
@@ -1501,49 +1543,46 @@ def _run_chat_ui(
             result["browser_opened"] = False
             print(json.dumps(result, indent=2, sort_keys=True))
             return 0
-        manager = WorkspaceManager(DEFAULT_MEMORY_ROOT, ROOT / "docs" / "templates")
-        # Managed context follows workspace selection rather than the original local client.
-        options["workspace"] = None
-        bridge = build_live_bridge(
-            **options,
-            provider_executors={
-                provider: partial(_chat_remote_turn, provider) for provider in ("gemini_cli", "chatgpt")
-            },
-            workspace_policy=manager.read_settings,
-        )
-        if launch_plan is not None and (
-            bridge.chat_client.config.host != DEFAULT_HOST
-            or bridge.chat_client.config.port != launch_llm_port
-        ):
-            raise ValueError("local LLM address changed")
-        if args.workspace is not None:
-            bridge.set_workspace(manager.read_context(args.workspace))
-        session = WebChatSession(
-            bridge, model=bridge.chat_client.config.model, expression=config.expression,
-            workspace_manager=manager,
-        )
-        with WebChatServer(config, session) as server:
+        registry = DesktopRegistry(DEFAULT_MEMORY_ROOT)
+        launch_plan = None
+        with ExitStack() as lifetime:
+            with registry.locked():
+                active = registry.find_active()
+                if active is None:
+                    launch_llm_port = None
+                    if launch_args is not None:
+                        launch_plan, launch_llm_port = _desktop_launch_plan(launch_args)
+                        config = replace(config, port=launch_plan["port"])
+                        options["model_override"] = launch_plan["selected_model"]
+                    server = _build_desktop_server(config, options, args.workspace, launch_llm_port)
+                    lifetime.callback(registry.remove, server.instance)
+                    lifetime.enter_context(server)
+                    registry.publish(server.instance)
+            if active is not None:
+                if launch_args is not None and not launch_args.json:
+                    print(f"IA Personal ya está activa en {active.url}", flush=True)
+                else:
+                    result = {"url": active.url, "reused": True}
+                    if launch_args is not None:
+                        result.update(host=active.host, port=active.port, window_mode=launch_args.window_mode)
+                    print(json.dumps(result), flush=True)
+                if not args.no_browser:
+                    _open_desktop_browser(active.url, launch_args, background=False)
+                return 0
             if launch_plan is None:
                 print(json.dumps({"url": server.url}), flush=True)
-            elif launch_json:
-                print(json.dumps(launch_plan, ensure_ascii=False), flush=True)
+            elif launch_args.json:
+                print(json.dumps(launch_plan | {"url": server.url, "reused": False}, ensure_ascii=False), flush=True)
             else:
                 print(f"IA Personal lista en {server.url}", flush=True)
                 print(f"Modelo: {launch_plan['selected_model']} | Voz: {launch_plan['voice']}", flush=True)
                 for warning in launch_plan["warnings"]:
                     print(f"Aviso: {warning}", flush=True)
             if not args.no_browser:
-                from threading import Thread
-
-                opener = (
-                    open_app_window
-                    if launch_plan is not None and launch_plan.get("window_mode") == "app"
-                    else _open_face_browser
-                )
-                Thread(target=opener, args=(server.url,), daemon=True).start()
+                _open_desktop_browser(server.url, launch_args, background=True)
             server.serve_forever()
     except FaceSimulatorError as error:
-        if launch_plan is not None and str(error) == "could not bind the local simulator":
+        if str(error) == "could not bind the local simulator":
             print(json.dumps({"error": "port_in_use", "message": "No se pudo reservar el puerto local."}))
         else:
             print(json.dumps({"error": "No se pudo iniciar el chat local."}))
@@ -1551,6 +1590,8 @@ def _run_chat_ui(
     except ConversationBridgeError as error:
         print(json.dumps({"error": "No se pudo iniciar el chat local.", "error_code": error.code}))
         return 2
+    except (LauncherError, LocalLlmExecutionError):
+        raise
     except (OSError, KeyError, ValueError):
         print(json.dumps({"error": "No se pudo iniciar el chat local."}))
         return 2
