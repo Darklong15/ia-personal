@@ -737,8 +737,9 @@ async function chatFacePoll() {
     lastSequence = events.at(-1).sequence;
   } catch {
     $("live-state").textContent = "sin conexión";
+    if (browserVoice) stopBrowserVoice();
   } finally {
-    setTimeout(chatFacePoll, 150);
+    if (!serverStopping) setTimeout(chatFacePoll, 150);
   }
 }
 
@@ -1328,6 +1329,7 @@ $("chat-reset").onclick = () => chatAction(async () => {
 });
 
 const voicePlaybackEndpoint = lipSyncEndpoint + "/playback";
+let serverStopping = false;
 
 function prepareBrowserAudio() {
   if (!["piper", "v14"].includes($("chat-voice").value)) return null;
@@ -1368,7 +1370,7 @@ function stopBrowserVoice(playback = browserVoice, ended = false) {
 }
 
 async function playBrowserVoice(data, audioCtx) {
-  if (!data || typeof data.playback_id !== "string" || !/^[a-f0-9]{32}$/.test(data.playback_id)) return;
+  if (serverStopping || !data || typeof data.playback_id !== "string" || !/^[a-f0-9]{32}$/.test(data.playback_id)) return;
   stopBrowserVoice();
   const playback = {id: data.playback_id, request: new AbortController(), source: null, timer: null};
   browserVoice = playback;
@@ -1431,6 +1433,27 @@ window.addEventListener("pagehide", () => {
   chatStreamController?.abort();
   stopBrowserVoice();
 });
+
+$("server-shutdown").onclick = async (event) => {
+  const button = event.currentTarget;
+  const status = $("server-status");
+  button.disabled = true;
+  try {
+    await api("/api/shutdown", {instance_id: button.dataset.instanceId});
+  } catch (error) {
+    status.textContent = error.message;
+    button.disabled = false;
+    return;
+  }
+  serverStopping = true;
+  chatStreamController?.abort();
+  stopBrowserVoice();
+  if (voiceContext && voiceContext.state !== "closed") void voiceContext.close().catch(() => {});
+  voiceContext = null;
+  micActive = false;
+  syncControls();
+  status.textContent = "Cerrando el servidor local. Puedes cerrar esta ventana.";
+};
 
 const activityLabels = Object.freeze({
   reading_context: "Leyendo contexto…", thinking: "Pensando…",

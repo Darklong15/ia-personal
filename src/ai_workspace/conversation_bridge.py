@@ -702,8 +702,8 @@ class LocalChatClient:
             )
         return prompt
 
-    def chat(self, prompt: str, *, session_context: str = "") -> str:
-        return self._chat(prompt, session_context=session_context)
+    def chat(self, prompt: str, *, session_context: str = "", cancel: Event | None = None) -> str:
+        return self._chat(prompt, session_context=session_context, cancel=cancel)
 
     def stream_chat(
         self, prompt: str, *, session_context: str = "",
@@ -777,7 +777,7 @@ class LocalChatClient:
                     "Accept": "text/event-stream" if on_fragment is not None else "application/json",
                 },
             )
-            if on_fragment is not None:
+            if on_fragment is not None or cancel is not None:
                 upstream = getattr(connection, "sock", None)
                 watchdog = Thread(target=watch_connection, daemon=True)
                 watchdog.start()
@@ -825,7 +825,7 @@ class LocalChatClient:
             ) from error
         finally:
             finished.set()
-            if on_fragment is not None and response is not None:
+            if response is not None:
                 response.close()
             connection.close()
             if watchdog is not None:
@@ -1667,6 +1667,8 @@ class LiveConversationBridge:
         browser_audio: bool = False,
     ) -> ConversationTurn | None:
         """Capture and transcribe one explicitly requested voice turn in RAM."""
+        if cancel is not None and cancel.is_set():
+            return None
         playback_id = self._begin_playback_turn()
         try:
             config, settings = self._voice_settings()
@@ -1720,6 +1722,8 @@ class LiveConversationBridge:
                 "stt_unavailable",
                 "No se pudo transcribir el audio. Revisa el modelo local y el extra [voice].",
             ) from None
+        if cancel is not None and cancel.is_set():
+            return None
         if not transcript:
             self._emit_for_turn(playback_id, "idle", "neutral", speaking=False)
             output_func("No se detectó voz en la grabación.")
@@ -1769,7 +1773,10 @@ class LiveConversationBridge:
                         prompt, session_context=session_context, on_fragment=on_fragment, cancel=cancel,
                     )
                 else:
-                    raw_reply = self.chat_client.chat(prompt, session_context=session_context)
+                    if cancel is None:
+                        raw_reply = self.chat_client.chat(prompt, session_context=session_context)
+                    else:
+                        raw_reply = self.chat_client.chat(prompt, session_context=session_context, cancel=cancel)
             else:
                 activity("thinking")
                 stream = getattr(self.chat_client, "stream_chat", None)

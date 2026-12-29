@@ -308,15 +308,25 @@ El lanzador abre por defecto una ventana independiente (`--window-mode app`),
 sin barra de direcciones ni pestañas, con Edge de preferencia y Chrome/Chromium
 como alternativas. Si no encuentra un navegador compatible o no puede iniciarlo,
 abre el navegador predeterminado. Usa `--window-mode tab` para abrir una
-pestaña normal. `chat-ui` conserva su comportamiento anterior y
-`--no-browser` evita abrir cualquier ventana.
+pestaña normal. `chat-ui` abre una pestaña por defecto y `--no-browser`
+evita abrir cualquier ventana.
 
-El comando detecta Ollama en el puerto configurado de `127.0.0.1`,
+Por checkout, `launch` y `chat-ui` reutilizan el servidor activo cuando
+su identificador en loopback coincide con el registro local de
+`.ai-workspace/`. Conservan la URL y la configuración de esa sesión.
+Si el registro quedó obsoleto, el siguiente arranque lo reemplaza.
+
+En un arranque nuevo, el lanzador detecta Ollama en el puerto configurado de `127.0.0.1`,
 intenta iniciarlo si está disponible y selecciona un modelo instalado.
 No descarga modelos ni expone puertos fuera del equipo. Si Ollama no
 responde, las vistas locales siguen disponibles. El puerto inicial del
-chat es 8766; si está ocupado, se prueba un puerto vecino.
-Mantén abierta la consola mientras uses el chat; Ctrl+C lo detiene.
+chat es 8766. Si otro servicio lo ocupa, `launch` prueba un puerto vecino
+y `chat-ui` informa que el puerto está ocupado.
+
+Usa **Ajustes → Cerrar servidor** o Ctrl+C en la consola para cancelar el
+turno o la captura en curso, liberar el puerto y retirar el registro local.
+Ollama sigue disponible para otras aplicaciones. Recargar o cerrar una
+pestaña deja el servidor abierto, incluido el Companion Dock.
 
 ```powershell
 python -m ai_workspace.cli launch --dry-run --json
@@ -325,5 +335,5 @@ python -m ai_workspace.cli launch --window-mode tab
 python -m ai_workspace.cli launch --no-browser --no-auto-ollama
 ```
 
-La simulación consulta únicamente servicios locales y no inicia Ollama,
-el servidor de chat ni el navegador.
+La simulación muestra el plan para los argumentos indicados. No consulta
+puertos ni servicios, no escribe archivos y no inicia procesos.

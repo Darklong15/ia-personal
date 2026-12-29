@@ -19,6 +19,7 @@ from typing import Iterable
 import webbrowser
 
 from .local_llm_execution import MODEL_PATTERN
+from .desktop_instance import LOOPBACK_HOSTS, loopback_url
 from .web_chat_ui import _model_name
 
 
@@ -37,11 +38,17 @@ class LauncherError(ValueError):
         self.code = code
 
 
-def _validate_address(host: str, port: int) -> None:
-    if host != DEFAULT_HOST:
-        raise LauncherError("invalid_host", "Solo se permite 127.0.0.1.")
+def validate_desktop_address(host: str, port: int) -> None:
+    if host not in LOOPBACK_HOSTS:
+        raise LauncherError("invalid_host", "Solo se permite 127.0.0.1 o ::1.")
     if type(port) is not int or not 1 <= port <= 65535:
         raise LauncherError("invalid_port", "El puerto debe estar entre 1 y 65535.")
+
+
+def _validate_ollama_address(host: str, port: int) -> None:
+    if host != DEFAULT_HOST:
+        raise LauncherError("invalid_host", "Configura Ollama en 127.0.0.1.")
+    validate_desktop_address(host, port)
 
 
 def find_app_browser() -> Path | None:
@@ -91,9 +98,11 @@ def find_app_browser() -> Path | None:
 
 def open_app_window(url: str, *, browser_finder=None, popen=None, fallback_opener=None) -> None:
     """Open only a literal loopback origin in a detached app window, or a normal tab."""
-    if not isinstance(url, str) or not (match := re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})", url)):
+    if not isinstance(url, str) or not (
+        match := re.fullmatch(r"http://(127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", url)
+    ):
         raise LauncherError("invalid_url", "Solo se permite una URL HTTP local con puerto.")
-    _validate_address(DEFAULT_HOST, int(match.group(1)))
+    validate_desktop_address(match.group(1).strip("[]"), int(match.group(2) or 80))
     browser_finder = browser_finder if browser_finder is not None else find_app_browser
     popen = popen if popen is not None else subprocess.Popen
     fallback_opener = fallback_opener if fallback_opener is not None else webbrowser.open
@@ -141,7 +150,7 @@ def probe_ollama(
     host: str = DEFAULT_HOST, port: int = DEFAULT_OLLAMA_PORT, timeout_s: float = 1.5,
 ) -> tuple[bool, list[str]]:
     """GET /api/tags directly, rejecting redirects and limiting time and body size."""
-    _validate_address(host, port)
+    _validate_ollama_address(host, port)
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise LauncherError("invalid_timeout", "El tiempo de espera debe ser positivo.")
     deadline = time.monotonic() + timeout_s
@@ -229,7 +238,7 @@ def ensure_ollama_running(
     probe=None, which=None, popen=None, monotonic=None, sleep=None,
 ) -> OllamaStatus:
     """Reuse Ollama or start a detached local instance, never download a model."""
-    _validate_address(host, port)
+    _validate_ollama_address(host, port)
     if not math.isfinite(timeout_s) or timeout_s <= 0:
         raise LauncherError("invalid_timeout", "El tiempo de espera debe ser positivo.")
     if not math.isfinite(startup_timeout_s) or not 0 < startup_timeout_s <= 15:
@@ -282,9 +291,10 @@ def ensure_ollama_running(
 
 def check_port_available(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> bool:
     """Probe whether a loopback port can be bound without listening."""
-    _validate_address(host, port)
+    validate_desktop_address(host, port)
     try:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        family = socket.AF_INET6 if host == "::1" else socket.AF_INET
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
             else:
@@ -300,30 +310,35 @@ def prepare_launch_plan(
     model: str | None = None, voice: str = "off", auto_start: bool = True,
     dry_run: bool = False, ollama_port: int = DEFAULT_OLLAMA_PORT,
 ) -> dict[str, object]:
-    _validate_address(host, port)
-    _validate_address(host, ollama_port)
+    validate_desktop_address(host, port)
+    _validate_ollama_address(DEFAULT_HOST, ollama_port)
     if voice not in ("off", "piper", "v14"):
         raise LauncherError("invalid_voice", "El modo de voz no es válido.")
     if model is not None and not _valid_model(model):
         raise LauncherError("invalid_model", "El identificador de modelo no es válido.")
-    selected_port = next(
+    selected_port = port if dry_run else next(
         (candidate for candidate in range(port, min(port + 10, 65536))
-         if candidate != ollama_port and check_port_available(host, candidate)),
+         if (host != DEFAULT_HOST or candidate != ollama_port) and check_port_available(host, candidate)),
         None,
     )
     if selected_port is None:
         raise LauncherError("port_in_use", "No se encontró un puerto local disponible en el rango solicitado.")
-    status = ensure_ollama_running(host, ollama_port, auto_start=auto_start and not dry_run)
+    status = (
+        OllamaStatus(False, False) if dry_run
+        else ensure_ollama_running(DEFAULT_HOST, ollama_port, auto_start=auto_start)
+    )
     warnings = [status.warning] if status.warning else []
     selected_model, installed = select_best_model(status.models, preferred=model)
-    if not installed:
+    if dry_run:
+        warnings.append("Simulación: disponibilidad de Ollama, modelos y puerto sin comprobar.")
+    elif not installed:
         warnings.append("No hay modelos instalados disponibles; el modelo alternativo no se descargará.")
     elif model is not None and _match_model(model, list(status.models)) is None:
         warnings.append("El modelo solicitado no está instalado; se utilizará otro modelo disponible.")
     if selected_port != port:
         warnings.append("port_in_use: se seleccionó un puerto local alternativo.")
     return {
-        "url": f"http://{host}:{selected_port}",
+        "url": loopback_url(host, selected_port),
         "host": host,
         "port": selected_port,
         "ollama_ready": status.ready,
